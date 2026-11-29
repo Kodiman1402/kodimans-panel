@@ -1,0 +1,44 @@
+[Unit]
+Description=Backup of Kodimans Server Panel (database, /etc/paneld, nginx sites, /var/www)
+Documentation=file:///usr/share/doc/kodimans-panel/INSTALL-UBUNTU.md
+After=paneld.service panel-web.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/kodimans-panel/panel-backup
+Nice=10
+IOSchedulingClass=idle
+
+# --- hardening -------------------------------------------------------------
+# Reads /etc, /var/lib and /var/www, writes below /var/backups only.
+ProtectSystem=strict
+ReadWritePaths=/var/backups
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# The copies carry session rows and password hashes: keep them 0600 even if
+# something inside the helper ever forgets its own `umask`.
+UMask=0077
+# No network, no kernel knobs, no namespaces, no setuid helpers.
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+NoNewPrivileges=yes
+# The helper runs as root but reads files it does not own: panel.db is 0600
+# panelweb and /var/www belongs to other users. Without these two the whole
+# capability set is empty, root loses the DAC bypass and the script reports a
+# missing database (found the hard way while testing the unit on the VM).
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

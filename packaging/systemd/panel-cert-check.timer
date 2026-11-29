@@ -1,0 +1,14 @@
+[Unit]
+Description=Daily check that the panel's certificate is not about to expire
+
+[Timer]
+# Away from the 03:15 backup run and early enough that the journal of a failed
+# night is still there when somebody looks.
+OnCalendar=*-*-* 06:17:00
+RandomizedDelaySec=30m
+# A missed run (host down) happens right after the next boot.
+Persistent=true
+WakeSystem=false
+
+[Install]
+WantedBy=timers.target

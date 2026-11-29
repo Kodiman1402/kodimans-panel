@@ -1,0 +1,40 @@
+[Unit]
+Description=Point the panel's DNS name at this host (IONOS DNS API)
+Documentation=file:///usr/share/doc/kodimans-panel/INSTALL-UBUNTU.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# DDNS_ZONE (required) and DDNS_RECORD/DDNS_TTL/IONOS_KEY_FILE come from here.
+# The package ships no such file: the zone name is the operator's decision.
+EnvironmentFile=-/etc/kodimans-panel/ddns.env
+ExecStart=/usr/lib/kodimans-panel/kodimans-ddns --quiet
+
+# --- hardening -------------------------------------------------------------
+# Reads one key file and talks to the IONOS API; writes nothing locally.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+# Needs the network, otherwise nothing. Unlike panel-backup this one does talk
+# to the outside world - but only TCP.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+NoNewPrivileges=yes
+# Root only to read the 0600 key file; no capabilities are needed for that.
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

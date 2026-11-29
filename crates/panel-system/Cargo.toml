@@ -1,0 +1,45 @@
+[package]
+name = "panel-system"
+description = "Privileged system adapters: nginx vhost rendering, reload with rollback, certificates, releases"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+panel-core = { workspace = true }
+# ZIP reader for uploads. `deflate-flate2-zlib-rs` is the pure-Rust backend, so
+# the build needs no C toolchain; unsupported methods fail with a clear error.
+zip = { version = "9", default-features = false, features = [
+    "deflate-flate2-zlib-rs",
+] }
+# ACME client. `ring` instead of the default `aws-lc-rs` so that the build
+# needs neither CMake nor a C toolchain for the crypto backend.
+instant-acme = { version = "0.8", default-features = false, features = [
+    "hyper-rustls",
+    "rcgen",
+    "ring",
+] }
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# tar/gzip reader for restoring a site from its `www-*.tgz` backup. Pure Rust;
+# `default-features = false` drops the xattr helper, which needs a C shim.
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
+libc = "0.2"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

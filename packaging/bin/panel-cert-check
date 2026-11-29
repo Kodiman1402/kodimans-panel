@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Warns before the panel's reverse-proxy certificate runs out.
+#
+# The certificate in /etc/kodimans-panel/tls is ordered by hand (see
+# docs/INSTALL-UBUNTU.md 4.1) and renewed by acme.sh's own cron entry — not by
+# paneld. If that run fails (an expired IONOS key, a lost ACME registration, a
+# full disk), nothing else notices: acme.sh keeps quiet about the failed order
+# and the browser only complains once the certificate has already expired. This
+# check runs daily, prints how much time is left and fails while less than
+# PANEL_CERT_WARN_DAYS remain, so the problem shows up in `systemctl --failed`
+# and in the journal while there is still time to act.
+#
+#   sudo /usr/lib/kodimans-panel/panel-cert-check
+#   sudo systemctl start panel-cert-check.service     # same, sandboxed
+#   systemctl list-timers panel-cert-check.timer      # next scheduled run
+#
+# Exit codes: 0 nothing to report (also when no certificate is installed),
+#             1 expiring, expired or unreadable — the unit counts as failed.
+#
+# Overrides (e.g. via `Environment=` in the unit):
+#   PANEL_CERT_FILE       default /etc/kodimans-panel/tls/fullchain.pem
+#   PANEL_CERT_WARN_DAYS  default 30
+set -euo pipefail
+
+cert=${PANEL_CERT_FILE:-/etc/kodimans-panel/tls/fullchain.pem}
+warn_days=${PANEL_CERT_WARN_DAYS:-30}
+
+case $warn_days in
+  '' | *[!0-9]*)
+    echo "panel-cert-check: PANEL_CERT_WARN_DAYS '$warn_days' is not a number" >&2
+    exit 1
+    ;;
+esac
+
+# A missing file means the operator took the certificate from somewhere else
+# (certbot, a bought one, the self-signed one from the UI): nothing to watch
+# from here, and no reason to make the daily unit look broken.
+if [ ! -e "$cert" ]; then
+  echo "panel-cert-check: $cert does not exist - nothing to check"
+  exit 0
+fi
+
+# The end date is only for the message; -checkend below does the deciding, so
+# nothing here has to parse dates with `date -d` (GNU only) — the helper stays
+# runnable on the workstation it is developed on.
+not_after=$(openssl x509 -in "$cert" -noout -enddate 2>/dev/null |
+  sed -n 's/^notAfter=//p') || true
+if [ -z "$not_after" ]; then
+  echo "panel-cert-check: cannot read $cert as a certificate" >&2
+  exit 1
+fi
+
+# `-checkend` answers one question with 0/1 and knows nothing about the reason,
+# so "expired" and "expiring" are two separate calls: a certificate that is
+# gone is not a warning, it is the outage.
+if ! openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1; then
+  echo "panel-cert-check: $cert expired on $not_after" >&2
+  exit 1
+fi
+
+if openssl x509 -in "$cert" -noout -checkend $((warn_days * 86400)) >/dev/null 2>&1; then
+  echo "panel-cert-check: $cert is valid until $not_after (more than $warn_days days left)"
+  exit 0
+fi
+
+echo "panel-cert-check: $cert expires on $not_after, less than $warn_days days from now" >&2
+echo "  the scheduled renewal did not happen - check 'sudo /root/.acme.sh/acme.sh --list'" >&2
+echo "  and root's cron entry ('sudo crontab -l') before the certificate is gone" >&2
+exit 1

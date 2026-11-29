@@ -1,0 +1,970 @@
+# Installation auf Ubuntu 24.04
+
+Diese Anleitung beschreibt eine Installation aus dem mitgelieferten Debian-Paket
+(oder ersatzweise aus dem Quellbaum) auf einem Ubuntu-24.04-Server mit systemd
+und nginx. Zielbild:
+
+```
+Internet ──HTTPS──▶ nginx (Reverse Proxy, Port 443)
+                        │  http://127.0.0.1:8443
+                        ▼
+                    panel-web        (User panelweb, Gruppe kodimans)
+                        │  /run/paneld/paneld.sock (0660), Token (0640)
+                        ▼
+                    paneld           (root, kein Netzwerk-Listener)
+                        │
+              nginx-Vhosts, /var/www, /etc/paneld/ssl, ACME
+```
+
+## 1. Voraussetzungen
+
+* Ubuntu 24.04 (x86_64 oder arm64), systemd, nginx ≥ 1.24
+* Ein DNS-A-Eintrag für die Panel-Domain (z. B. `panel.example.com`) auf den
+  Server — für das Panel selbst und für Let's Encrypt der Kundendomains
+* Root-Zugang (oder `sudo`)
+
+```bash
+sudo apt-get update
+sudo apt-get install -y nginx git openssl
+```
+
+`nginx.conf` der Distribution bindet `sites-enabled/*.conf` bereits ein; falls
+das jemand entfernt hat, ergänzt `paneld` das **nicht** selbst, sondern
+verweigert den Start mit einer klaren Meldung:
+
+```nginx
+# /etc/nginx/nginx.conf, im http-Block
+include /etc/nginx/sites-enabled/*.conf;
+```
+
+## 2. Paket bauen und installieren
+
+### Aus dem signierten Repository
+
+Das veröffentlichte Repository liegt unter
+`https://kodiman1402.github.io/kodimans-panel-apt`. Wer es eingetragen hat,
+installiert und aktualisiert mit apt:
+
+```bash
+curl -fsSL https://kodiman1402.github.io/kodimans-panel-apt/kodimans-panel-archive.asc \
+  | sudo tee /usr/share/keyrings/kodimans-panel-archive.asc >/dev/null
+echo 'deb [signed-by=/usr/share/keyrings/kodimans-panel-archive.asc] https://kodiman1402.github.io/kodimans-panel-apt stable main' \
+  | sudo tee /etc/apt/sources.list.d/kodimans-panel.list
+sudo apt-get update && sudo apt-get install -y kodimans-panel
+```
+
+Läuft das Repository unter einer eigenen Domain, zeigen die beiden URLs auf
+diesen Host; der Pfadaufbau (`dists/`, `pool/`) bleibt gleich.
+
+Zum Gegenprüfen vor dem ersten `apt-get update`: Der Archivschlüssel hat den
+Fingerprint `84E59B6FC4ABC13A66E6877638D2F1971AF657DF` (`gpg --show-keys
+--with-colons kodimans-panel-archive.asc`). Ein anderer Fingerprint heißt: nicht
+dieses Repository. Der Hinweis steht hier, weil ein stiller Schlüsselwechsel
+sonst nur daran auffällt, dass apt plötzlich `NO_PUBKEY` meldet.
+
+Der Schlüssel wird über `signed-by=` an dieses eine Repository gebunden, nicht
+systemweit über `apt-key` hinterlegt. Ein Rollback auf die vorherige Version ist
+`apt-get install kodimans-panel=<version>` (`apt-cache policy kodimans-panel`
+zeigt die verfügbaren). Wie das Repository gebaut und signiert wird, steht in
+[`../packaging/README.md`](../packaging/README.md) und
+[`RELEASE.md`](RELEASE.md).
+
+### Selbst bauen
+
+Auf einem Build-Rechner mit Rust-Toolchain (>= 1.94) und `dpkg-deb`:
+
+```bash
+git clone https://github.com/Kodiman1402/kodimans-panel.git kodimans-server-panel
+cd kodimans-server-panel
+./packaging/build-deb.sh          # -> dist/kodimans-panel_<version>_<arch>.deb
+sudo dpkg -i dist/kodimans-panel_<version>_<arch>.deb
+```
+
+Ein per `dpkg -i` installiertes Paket steht danach in der dpkg-Datenbank: sobald
+das Repository oben eingetragen ist, führt `apt-get install kodimans-panel` genau
+dieses Paket weiter — nur der Weg dorthin war dann manuell.
+
+Das Paket enthält `paneld`, `panel-web`, `panelctl`, beide systemd-Units, die
+`sysusers.d`-Definition (User `panelweb`, Gruppe `kodimans`) und die
+Konfigurationsdatei `/etc/kodimans/panel.toml`.
+
+Ohne Paket, direkt aus dem Quellbaum (gleiches Ergebnis, aber ohne
+Unit-/User-Setup):
+
+```bash
+cargo build --release --locked
+sudo install -m 0755 target/release/{paneld,panel-web,panelctl} /usr/bin/
+sudo install -m 0644 packaging/systemd/*.service /usr/lib/systemd/system/
+sudo systemd-sysusers packaging/sysusers/kodimans-panel.conf
+sudo install -d -m 0700 /etc/paneld
+sudo install -d -m 0755 /var/www
+sudo install -Dm 0640 packaging/etc/panel.toml /etc/kodimans/panel.toml
+```
+
+## 3. Konfiguration
+
+`/etc/kodimans/panel.toml` (Conffile, wird bei Upgrades nicht überschrieben):
+
+```toml
+profile = "production"
+root = "/var/lib/paneld"
+group = "kodimans"                                # Socket/Token für panelweb
+db = "/var/lib/kodimans-panel-web/panel.db"       # DB der UI
+listen = "127.0.0.1:8443"
+http_port = 80
+https_port = 443
+reload = "systemd"
+web_user = "www-data"
+php_etc = "/etc/php"                              # php8.3-fpm: /etc/php/8.3/fpm/pool.d
+nginx_bin = "/usr/sbin/nginx"
+trust_proxy = true                                # Cookie wird Secure
+# acme_email = "admin@example.com"                # schaltet Let's Encrypt ein
+# audit_keep_days = 90                            # Audit-Log-Retention, sonst unbegrenzt
+```
+
+Wichtig:
+
+* `group` ist nur nötig, wenn UI und Daemon unter verschiedenen Benutzern
+  laufen — genau das macht das Paket. Ohne `group` bleiben Socket und Token
+  `0600`/root-only und `panel-web` kann den Daemon nicht erreichen.
+* `db` muss in einem Verzeichnis liegen, das `panelweb` schreiben darf
+  (im Paket `/var/lib/kodimans-panel-web`, per `StateDirectory=`).
+* `trust_proxy = true` nur setzen, wenn die UI **ausschließlich** über den
+  Reverse Proxy erreichbar ist. Dann bekommen Session- und CSRF-Cookie
+  `Secure`, sobald der Proxy `X-Forwarded-Proto: https` meldet.
+* `acme_email` ist die Kontaktadresse des Let's-Encrypt-Kontos. Sie gehört
+  ausschließlich in **diese Datei auf dem Server**: nicht in ein `panel.toml` im
+  Repo (per `.gitignore` ausgeschlossen), nicht in Commits, Issues oder
+  Bug-Reports. `panelctl config` gibt sie im Klartext aus — Ausgabe nicht
+  weitergeben, Screenshots und Logs entsprechend behandeln.
+* `audit_keep_days` löscht Audit-Einträge, die älter sind, und ist standardmäßig
+  **nicht gesetzt**: Das Log ist der einzige Nachweis, wer was getan hat, also
+  ist das Wegräumen eine Betriebsentscheidung. `0` wird als Fehler abgelehnt
+  (es würde alles löschen). `panel-web` räumt selbst auf — einmal beim Start und
+  danach täglich — und schreibt einen Eintrag `audit_prune` mit der Anzahl der
+  entfernten Zeilen (Akteur `system`); die Seite `/audit` nennt die eingestellte
+  Frist. Die Änderung greift nach `systemctl restart panel-web`.
+* **PHP (optional):** `sudo apt install php8.3-fpm` (oder eine andere Version).
+  Danach im Site-Formular unter „PHP“ die passende Version wählen; der Daemon
+  schreibt `/etc/php/8.3/fpm/pool.d/<slug>.conf` und lädt `php8.3-fpm` neu.
+  Ohne installierte Version lehnt er die Site mit „PHP 8.3 is not installed“
+  ab, statt auf einen Socket zu zeigen, den es nie gibt. Mehrere Versionen
+  parallel sind möglich — jede Site wählt ihre eigene. Der Pool läuft als
+  `www-data`, `open_basedir` erlaubt nur `<www>/<slug>` und `/tmp`, und
+  `exec`/`shell_exec`/`system`/`proc_open` sind gesperrt; wer Composer oder
+  WP-CLI *im Web-Kontext* braucht, muss diese Liste bewusst anpassen (nicht
+  empfohlen) und `php8.3-fpm` danach neu laden.
+* Nach Änderungen: `sudo systemctl restart paneld panel-web`.
+
+Prüfen:
+
+```bash
+sudo panelctl doctor      # Pfade, nginx-Version, Rechte, Daemon
+sudo panelctl ping        # pong von paneld
+systemctl status paneld panel-web --no-pager
+```
+
+`panelctl` liest die Konfiguration in dieser Reihenfolge: `PANEL_CONFIG`,
+`./panel.toml`, `/etc/kodimans/panel.toml`, sonst Profil-Defaults. Die
+Paket-Config ist `0640 root:kodimans` — als normaler Benutzer bricht `panelctl`
+deshalb mit `cannot read /etc/kodimans/panel.toml` ab, statt still mit Defaults
+zu arbeiten (dann stünde dort z. B. `/var/lib/paneld/panel.db` statt des
+konfigurierten UI-Pfads). Also `sudo` benutzen oder den Admin in die Gruppe
+`kodimans` aufnehmen.
+
+## 4. Reverse Proxy für die UI
+
+nginx bekommt einen eigenen Vhost für die Panel-Domain. `paneld` verwaltet nur
+`/etc/nginx/sites-available/*.conf`; dieser Vhost liegt bewusst unter einem
+eigenen Namen (`kodimans-panel-ui`), damit kein Panel-Deploy ihn anfasst.
+
+Das Paket legt eine fertige Vorlage unter
+`/usr/share/doc/kodimans-panel/examples/kodimans-panel-ui.conf` ab — HTTP auf
+Port 80 als `default_server`, gedacht für eine Kiste ohne eigene Domain. Sie
+wird **nicht** automatisch aktiviert:
+
+```bash
+sudo install -m 0644 /usr/share/doc/kodimans-panel/examples/kodimans-panel-ui.conf \
+  /etc/nginx/sites-available/kodimans-panel-ui
+sudo ln -sfn ../sites-available/kodimans-panel-ui /etc/nginx/sites-enabled/
+sudo rm -f /etc/nginx/sites-enabled/default   # sonst gewinnt die Willkommensseite
+sudo nginx -t && sudo systemctl reload nginx
+curl -s http://<server>/healthz               # {"status":"ok", …}
+```
+
+Für HTTPS mit eigener Domain stattdessen die TLS-Vorlage aktivieren:
+`kodimans-panel-ui-tls.conf` (liegt neben der HTTP-Fassung unter
+`/usr/share/doc/kodimans-panel/examples/`). Sie terminiert TLS auf 443, leitet
+Port 80 dorthin um und erwartet die Zertifikate unter
+`/etc/kodimans-panel/tls/{fullchain,privkey}.pem` — ein Pfad, der die CA
+offenlässt (siehe 4.1). Solange dort nichts liegt, scheitert `nginx -t` mit
+„cannot load certificate": der Vhost lässt sich nicht versehentlich ohne
+Zertifikat scharf schalten.
+
+```bash
+sudo rm -f /etc/nginx/sites-enabled/default
+sudo install -m 0644 /usr/share/doc/kodimans-panel/examples/kodimans-panel-ui-tls.conf \
+  /etc/nginx/sites-available/kodimans-panel-ui
+sudo ln -sfn ../sites-available/kodimans-panel-ui /etc/nginx/sites-enabled/
+sudo nginx -t                     # erst nach 4.1 erfolgreich
+```
+
+Beide Vorlagen drosseln den Login-POST und reichen `X-Real-IP` weiter; was
+dahinter schützt und wie man es prüft, steht in 4.4.
+
+Adressen und Ports in den Beispielen sind Platzhalter: `example.com` steht für
+die eigene Domain, `203.0.113.120` für die Adresse der VM und `51234` für einen
+vom Router vergebenen externen Port. Maßgeblich sind immer die Werte der eigenen
+Installation.
+
+### 4.1 Zertifikate per DNS-01 (IONOS-API)
+
+DNS-01 braucht **keinen** offenen Port und keine öffentliche IP — die CA liest
+einen TXT-Record, den der ACME-Client setzt und wieder entfernt. Das ist die
+Variante für Anschlüsse mit dynamischer IPv4 oder ohne Portfreigabe. Sie
+funktioniert auch für Wildcards (`*.example.com`), deckt also später
+eigene Sites mit ab.
+
+Client ist [`acme.sh`](https://github.com/acmesh-official/acme.sh) — ein
+Shell-Skript ohne Laufzeitabhängigkeiten; für IONOS bringt es das Plugin
+`dns_ionos` mit, es braucht also kein pip und kein Fremdpaket.
+
+```bash
+# 1. API-Key im IONOS-Kundenbereich anlegen (DNS-API, Prefix + Secret).
+#    Den Key nicht in eine Datei im Repo schreiben, sondern hierher:
+sudo install -d -m 0700 /etc/kodimans-panel/acme
+sudo tee /etc/kodimans-panel/acme/ionos.env >/dev/null <<'EOF'
+IONOS_PREFIX=hier-den-prefix
+IONOS_SECRET=hier-das-secret
+EOF
+sudo chmod 600 /etc/kodimans-panel/acme/ionos.env
+
+# 2. acme.sh installieren und das Konto bei Let's Encrypt registrieren.
+#    read ohne Echo: die Adresse steht danach in der History von root und im
+#    ACME-Konto unter /root/.acme.sh - im Repo nirgends.
+read -rs -p 'ACME-Kontaktadresse: ' ACME_EMAIL; echo
+curl -sSfL https://get.acme.sh | sudo sh
+sudo /root/.acme.sh/acme.sh --register-account -m "$ACME_EMAIL" --server letsencrypt
+unset ACME_EMAIL
+
+# 3. Zertifikat per DNS-01 bestellen. Erst mit --staging testen (Let's Encrypt
+#    begrenzt Fehlversuche pro Domain und Woche) - der echte Lauf braucht dann
+#    --force, weil acme.sh das Staging-Zertifikat sonst als gültig ansieht.
+sudo sh -c 'set -a; . /etc/kodimans-panel/acme/ionos.env; set +a; \
+  /root/.acme.sh/acme.sh --issue --dns dns_ionos --server letsencrypt \
+    -d example.com -d "*.example.com"'
+
+# 4. In das Verzeichnis des Vhosts ausliefern und nginx neu laden lassen.
+#    acme.sh erzeugt EC-Schlüssel (Verzeichnis *_ecc), deshalb --ecc - sonst
+#    findet --install-cert das Zertifikat nicht.
+sudo install -d -m 0700 /etc/kodimans-panel/tls
+sudo /root/.acme.sh/acme.sh --install-cert -d example.com --ecc \
+  --key-file       /etc/kodimans-panel/tls/privkey.pem \
+  --fullchain-file /etc/kodimans-panel/tls/fullchain.pem \
+  --reloadcmd      'systemctl reload nginx'
+```
+
+`--install-cert` schreibt die Dateien bei jeder Erneuerung neu und ruft
+`--reloadcmd` auf; acme.sh legt dafür selbst einen Cron-Eintrag an
+(`sudo crontab -l`, viermal täglich; von Hand: `acme.sh --cron`). Die
+IONOS-Zugangsdaten merkt es sich beim Bestellen in
+`/root/.acme.sh/account.conf` (`0600`, als `SAVED_IONOS_PREFIX` und
+`SAVED_IONOS_SECRET`). **Der Cron-Lauf liest `ionos.env` nicht**, er nimmt die
+gespeicherte Kopie: die Datei unter `/etc/kodimans-panel/acme/` ist die Quelle,
+aus der man bestellt, nicht die, aus der acme.sh später erneuert. Beim Rotieren
+müssen deshalb beide Stellen mit — siehe unten.
+
+Prüfen — solange für die Domain noch kein A-Record gesetzt ist, zeigt `curl`
+den Hostnamen per `--resolve` auf die eigene Maschine, damit die Kette trotzdem
+gegen den echten Trust-Store geprüft wird:
+
+```bash
+curl -sS --resolve example.com:443:127.0.0.1 \
+  https://example.com/healthz              # {"status":"ok", …}
+curl -sI https://example.com/ | head -3    # 303 nach /login
+openssl x509 -in /etc/kodimans-panel/tls/fullchain.pem -noout -subject -dates
+openssl x509 -in /etc/kodimans-panel/tls/fullchain.pem -noout -ext subjectAltName
+sudo journalctl -u nginx -n 20 --no-pager                     # nach dem Reload
+```
+
+Zwei Dinge, die DNS-01 **nicht** löst:
+
+* **Auflösung und Wege dorthin.** Das Zertifikat ist auch ohne A-Record gültig,
+  aber der Browser muss den Namen finden. Für ein Panel im LAN: Hosts-Datei,
+  lokaler DNS oder ein A-Record auf die private Adresse. Von außen muss zusätzlich
+  die Portfreigabe für 443 **bei dieser VM** landen — ist auf dem Router ein
+  anderes Gerät eingetragen (NAS, Web-Station), antwortet dessen Zertifikat und
+  der Name passt nicht.
+* **`tls = acme` für eigene Sites.** Das Panel bestellt selbst per **http-01**
+  (`acme_email`, siehe Abschnitt 3) und braucht dafür Port 80 von außen. Die
+  UI-Zertifikate aus 4.1 sind davon unabhängig — liegen 80/443 bei einem anderen
+  Gerät, bekommen auch die Sites des Panels kein Zertifikat.
+
+Wer 80/443 ohnehin von außen freigibt, kann die UI-Zertifikate auch mit certbot
+und http-01 holen und die beiden Pfade im Vhost auf
+`/etc/letsencrypt/live/<domain>/` zeigen lassen — DNS-01 ist nur der Weg ohne
+Portfreigabe.
+
+#### API-Key rotieren
+
+`kodimans-ddns` und `acme.sh` benutzen denselben Key, gespeichert an zwei
+Stellen:
+
+| Datei | wer liest sie |
+| --- | --- |
+| `/etc/kodimans-panel/acme/ionos.env` (`0600`, Verzeichnis `0700`) | `kodimans-ddns` für den A-Record, und `acme.sh` beim Bestellen von Hand |
+| `/root/.acme.sh/account.conf` (`SAVED_IONOS_PREFIX`, `SAVED_IONOS_SECRET`) | `acme.sh --cron`, also jede automatische Erneuerung |
+
+`kodimans-ddns` sucht zuerst `/etc/kodimans-panel/ionos.env` (flach) und dann
+`acme/ionos.env`; die ACME-Anleitung oben legt nur die zweite an. Wer beide
+hat, muss beide pflegen.
+
+Wer nur die erste ändert, sieht keinen Fehler: der A-Record wandert weiter, und
+die Erneuerung scheitert erst Wochen später — dann aber ohne Zertifikat.
+
+```bash
+# 1. Neuen Key im IONOS-Kundenbereich anlegen; den alten noch nicht löschen.
+sudoedit /etc/kodimans-panel/acme/ionos.env
+sudo chmod 600 /etc/kodimans-panel/acme/ionos.env
+
+# 2. DDNS zuerst - der billige Test, ob der Key überhaupt darf. Der Key kommt aus
+#    ionos.env, DDNS_ZONE aus ddns.env (4.2); ohne beide bricht der Lauf schon mit
+#    "DDNS_ZONE is not set" ab und hat den neuen Key nie angefasst.
+sudo sh -c 'set -a; . /etc/kodimans-panel/acme/ionos.env; \
+  . /etc/kodimans-panel/ddns.env; set +a; \
+  /usr/lib/kodimans-panel/kodimans-ddns --dry-run'
+sudo systemctl start kodimans-ddns.service
+sudo journalctl -u kodimans-ddns.service -n 5 -o cat --no-pager
+
+# 3. acme.sh die neue Kopie speichern lassen. Derselbe Lauf erneuert und belegt,
+#    dass DNS-01 mit dem neuen Key durchläuft - und schreibt Zertifikat und
+#    Schlüssel per --install-cert neu, inklusive nginx-Reload. -d nennt das
+#    Apex: dort liegt das Verzeichnis <domain>_ecc, an dem auch das Wildcard
+#    hängt (-d '*.example.com' findet es nicht).
+sudo sh -c 'set -a; . /etc/kodimans-panel/acme/ionos.env; set +a; \
+  /root/.acme.sh/acme.sh --renew -d example.com --ecc --force'
+
+# 3b. Beide Ablagen vergleichen. Der Prefix ist die öffentliche Hälfte des Keys,
+#     das Secret wird nie ausgegeben; die beiden Zeilen müssen gleich sein.
+sudo grep -o "SAVED_IONOS_PREFIX='[^']*'" /root/.acme.sh/account.conf
+sudo grep '^IONOS_PREFIX=' /etc/kodimans-panel/acme/ionos.env
+
+# 4. Erst wenn 2, 3 und 3b sauber waren, den alten Key im Kundenbereich löschen.
+openssl x509 -in /etc/kodimans-panel/tls/fullchain.pem -noout -dates
+sudo /root/.acme.sh/acme.sh --list
+```
+
+Zeigt 3b zwei verschiedene Prefixe, hat der Lauf in 3 nichts bestellt — acme.sh
+schreibt die Zugangsdaten erst, wenn es den TXT-Record setzt. Dann steht in
+`account.conf` weiter der alte Key, und die Erneuerung im Januar scheitert still;
+also den Abbruch in 3 suchen, nicht weiterrotieren. `--install-cert` aus 4.1
+bleibt dabei unverändert: der erneuerte Schlüssel samt Kette landet an denselben
+Pfaden, der `--reloadcmd` lädt nginx neu.
+
+`--force` ist nötig, weil acme.sh ein laufendes Zertifikat sonst als gültig
+ansieht und nichts bestellt; der Lauf zählt als eines der fünf Duplikate, die
+Let's Encrypt pro Woche und Namenssatz erlaubt. `--list` zeigt danach ein neues
+`Renew`-Datum. Wer die Erneuerung jetzt nicht auslösen will, muss mindestens die
+beiden `SAVED_IONOS_*`-Zeilen in `account.conf` von Hand ersetzen — belegt ist
+der neue Key dann aber erst beim nächsten fälligen Lauf.
+
+#### Ablauf überwachen
+
+Ein ausgefallener Cron-Lauf bleibt sonst unsichtbar: Let's Encrypt schreibt keine
+Mail, der Standard-Eintrag von acme.sh schickt seine Ausgabe nach `/dev/null`,
+und der Browser warnt erst, wenn das Zertifikat schon abgelaufen ist. Dafür
+liegt `panel-cert-check` im Paket — ein `openssl x509 -checkend` mit einer
+Meldung drumherum, das unter 30 Tagen Rest mit Exit-Code 1 endet. Der Timer
+macht daraus einen roten Unit-Status:
+
+```bash
+sudo systemctl enable --now panel-cert-check.timer   # täglich 06:17 ± 30 min
+systemctl list-timers panel-cert-check.timer
+sudo /usr/lib/kodimans-panel/panel-cert-check        # von Hand, mit Ausgabe
+systemctl --failed                                   # was der Timer gemeldet hat
+```
+
+| Restlaufzeit | Ausgabe | Exit |
+| --- | --- | --- |
+| mehr als 30 Tage | `valid until … (more than 30 days left)` | 0 |
+| weniger als 30 Tage | `expires on …` plus Hinweis auf `acme.sh --list` | 1 |
+| abgelaufen | `expired on …` | 1 |
+| Datei fehlt (kein ACME im Einsatz) | `does not exist - nothing to check` | 0 |
+
+Der Normalzustand liegt zwischen 30 und 90 Tagen: acme.sh erneuert 60 Tage nach
+der Ausstellung, also gut vier Wochen vor Ablauf. Eine Meldung bei 30 Tagen
+heißt deshalb nicht „das Zertifikat ist gleich weg“, sondern „der Lauf von vor
+vier Wochen ist ausgefallen“ — Zeit genug, den Key zu prüfen (siehe oben) und
+`--renew --force` nachzuholen. Früher gewarnt wird per Drop-in:
+
+```bash
+sudo systemctl edit panel-cert-check.service
+# [Service]
+# Environment=PANEL_CERT_WARN_DAYS=45
+```
+
+`PANEL_CERT_FILE` zeigt den Check auf einen anderen Pfad, wenn der Vhost sein
+Zertifikat woanders herholt (certbot, gekauft). Die Zertifikate der eigenen
+Sites (`tls = acme`) sind nicht sein Thema — die bestellt paneld beim nächsten
+Apply neu, sobald sie ablaufen.
+
+### 4.2 Von außen erreichbar: Portfreigabe und DNS
+
+Ein gültiges Zertifikat allein bringt noch keinen Browser auf das Panel. Zwei
+Dinge fehlen: eine Portfreigabe, die auf **diese** VM zeigt, und ein A-Record,
+der dem Anschluss folgt.
+
+**Portfreigabe.** Sind 80/443 am Router schon an ein anderes Gerät vergeben (NAS,
+Router-Oberfläche), nimmt man einen freien Port und lässt ihn auf 443 der VM
+zeigen — Beispiel `8443 → 203.0.113.120:443`. Die URL trägt den Port dann mit:
+`https://example.com:8443`. `ufw` braucht dafür **keine** neue Regel:
+der Router übersetzt auf 443, das die VM ohnehin anbietet.
+
+Ist auch der gewünschte Port schon belegt — an einem Anschluss mit mehreren
+Diensten schnell der Fall —, vergibt FRITZ!OS beim Anlegen einen freien Port und
+trägt ihn in die Liste ein (im Beispiel `51234`). Maßgeblich ist immer
+die Nummer in dieser Liste, nicht die im Beispiel; genau diese Nummer muss in der
+URL stehen. Bei belegtem 8443 landet man sonst bei dem Dienst, der den Port hält
+— im Zweifel erkennt man das am fremden Zertifikat.
+
+Belegt ist dabei nur der **äußere** Port: 443 ist am Router genau einmal vergeben,
+an das Gerät, das heute antwortet. Der *interne* Port gehört zum Zielgerät — 443
+auf der VM kollidiert nicht mit 443 auf dem NAS. Viele Oberflächen bieten für
+Freigaben aber nur Vorlagen an („HTTP-Server", „HTTPS-Server"), die äußeren *und*
+inneren Port auf 443 setzen; dann meldet der Router „443 ist bereits belegt",
+obwohl nur die Vorlage falsch gewählt ist. In der FRITZ!Box ist der freie Weg
+*Internet → Freigaben → Portfreigaben → Gerät → „Andere Anwendung"*,
+Protokoll TCP, extern 8443, intern 443 — für die 5690 Pro steht der Klickweg
+mit Vorbereitung und Fehlerbildern in 4.3. Kann ein Router äußeren und inneren
+Port gar nicht unterscheiden, lässt man nginx zusätzlich auf der Zielnummer
+hören (`listen 8444 ssl;` im Vhost plus `sudo ufw allow 8444/tcp`), gibt
+8443 → 8444 weiter und setzt die Weiterleitung aus dem 80er-Block auf
+`return 301 https://$host:8443$request_uri;` — sonst schickt sie den Aufruf
+weiter an 443 und damit an das andere Gerät.
+
+**DNS.** Hängt der Anschluss an einer dynamischen IPv4, muss der A-Record
+mitwandern. Das Paket bringt dafür `kodimans-ddns` mit — es liest die aktuelle
+öffentliche Adresse und legt den A-Record über die IONOS-API an bzw. zieht ihn
+nach. Der Timer ist bewusst **nicht** aktiviert: ob der Anschluss überhaupt von
+außen erreichbar sein soll, entscheidet der Betreiber.
+
+```bash
+# Einstellungen (der API-Key liegt in /etc/kodimans-panel/acme/ionos.env, siehe 4.1):
+sudo install -m 0600 /dev/null /etc/kodimans-panel/ddns.env
+sudo tee /etc/kodimans-panel/ddns.env >/dev/null <<'EOF'
+DDNS_ZONE=example.com
+# DDNS_RECORD=panel.example.com   # Unterdomain statt Apex
+DDNS_TTL=60
+EOF
+
+# Erst ansehen, was passieren würde, dann scharf schalten. Der Timer liest die
+# Datei selbst; von Hand muss sie in die Umgebung:
+sudo sh -c 'set -a; . /etc/kodimans-panel/ddns.env; set +a; \
+  /usr/lib/kodimans-panel/kodimans-ddns --dry-run'
+sudo systemctl enable --now kodimans-ddns.timer
+sudo systemctl start kodimans-ddns.service
+```
+
+Den Lauf prüfen:
+
+```bash
+sudo journalctl -u kodimans-ddns.service -n 5 -o cat --no-pager
+sudo systemctl list-timers kodimans-ddns.timer --no-pager
+dig +short A example.com
+```
+
+Die Meldung `already points at …` heißt: nichts zu tun. Geschrieben wird nur,
+wenn sich die Adresse ändert — und dann steht es im Journal, auch mit `--quiet`.
+`DDNS_TTL=60` ist Absicht: nach einem Reconnect soll der Name in einer Minute
+wieder stimmen. Ein A-Record am Apex stört vorhandene MX-Einträge nicht, Mail und
+Web hängen an verschiedenen Record-Typen.
+
+Der Key ist derselbe wie für die Zertifikate aus 4.1, liegt aber in zwei Ablagen:
+`kodimans-ddns` liest `ionos.env`, die automatische Erneuerung von acme.sh die
+Kopie in `/root/.acme.sh/account.conf`. Beim Rotieren müssen beide mit — die
+Reihenfolge steht in 4.1 unter „API-Key rotieren".
+
+Firewall: nur 22/80/443 nach außen, `8443` bleibt auf Loopback (der
+Panel-Prozess hört dort lokal; von außen kommt der Verkehr über 443 bzw. über
+die Portfreigabe aus 4.2).
+
+```bash
+sudo ufw allow 'Nginx Full' && sudo ufw allow OpenSSH && sudo ufw enable
+```
+
+### 4.3 FRITZ!Box 5690 Pro: die Freigabe Schritt für Schritt
+
+Die 5690 Pro läuft mit FRITZ!OS 8; die Menüs heißen dort wie hier beschrieben.
+Die Vorbereitung ist wichtiger als der Klick selbst, weil eine Freigabe auf ein
+Gerät ohne feste Adresse nach dem nächsten DHCP-Lauf ins Leere zeigt.
+
+**Vorbereitung.** In der FRITZ!Box-Oberfläche (`http://fritz.box`):
+
+1. *Heimnetz → Netzwerk → Netzwerkeinstellungen → Tab „IPv4-Adressen"*.
+2. Zeile der VM (`panel-test`) suchen. Steht dort „IP-Adresse
+   automatisch beziehen", Haken bei **„Diesem Netzwerkgerät immer die gleiche
+   IPv4-Adresse zuweisen"** setzen und `203.0.113.120` eintragen — dieselbe
+   Adresse, auf die die Freigabe zeigt.
+3. In derselben Zeile: **„Selbstständige Portfreigaben für dieses Gerät
+   erlauben"** muss **aus** sein. Sonst darf Software auf der VM per UPnP selbst
+   Löcher in die Firewall bohren, und die Liste der Freigaben ist nicht mehr
+   vollständig unter Kontrolle.
+4. Prüfen, dass die VM unter `203.0.113.120` erreichbar ist
+   (`ping 203.0.113.120`, `ssh <benutzer>@203.0.113.120`). Erst danach die
+   Freigabe anlegen.
+
+**Freigabe anlegen.** *Internet → Freigaben → Tab „Portfreigaben"*:
+
+1. In der Liste der Geräte `panel-test` auswählen.
+2. **„Neue Portfreigabe"** anklicken (in älteren FRITZ!OS „Freigabe
+   hinzufügen"). Der Dialog hat zwei Bereiche — *IPv4* und *IPv6*. Nur IPv4 ist
+   nötig, weil der A-Record auf IPv4 zeigt.
+3. Feld **„Anwendung"**: **„Andere Anwendung"** wählen. Die Vorlagen
+   „HTTP-Server" und „HTTPS-Server" setzen außen **443** und lösen deshalb die
+   Meldung „Port 443 ist bereits durch eine andere Portfreigabe belegt" aus,
+   obwohl die VM nichts damit zu tun hat (siehe 4.2).
+4. **„Bezeichnung"**: `Panel-UI` — der Text erscheint später in der Liste.
+5. **„Protokoll"**: `TCP`. Kein UDP, kein Portbereich.
+6. **„Port an Gerät"**: `443`.
+7. **„Port extern"**: `8443`. Ist der Port belegt, setzt die Box einen freien ein
+   (siehe 4.2) — die Nummer, die am Ende in der Liste steht, gilt.
+8. Bestätigen. In der Liste steht danach eine Zeile `Panel-UI`, z. B. 51234 → 443,
+   Status aktiv. Diese Nummer notieren: sie gehört in die URL. Es darf **keine**
+   zweite Zeile für dieselbe VM mit extern 443 existieren.
+
+**Nach der Freigabe prüfen.** Der ehrlichste Test kommt vom Mobilfunknetz (WLAN
+am Telefon aus, Browser oder `curl`) — mit dem externen Port **aus der Liste**:
+
+```bash
+PORT=51234   # Nummer aus der Freigabe eintragen
+curl -sS -o /dev/null -w '%{http_code} verify=%{ssl_verify_result}\n' \
+  "https://example.com:$PORT/healthz"
+```
+
+Erwartet: `200 verify=0` und in `/healthz` ein `"status":"ok"`. Aus dem LAN
+funktioniert derselbe Aufruf meist auch, weil FRITZ!OS die Freigabe für eigene
+Clients zurückspiegelt (NAT-Loopback) — ein Erfolg von innen beweist also noch
+nicht, dass es von außen geht.
+
+**Wenn es nicht geht**, sagt das Symptom meist schon, wo es hängt:
+
+- **`000` oder Zeitüberschreitung** — die Regel fehlt, zeigt auf ein anderes
+  Gerät, der Port in der URL ist nicht der aus der Liste, oder die VM hat
+  inzwischen eine andere Adresse (Vorbereitung, Punkt 2).
+- **Zertifikat eines anderen Geräts** (`CN=nas.example.net`, `CloudFlare
+  Origin Certificate` o. ä.) — es antwortet ein fremder Dienst: falscher Port in
+  der URL, oder die Freigabe zeigt auf das falsche Gerät.
+- **`502 Bad Gateway`, Zertifikat in Ordnung** — Router und nginx sind in
+  Ordnung, das Panel läuft aber nicht: `sudo systemctl status paneld panel-web`
+  auf der VM.
+- **`no alternative certificate subject name matches`** — der Name passt nicht
+  zum Zertifikat: A-Record bzw. `DDNS_RECORD` prüfen.
+- **`200`, aber `verify` ≠ 0** — das Zertifikat ist abgelaufen:
+  `sudo /root/.acme.sh/acme.sh --list` und den Cron-Lauf im Journal ansehen.
+
+**Zwei Dinge, die man an dieser Box nicht zusätzlich braucht:**
+
+- *DynDNS der FRITZ!Box* (*Internet → Freigaben → DynDNS*) kann denselben
+  A-Record ebenfalls pflegen. Nicht beides: entweder die Box oder
+  `kodimans-ddns`. Zwei Schreiber auf demselben Record erzeugen nur Rauschen,
+  und die Box kennt nur die Adresse, die sie selbst erfragt hat.
+- *IPv6-Portfreigaben* (Pinholes) sind unnötig, solange der Name nur als
+  A-Record existiert. Ein AAAA-Record würde Browser auf IPv6 umlenken, wo keine
+  Freigabe liegt — der Aufruf liefe dann ins Timeout.
+
+### 4.4 Brute-Force-Bremse vor dem Login
+
+Sobald `/login` aus dem Internet erreichbar ist, wird es durchprobiert. Vier
+Schichten halten das auf:
+
+| Schicht | Wo | Verhalten |
+|---|---|---|
+| Konto-Sperre | `panel-web` | 5 Fehlversuche auf **ein** Konto von **einem** Client → 30 s, dann 60/120/240 s, Deckel 5 min |
+| Client-Sperre | `panel-web` | 5 Fehlversuche von **einem** Client über **beliebig viele** Konten → dieselbe Staffel ab 5 |
+| Anfrage-Drossel | nginx (`limit_req`) | 20 Login-POSTs pro Minute und Client, Spitze 5, danach 429 |
+| Adress-Sperre | `fail2ban` | Beispiel: 6 Fehlversuche in 10 min → 1 h alle Ports gesperrt |
+
+Die beiden `panel-web`-Schichten sind ohne Zutun aktiv. Die Client-Sperre —
+und die richtige Adresse im Audit-Log — setzt `trust_proxy` voraus:
+
+```bash
+grep -n trust_proxy /etc/kodimans/panel.toml    # muss `true` sein
+sudo systemctl restart panel-web                 # erst nach der Änderung
+```
+
+`panel-web` sieht hinter nginx nur `127.0.0.1`; ohne `trust_proxy` steht diese
+Adresse bei jeder Anmeldung im Audit-Log, und die Client-Sperre bleibt aus —
+dann lässt sich die Konto-Sperre mit wechselnden Benutzernamen umgehen. Der
+Wert wird nur geglaubt, wenn die Anfrage wirklich von der Loopback-Adresse
+kommt, und als Client-Adresse zählt `X-Real-IP` des Proxys bzw. der **letzte**
+Eintrag von `X-Forwarded-For`: ein selbst mitgeschicktes `X-Forwarded-For`
+verschiebt die Sperre also nicht auf eine fremde Adresse.
+
+**Die Drossel im Proxy** steht in beiden nginx-Vorlagen (Abschnitt 4). Wer eine
+eigene `location /`-Konfiguration benutzt, ergänzt beides von Hand — die
+`map`/`limit_req_zone`-Zeilen gehören in den `http`-Kontext, also vor die
+`server`-Blöcke:
+
+```nginx
+# Nur POSTs zählen: der Schlüssel ist für alle anderen Methoden leer, und ein
+# leerer Schlüssel schaltet limit_req ab. Die Login-Seite (GET) bleibt frei.
+map $request_method $panel_login_key {
+    default "";
+    POST    $binary_remote_addr;
+}
+limit_req_zone $panel_login_key zone=panel_login:10m rate=20r/m;
+
+server {
+    # ...
+    location = /login {
+        limit_req zone=panel_login burst=5 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:8443;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;          # für Audit + Client-Sperre
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+Danach prüfen. Die `422` stammen von `panel-web` (axum lehnt das unvollständige
+Formular ab), die `429` vom Proxy — genau darum geht es:
+
+```bash
+BASE=https://panel.example.com
+for i in $(seq 1 8); do curl -s -o /dev/null -w '%{http_code} ' "$BASE/login"; done; echo
+# 200 200 200 200 200 200 200 200      (GET bleibt ungedrosselt)
+for i in $(seq 1 8); do curl -s -o /dev/null -w '%{http_code} ' -X POST -d x=1 "$BASE/login"; done; echo
+# 422 422 422 422 422 429 429 429      (Spitze 5, dann 429 vom Proxy)
+```
+
+Welcher Code von wem kommt — wichtig für die Fehlersuche:
+
+| Code | von wem | heißt |
+|---|---|---|
+| `200` | `panel-web` | Login-Seite (GET, nie gedrosselt) |
+| `422` | axum | Formular unvollständig, die Passwortprüfung läuft gar nicht erst |
+| `400` | `panel-web` | `csrf`-Feld fehlt oder passt nicht zum Cookie |
+| `401` | `panel-web` | Passwort falsch — **das** zählt als Fehlversuch |
+| `429` | nginx / `panel-web` | gedrosselt bzw. nach fünf Fehlversuchen gesperrt |
+
+`422` und `400` zählen bewusst weder in die Sperre noch in die fail2ban-Jail: sie
+erreichen die Passwortprüfung nie. Wer ein Prüfskript schreibt, braucht deshalb
+das CSRF-Paar (`rp_csrf`-Cookie plus `csrf`-Feld aus der Seite) — sonst sind
+seine Versuche für jede Zählung unsichtbar.
+
+**Adress-Sperre mit `fail2ban`** (optional, weil es Adressen sperrt — deshalb
+liegt es nur als Beispiel bei):
+
+```bash
+sudo apt install fail2ban
+sudo install -m 0644 \
+  /usr/share/doc/kodimans-panel/examples/fail2ban/kodimans-panel-login.conf \
+  /etc/fail2ban/filter.d/
+sudo install -m 0644 \
+  /usr/share/doc/kodimans-panel/examples/fail2ban/kodimans-panel-login.local \
+  /etc/fail2ban/jail.d/
+# Eigene öffentliche Adresse ergänzen, BEVOR scharf geschaltet wird
+sudo sed -i "s#^ignoreip = \(.*\)#ignoreip = \1 $(curl -4 -s https://api.ipify.org)#" \
+  /etc/fail2ban/jail.d/kodimans-panel-login.local
+# Filter gegen das echte Log prüfen: erwartet werden Treffer, keine Fehler
+sudo fail2ban-regex /var/log/nginx/access.log \
+  /etc/fail2ban/filter.d/kodimans-panel-login.conf
+sudo systemctl restart fail2ban
+sudo fail2ban-client status kodimans-panel-login
+```
+
+Die letzte Ausgabe hat zwei Zeilen, an denen man nicht vorbeilesen sollte — beide
+Fehler wären sonst still, also ohne Fehlermeldung und ohne Wirkung:
+
+* Unter dem Filter muss **`File list: /var/log/nginx/access.log`** stehen. Steht
+  dort `Journal matches:`, liest die Jail das Journal statt der Datei: Debian und
+  Ubuntu setzen in `jail.d/defaults-debian.conf` `backend = systemd`, damit fällt
+  `logpath` unter den Tisch. Das Beispiel-Jail setzt deshalb `backend = auto`.
+* `fail2ban-regex` muss Zeilen **treffen** (`matched`, nicht `missed`). fail2ban
+  schneidet den erkannten Zeitstempel vor dem Abgleich heraus, aus
+  `[29/Nov/2026:12:01:49 +0000]` bleibt `[]` — deshalb steht im Filter
+  `\[[^\]]*\]` und nicht `+`.
+
+Sperre absichtlich auslösen (die eigene Adresse muss dafür aus `ignoreip` raus,
+sonst passiert nichts — danach wieder eintragen und `unbanip`):
+
+```bash
+for i in 1 2 3 4 5 6 7; do
+  curl -s -o /dev/null -w '%{http_code} ' -b /tmp/cj -c /tmp/cj \
+    -d "csrf=$TOKEN" -d 'username=probe' -d "password=x$i" "$BASE/login"
+done; echo
+sudo fail2ban-client status kodimans-panel-login    # Probe-Adresse unter Banned
+sudo fail2ban-client set kodimans-panel-login unbanip 203.0.113.7
+```
+
+Der Filter trifft `POST /login` mit `401` oder `429` und nimmt die Adresse aus
+`$remote_addr`, also von nginx selbst. `ignoreip` enthält alle privaten Netze:
+wer aus dem LAN kommt, ist kein Angreifer, und ein eigener Tippfehler soll die
+eigene Adresse nicht sperren. Wer von außen arbeitet, trägt seine öffentliche
+Adresse dort zusätzlich ein — sonst sperrt man sich selbst für eine Stunde aus.
+Von Hand aufheben:
+
+```bash
+sudo fail2ban-client set kodimans-panel-login unbanip 203.0.113.7
+```
+
+Die Jail sperrt alle Ports der Adresse, weil das Panel hinter einer Freigabe auf
+einem beliebigen externen Port laufen kann, in der VM aber immer 443 ankommt.
+Für IPv6-Clients zusätzlich `banaction = ip6tables-allports` (oder
+`nftables-allports`) setzen.
+
+Eine Nebenwirkung, die man beim Installieren mitbekommt: `fail2ban` bringt die
+Jail **`sshd`** aktiv mit, und deren `ignoreip` kennt nur Loopback. Ein paar
+vertippte SSH-Logins aus dem LAN würden also den einzigen Zugang zur Maschine
+sperren. Wer im Heimnetz arbeitet, ergänzt die privaten Bereiche einmal global:
+
+```bash
+sudo tee /etc/fail2ban/jail.local >/dev/null <<'EOF'
+[DEFAULT]
+ignoreip = 127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+EOF
+sudo systemctl restart fail2ban
+sudo fail2ban-client get sshd ignoreip      # muss die LAN-Bereiche zeigen
+```
+
+Die Panel-Jail setzt `ignoreip` selbst und ist davon nicht betroffen — dort steht
+die eigene öffentliche Adresse zusätzlich drin.
+
+Die Sperren von `panel-web` liegen **im Speicher**: `sudo systemctl restart
+panel-web` hebt sie sofort auf — der Notausgang, wenn man sich selbst
+ausgesperrt hat und die Wartezeit nicht abwarten will.
+
+## 5. Erster Start
+
+1. `https://panel.example.com/setup` öffnen und den ersten Admin anlegen
+   (mindestens 12 Zeichen, kein Benutzername im Passwort).
+2. Unter **Sites → + neue Site** eine statische Site anlegen; die Domain muss
+   auf den Server zeigen.
+3. Unter **Deploy** entweder ein ZIP hochladen oder eine Git-Quelle
+   (`https://…` + Branch) speichern und ziehen. Die Webhook-URL
+   `https://panel.example.com/hooks/git/<slug>/<token>` in der Forge eintragen.
+   Optional auf derselben Seite ein **Webhook-Secret** setzen: dann signiert die
+   Forge den Body (`X-Hub-Signature-256` bei GitHub/Gitea, `X-Gitlab-Token` bei
+   GitLab), und unsignierte Aufrufe werden mit 401 abgewiesen. Ohne Secret
+   genügt wie bisher die Adresse; deployt wird nur ein Push auf den Branch,
+   höchstens einmal pro Site alle zehn Sekunden.
+4. `tls = acme` funktioniert erst, wenn `acme_email` gesetzt und `paneld` neu
+   gestartet ist.
+
+## 6. Betrieb
+
+**Deploys und Rollback von der Kommandozeile** (derselbe Weg wie die UI, ohne
+Browser — für Skripte und Cronjobs):
+
+```bash
+sudo panelctl deploy zip shop --file build/shop.zip
+sudo panelctl deploy git shop --repo https://github.com/owner/shop.git --branch main
+sudo panelctl release list shop       # neueste zuerst, das aktive Release mit "(active)"
+sudo panelctl release activate shop <release>   # Rollback, nur der Symlink wandert
+sudo panelctl release remove shop <release>     # aktives Release wird verweigert
+```
+
+Ein Deploy braucht eine vorhandene Site (`panelctl site apply` zuerst), und die
+Archivgrenze ist dieselbe wie in der UI (64 MiB, übertragen in 512-KiB-Chunks
+über den Socket). Release-Namen stammen aus `release list`; ein Rollback ist
+beliebig oft in beide Richtungen möglich, weil dabei keine Dateien kopiert oder
+gelöscht werden.
+
+**Logs.** Die Vhost-Logs (`/<slug>.access.log` und `.error.log`) zeigt das
+Panel unter **Sites → Logs** (Access/Fehler, 100–500 Zeilen; der Daemon liest
+sie, `panelweb` hat keine Rechte auf `/var/log/nginx`). Am Terminal:
+
+```bash
+sudo tail -f /var/log/nginx/<slug>.error.log
+```
+
+**Logs der Panel-Dienste** (journald, nichts zu rotieren):
+
+```bash
+journalctl -u paneld -f
+journalctl -u panel-web -f
+journalctl -u paneld --since '1 hour ago' | grep -i acme
+```
+
+**Passwort zurücksetzen.** Kommt niemand mehr ins Panel (Passwort vergessen,
+letzter Admin gesperrt), setzt root es auf der Shell neu — ohne Sitzung, mit
+denselben Regeln wie das Formular:
+
+```bash
+sudo panelctl account list                          # welcher Kontoname?
+sudo panelctl account password admin                # zweimal, ohne Echo
+printf '%s\n' 'Neues-langes-Passwort' | sudo panelctl account password admin --stdin
+```
+
+Alle Sitzungen dieses Kontos werden dabei aufgehoben (ein offener Browser landet
+auf der Anmeldung), und der Vorgang steht als `account_password_reset` im
+Audit-Log. Ein Neustart von `panel-web` ist nicht nötig.
+
+**Backup** — das Paket sichert nichts von selbst, bringt aber den Helfer mit:
+
+```bash
+sudo /usr/lib/kodimans-panel/panel-backup
+ls -l /var/backups/kodimans-panel
+```
+
+Ein Lauf legt vier Dateien ab: die UI-Datenbank (konsistenter Schnappschuss über
+`sqlite3 .backup`, ohne die CLI über `python3` — ein `cp` der laufenden Datei
+wäre torn), `/etc/paneld`, die nginx-Site-Dateien und `/var/www` inklusive
+`releases/` (ohne die alten Releases gäbe es nichts zum Zurückrollen).
+Dateien, die älter als 14 Tage sind, löscht derselbe Lauf. `PANEL_BACKUP_DIR`,
+`PANEL_BACKUP_KEEP_DAYS` und `PANEL_DB` überschreiben die Vorgaben.
+
+Nächtlich laufen lassen — der mitgelieferte Timer ist absichtlich **nicht**
+aktiviert, weil Ziel und Aufbewahrung Betriebsentscheidung sind:
+
+```bash
+sudo systemctl enable --now panel-backup.timer
+systemctl list-timers panel-backup.timer
+journalctl -u panel-backup
+```
+
+Im Panel zeigt **Backups** (`/backups`) dieselben Dateien mit Stand, Teil, Größe
+und Alter; fehlt eine Kopie der letzten zwei Tage, warnt die Seite, dass der
+Timer nicht läuft. **Backup jetzt starten** löst denselben Lauf aus
+(`systemctl start panel-backup.service`), ohne Shell. Gelesen wird im Daemon:
+das Verzeichnis gehört `root` und ist `0700`, weil die Kopien die Sitzungen und
+Passwort-Hashes enthalten. `PANEL_BACKUP_DIR` und `PANEL_BACKUP_KEEP_DAYS`
+müssen deshalb in **beiden** Units stehen (`paneld.service` und
+`panel-backup.service`), sonst zeigt die Seite ein anderes Verzeichnis an, als
+der Timer füllt.
+
+**Zertifikat.** Dasselbe Muster für den Ablauf der UI-Zertifikate (Hintergrund
+in 4.1): `panel-cert-check` endet rot, sobald weniger als 30 Tage Rest sind.
+Auch dieser Timer ist per Paket aus.
+
+```bash
+sudo systemctl enable --now panel-cert-check.timer
+systemctl list-timers panel-cert-check.timer
+journalctl -u panel-cert-check
+systemctl --failed          # hier steht der Lauf, wenn die Erneuerung hängt
+```
+
+Zurückspielen: Dateien an ihren Platz kopieren, `systemctl restart paneld
+panel-web`. Die Kopien liegen auf derselben Maschine; gegen einen Defekt der VM
+hilft nur eine zweite Kopie:
+
+```bash
+rsync -a --delete /var/backups/kodimans-panel/ ziel:/backup/kodimans-panel/
+```
+
+`/var/www/<slug>/releases` wächst mit jedem Deploy; die letzten fünf Releases
+bleiben, ältere räumt der Daemon beim Deployen auf, einzelne Releases lassen
+sich in der UI löschen (das aktive nicht).
+
+**Upgrade**:
+
+```bash
+sudo dpkg -i kodimans-panel_<neu>.deb   # Units werden daemon-reloaded
+sudo systemctl restart paneld panel-web
+sudo panelctl doctor
+```
+
+**Rollback eines Upgrades**: altes Paket installieren; `panel.db` bleibt
+kompatibel, weil Migrationen additiv sind.
+
+**Deinstallation**:
+
+```bash
+sudo dpkg -r kodimans-panel     # Dienste stoppen, Binaries/Units entfernen
+sudo dpkg -P kodimans-panel     # zusätzlich DB, /var/lib/paneld, /etc/paneld
+```
+
+`/var/www` wird **nie** vom Paket gelöscht — dort liegen die Websites.
+
+## 7. Härtung und Grenzen
+
+Die Units sind gehärtet (`ProtectSystem=strict`, `NoNewPrivileges`,
+`CapabilityBoundingSet`, `SystemCallFilter=@system-service`) und geben `paneld`
+nur frei, was es braucht: `/etc/nginx`, `/etc/paneld`, `/var/www`,
+`/var/lib/paneld`, `/var/lib/nginx`, `/var/log/nginx`, `/run/paneld`.
+
+Prüfen:
+
+```bash
+systemd-analyze security paneld.service
+systemd-analyze security panel-web.service
+systemd-analyze verify /usr/lib/systemd/system/paneld.service
+```
+
+Bewusst offen:
+
+* Das Paket ist **unsigniert**; für eine Weitergabe an Dritte fehlen ein
+  signiertes Repository und ein eigener GPG-Schlüssel.
+* `Maintainer:` in `packaging/debian/control.in` ist gesetzt
+  (`Kodiman Himself <Kodiman1402@users.noreply.github.com>`); Meldewege stehen in
+  [`SECURITY.md`](SECURITY.md).
+* Kein Off-Site-Backup und keine Benachrichtigung: der Backup-Helfer aus §6
+  kopiert auf dieselbe Maschine, sein Timer ist nicht voreingestellt aktiv, und
+  ACME-Fehler stehen nur im Journal.
+* Private Git-Repositories laufen über ein Zugangstoken mit `https://` (Feld auf
+  der Deploy-Seite, write-only). `ssh://`/Deploy-Keys und rekursive Submodules
+  (mehr als eine Ebene) werden noch nicht unterstützt.
+
+## 8. Smoke-Test
+
+Nach der Installation (oder in CI) prüft ein Skript die komplette Verdrahtung —
+Units, Rechte, Token, DB, `/healthz`, `panelctl`, den Backup-Helfer, den
+Zertifikats-Check, einen Site-Lebenszyklus, zwei ZIP-Deploys mit Rollback und
+einen Git-Deploy aus einem lokalen `file://`-Repo:
+
+```bash
+sudo ./packaging/smoke-test.sh
+```
+
+Upgrade und Deinstallation prüft `packaging/lifecycle-test.sh`. Es braucht
+zusätzlich ein `.deb` mit **höherer** Version, vergleicht die Installation vor
+und nach dem Upgrade (Vhost, Releases, `current`, `panel.db`, Conffile) und
+stellt sicher, dass ein `apt-get purge` `/var/www` und `/etc/nginx` nicht
+anfasst. Der Lauf ist destruktiv: er purged das Paket, DB und `/etc/kodimans`
+sind danach weg, die Websites bleiben. Sind schon fremde Sites aktiv, bricht er
+vor dem ersten Schreibzugriff ab — `--force` gehört nur auf eine Wegwerf-Maschine.
+
+```bash
+VERSION=0.1.3 ./packaging/build-deb.sh
+sudo ./packaging/lifecycle-test.sh --upgrade dist/kodimans-panel_0.1.3_amd64.deb
+```
+
+Für die Frage „kommt nach einem Neustart alles von selbst wieder hoch?" gibt es
+`packaging/proxmox/verify-vm.sh`. Es liest nur (keine Änderung am System) und
+prüft Units, failed Units, Socket/Token/DB, `/healthz`, `nginx -t`, die UI über
+Port 80, den Backup-Timer und die Firewall:
+
+```bash
+sudo ./packaging/proxmox/verify-vm.sh --require ufw,panel-backup.timer
+```
+
+Ohne `--require ufw,panel-backup.timer` sind Firewall und Timer nur Warnungen —
+beide sind optional und werden vom Paket nicht aktiviert. Exit-Code 1 bei jedem
+Fehlschlag, also auch in `ssh host 'sudo bash …'` hinter `&&` verwendbar.
+
+Über `ssh` braucht `sudo` ein Terminal, also `ssh -t host 'cd … && sudo …'`;
+ohne `-t` bricht der Lauf mit „a terminal is required to read the password" ab.
+
+## 9. Test in einer VM (optional)
+
+Wer die Installation vor dem Produktivsystem durchspielen will: `packaging/proxmox/`
+legt auf einem Proxmox-VE-Host eine Ubuntu-24.04-Wegwerf-VM an, installiert dort
+das Paket und fährt denselben Smoke-Test.
+
+```bash
+# auf dem Proxmox-Host
+./packaging/proxmox/create-vm.sh --vmid 902 --storage local-lvm --snippets local
+
+# auf der Workstation (arm64-Mac: --source baut das Paket in der VM)
+./packaging/proxmox/push-and-test.sh --host ubuntu@<vm-ip> --source
+
+# wenn fertig
+./packaging/proxmox/destroy-vm.sh --vmid 902
+```
+
+Ablauf, Snapshot/Rollback, manuelle Zusatzprüfungen (Wizard, Deploys, TLS) und
+Troubleshooting stehen in
+[`../packaging/proxmox/README.md`](../packaging/proxmox/README.md).

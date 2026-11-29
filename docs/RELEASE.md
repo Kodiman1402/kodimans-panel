@@ -1,0 +1,345 @@
+# Release-Checkliste
+
+Stand: Phase 5 abgeschlossen, **v0.1.8 getaggt** (Tag vom 30.11.2026). Das
+`.deb` ist in der Test-VM gebaut und geprüft, das APT-Repository lokal signiert
+und gegengeprüft; offen ist nur der Upload auf die feste Repo-Adresse.
+Öffentlich wird ein Einzel-Commit des Stands 0.1.8 im Repository
+`Kodiman1402/kodimans-panel`; die Entwicklungshistorie und das Betriebstagebuch
+bleiben im internen Repository. Diese Liste ist die Reihenfolge, in der aus
+dem Arbeitsstand ein Release wird.
+
+## 1. Vor der ersten Veröffentlichung
+
+* [x] `repository` in `Cargo.toml` (`[workspace.package]`) gesetzt und in allen
+      sechs Crates über `repository.workspace = true` geerbt. `homepage` fehlt
+      bewusst: ohne Projektseite zeigen crates.io und GitHub ohnehin auf
+      `repository`, und Cargo warnt, wenn beide identisch sind
+      (`redundant_homepage`). Sobald es eine Projektseite gibt, `homepage` im
+      Workspace ergänzen — dann reicht eine Zeile für alle Crates.
+* [x] `Maintainer:` in `packaging/debian/control.in` gesetzt
+      (`Kodiman Himself <Kodiman1402@users.noreply.github.com>` — Name wie im
+      Git-Autor, die Adresse ist eine GitHub-Kennung ohne Postfach, siehe
+      `docs/SECURITY.md`).
+* [x] `docs/SECURITY.md`: Meldeweg eingetragen — GitHub Security Advisories als
+      privater Weg, Issues für unkritische Befunde.
+* [ ] GitHub: *Settings → Code security → Private vulnerability reporting*
+      aktivieren — **im öffentlichen Repository**; im internen bringt die
+      Einstellung nichts. Nur im Web-UI möglich; der API-Aufruf
+      (`PUT /repos/…/private-vulnerability-reporting`) antwortet mit dem
+      hinterlegten Token `404`. Solange sie fehlt, bleiben Issues der einzige
+      Weg — für ausnutzbare Befunde der schlechteste.
+* [ ] `CHANGELOG.md`: Vergleichslinks ergänzen, sobald Tag und URL stehen.
+* [x] `LICENSE-MIT` / `LICENSE-APACHE`: Copyright-Inhaber bleibt
+      „Kodimans Server Panel contributors“ und passt zu `authors` in
+      `Cargo.toml`.
+
+## 2. Prüfen
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
+shellcheck packaging/*.sh packaging/apt/*.sh packaging/proxmox/*.sh packaging/debian/postinst packaging/debian/prerm packaging/debian/postrm packaging/bin/panel-backup packaging/bin/panel-cert-check
+cargo audit
+```
+
+CI (`.github/workflows/ci.yml`) macht dasselbe auf `ubuntu-24.04`, inklusive
+Paketbau, `systemd-analyze verify`, Installation und Smoke-Test. Ein eigener Job
+(`lifecycle`) prüft danach Upgrade und `apt purge` mit
+`packaging/lifecycle-test.sh` gegen ein zweites `.deb` mit höherer Version. Der
+Job `apt-repo` baut mit einem Wegwerf-Schlüssel ein signiertes Repository, prüft
+zuerst `build-repo-test.sh` (Metadaten ohne apt) und `new-key.sh` (sign-only) und
+lässt dann `packaging/apt/selftest.sh` prüfen, dass apt es akzeptiert und eine
+Manipulation ablehnt — einmal mit Dummy-Paketen (zwei Versionen), einmal mit dem
+echten `.deb`.
+
+## 3. Paket bauen und gegenprüfen
+
+```bash
+./packaging/build-deb.sh
+dpkg-deb --info dist/kodimans-panel_<version>_<arch>.deb
+dpkg-deb --contents dist/kodimans-panel_<version>_<arch>.deb
+```
+
+Kontrollpunkte: `./usr/bin/{paneld,panel-web,panelctl}`, die beiden
+Dienst-Units unter `/usr/lib/systemd/system` und die Helfer
+`panel-backup`, `panel-cert-check` und `kodimans-ddns` unter
+`/usr/lib/kodimans-panel/`, `sysusers.d`, `conffiles` enthält
+`/etc/kodimans/panel.toml`, `Depends: nginx, git, openssl, systemd, adduser`.
+
+Smoke-Test auf einem frischen Ubuntu 24.04 (VM oder Container mit systemd):
+
+```bash
+sudo dpkg -i dist/kodimans-panel_*.deb
+sudo ./packaging/smoke-test.sh
+```
+
+Danach der Lifecycle-Test: er installiert ein zweites `.deb` mit höherer
+Version über die laufende Installation (Vhost, Releases, `current`, `panel.db`
+und Conffile müssen unverändert bleiben), purged anschließend das Paket und
+verlangt, dass `/var/www` und `/etc/nginx` unangetastet sind, die Website weiter
+ausgeliefert wird und ein Reinstall die Site samt Historie wieder aufnimmt:
+
+```bash
+VERSION=0.1.8 ./packaging/build-deb.sh
+sudo ./packaging/lifecycle-test.sh --upgrade dist/kodimans-panel_0.1.8_amd64.deb
+```
+
+Manuell zusätzlich: Setup-Wizard, Site anlegen, Site bearbeiten (Name ändern →
+gleicher Slug, `?ok=updated`), Logs ansehen (Access/Fehler umschalten, `missing`
+bei einer Site ohne Request), `panelctl account list`, `panelctl account
+password` gegen eine Wegwerf-DB (Anmeldung danach, alte Sitzung abgelehnt),
+ZIP-Deploy, Git-Deploy mit Webhook (202), ein privates Repository per Token
+(`panelctl deploy git … --token-file`, danach Feld leeren und erneut ziehen:
+das gespeicherte Token muss weiter greifen), ein Repo mit Submodul,
+Rollback, Release löschen, Token-Rotation (alter Webhook → 404),
+`systemd-analyze security paneld.service`.
+
+Und einmal neu starten: `qm reboot <vmid>` auf dem Proxmox-Host, danach
+`sudo ./packaging/proxmox/verify-vm.sh --require ufw,panel-backup.timer`.
+Damit ist belegt, dass alle Units von selbst `enabled`+`active` zurückkommen und
+die UI auf Port 80 antwortet — der einzige Punkt, den weder CI noch Smoke-Test
+abdecken, weil beide auf einem laufenden System testen.
+
+Für diese Handarbeit auf einer echten VM (statt Container) gibt es
+[`../packaging/proxmox/README.md`](../packaging/proxmox/README.md): `create-vm.sh`
+legt eine Ubuntu-24.04-VM an, `push-and-test.sh` installiert das Paket (oder
+baut es in der VM, wenn die Workstation arm64 ist) und fährt den Smoke-Test,
+optional mit Snapshot und Rollback bei Fehlschlag. Vor einem Release ist das
+der Gegencheck zu CI, weil dort nur der Runner-Kernel getestet wird.
+
+## 3b. APT-Repository signieren und veröffentlichen
+
+Das `.deb` allein ist ein Download; damit `apt-get install kodimans-panel`
+funktioniert, braucht es einen signierten Index daneben. `packaging/apt/` macht
+das ohne `aptly`/`reprepro`, mit `dpkg-scanpackages` und `gpg`.
+
+Einmalig, auf der Release-Maschine (nicht in CI, nicht im Checkout):
+
+```bash
+./packaging/apt/new-key.sh --home /root/.gnupg/panel-archive \
+  --passphrase-file /root/.panel-archive.pass
+```
+
+Das Skript legt einen Signatur-Schlüssel (ed25519, `sign`-Only, kein
+Encrypt-Subkey) in einem eigenen `GNUPGHOME` mit `0700` an, exportiert den
+öffentlichen Teil als `kodimans-panel-archive.asc` und verweigert den zweiten
+Lauf, wenn schon ein Schlüssel existiert. Fingerprint notieren,
+`/root/.panel-archive.pass` und ein Backup des Homes getrennt vom Server
+aufbewahren: ohne den Schlüssel ist kein `apt-get update` mehr möglich, ein
+verlorener Schlüssel bedeutet für alle Clients einen Key-Wechsel von Hand
+(`deb [signed-by=…]` anpassen).
+
+Der Schlüssel läuft nach drei Jahren ab (`--expire 3y`). Abgelaufen ist er für
+apt so gut wie nicht vorhanden: jedes `apt-get update` scheitert, bis die Clients
+einen neuen Schlüssel importiert haben. Rechtzeitig verlängern — derselbe
+Fingerprint, kein Client muss etwas tun:
+
+```bash
+gpg --homedir /root/.gnupg/panel-archive --quick-set-expire <fingerprint> 3y
+APT_GPG_HOME=/root/.gnupg/panel-archive APT_GPG_KEY=<fingerprint> \
+  ./packaging/apt/build-repo.sh --export-key
+```
+
+Danach die neue `kodimans-panel-archive.asc` mit ausliefern.
+
+**Stand des Archivschlüssels (30.11.2026).** Fingerprint
+`84E59B6FC4ABC13A66E6877638D2F1971AF657DF`, gültig bis 30.11.2029, Keyring
+unter `~/.gnupg/kodimans-panel-archive` (`0700`, nur der Signaturschlüssel).
+Der private Teil ist **passphrasegeschützt**, die Passphrase liegt in
+`~/.panel-archive.pass` (`0600`) und `build-repo.sh` bekommt sie über
+`APT_GPG_PASSPHRASE_FILE`; ohne sie bricht das Signieren ab, statt ein
+unsigniertes Repository zu hinterlassen. Verschlüsseltes Backup des Keyrings:
+`dist/kodimans-panel-archive-key-20261130.tar.gz.gpg` (AES-256, dieselbe
+Passphrase) — das gehört an einen zweiten Ort, getrennt vom Rechner, auf dem
+signiert wird, und ohne die Passphrase ist es wertlos, also nicht daneben
+ablegen.
+
+Ein Vorläufer ohne Passphrase liegt unverändert unter
+`~/.gnupg/kodimans-panel-archive.prepassphrase-20261130`. Er hat nie einen
+Client erreicht; löschen, sobald das Repository unter der festen Adresse
+steht. Ein Passphraseschutz lässt sich nachträglich setzen
+(`gpg --homedir … --passwd`), ohne den Fingerprint zu ändern — nach dem ersten
+Client ist ein *Schlüsselwechsel* dagegen Handarbeit auf jeder Maschine, weil
+dort `signed-by=` auf die importierte Datei zeigt und apt `NO_PUBKEY` meldet.
+
+Pro Release:
+
+```bash
+./packaging/build-deb.sh
+./packaging/apt/build-repo-test.sh          # Metadaten, ohne apt und ohne gpg
+APT_GPG_HOME=/root/.gnupg/panel-archive \
+APT_GPG_KEY=<fingerprint> \
+APT_GPG_PASSPHRASE_FILE=/root/.panel-archive.pass \
+  ./packaging/apt/build-repo.sh --export-key
+./packaging/apt/selftest.sh --deb dist/kodimans-panel_*.deb
+```
+
+`build-repo.sh` kopiert jedes übergebene `.deb` in `pool/main/<prefix>/<name>/`
+(`lib*` → vier Zeichen, sonst der erste Buchstabe, wie Debian), indexiert mit
+`--multiversion` — alte Versionen bleiben drin, damit ein Rollback per
+`=version` geht — und schreibt `dists/stable/Release` mit `SHA256`-Sektion,
+`Release.gpg` und `InRelease`. Direkt danach prüft es die eigene Signatur
+(`gpg --verify`) und bricht ab, wenn sie nicht stimmt; ein halb signiertes
+Repository wird so nie veröffentlicht. `Date:` ist die einzige Zeile, die sich
+bei gleichem Inhalt ändert — Reproduzierbarkeit ist hier kein Ziel, die Signatur
+soll den Stand zertifizieren.
+
+Veröffentlichen heißt: den Inhalt von `dist/apt/` so ausliefern, dass
+`https://<domain>/dists/stable/InRelease` erreichbar ist (Webserver, Bucket/CDN,
+rsync — egal). Aktuell liegt er unter
+`https://kodiman1402.github.io/kodimans-panel-apt`; der Aufbau darunter
+(`dists/`, `pool/`) ist bei jeder Ablage gleich. Vor dem Hochladen
+`selftest.sh` laufen lassen: es
+baut das Repo mit einem Wegwerf-Schlüssel nach, prüft mit einem isolierten
+`apt-get update`, dass die übergebenen Versionen auflösbar sind, und verlangt,
+dass ein manipuliertes `Packages.gz` und eine Signatur mit fremdem Schlüssel
+abgelehnt werden. Das ist der einzige Test, der die Signatur *inhaltlich* prüft, statt nur
+ihre Existenz.
+
+Danach am Client einmalig:
+
+```bash
+curl -fsSL https://kodiman1402.github.io/kodimans-panel-apt/kodimans-panel-archive.asc \
+  | sudo tee /usr/share/keyrings/kodimans-panel-archive.asc >/dev/null
+echo 'deb [signed-by=/usr/share/keyrings/kodimans-panel-archive.asc] https://kodiman1402.github.io/kodimans-panel-apt stable main' \
+  | sudo tee /etc/apt/sources.list.d/kodimans-panel.list
+sudo apt-get update && sudo apt-get install kodimans-panel
+```
+
+Kein `apt-key`, kein `[trusted=yes]`: der Schlüssel gilt nur für dieses eine
+Repository.
+
+Direkt nach dem Upload einmal von außen prüfen, bevor irgendjemand den
+Client-Befehl bekommt:
+
+```bash
+curl -fsSI https://kodiman1402.github.io/kodimans-panel-apt/dists/stable/InRelease | head -1   # HTTP/2 200
+curl -fsS  https://kodiman1402.github.io/kodimans-panel-apt/dists/stable/InRelease | head -3   # -----BEGIN PGP SIGNED MESSAGE-----
+```
+
+Ein `403` ist kein Netzproblem: die Dateien liegen mit `0600` auf dem Server,
+weil der Upload die Rechte mitnimmt. `build-repo.sh` setzt sie inzwischen
+selbst auf `0644`, aber ein `rsync -p` oder ein Tar-Entpacken als anderer
+Benutzer kann das überschreiben — dann `chmod -R a+rX` über den veröffentlichten
+Baum und erneut prüfen.
+
+### GitHub Pages als Ablage
+
+Das Archiv liegt im eigenen öffentlichen Repository `kodimans-panel-apt` auf dem
+Branch `gh-pages`, nicht im Quellcode-Repository: dort ist `dist/` per
+`.gitignore` ausgeschlossen, und ein öffentliches Quellcode-Repository hätte die
+`.deb` nur unnötig mit der eigenen Historie vermischt. Der Branch enthält genau
+den Inhalt von `dist/apt/` plus eine leere `.nojekyll` — ohne diese Datei
+verarbeitet Jekyll den Baum und liefert Teile davon nicht aus.
+
+```bash
+rm -rf /tmp/apt-pages && mkdir -p /tmp/apt-pages
+cp -R dist/apt/. /tmp/apt-pages/ && cd /tmp/apt-pages
+touch .nojekyll && git init -q -b gh-pages
+git add -A && git commit -q -m "apt: Index und Pakete <version>"
+git push -f https://github.com/Kodiman1402/kodimans-panel-apt.git gh-pages
+cd - && rm -rf /tmp/apt-pages
+```
+
+Der Force-Push ist Absicht: jeder Release-Stand ist ein einzelner Commit ohne
+Vorgeschichte, sonst summieren sich die ~27 MB pro Release in der Historie.
+Danach wie oben prüfen; der erste Build braucht bei Pages meist eine Minute.
+Wer keine öffentliche Ablage betreiben will, liefert denselben Baum per
+`rsync -av --delete --chmod=D755,F644` auf einen eigenen Webserver aus —
+`.nojekyll` ist dort überflüssig, die Rechteprüfung nicht.
+
+Der Branch braucht eine `index.html`: mit `.nojekyll` generiert Pages keine
+Verzeichnisliste, die Wurzel der Pages-URL antwortet sonst mit `404`, während
+`dists/…` und die `.deb` längst erreichbar sind. Die Release-Seite mit den
+`.deb` als Assets gehört ins selbe öffentliche Repository: erst als **Draft**
+anlegen, dann Assets hochladen, dann `draft: false` — und `tag_name` in jedem
+`PATCH` mitsetzen, sonst verliert der Eintrag seine Tag-Bindung und heißt
+`untagged-…`. Nach einem Force-Push auf `gh-pages` den Release-Tag nachziehen
+(`git tag -f v0.1.8 <commit> && git push -f origin refs/tags/v0.1.8`).
+
+## 4. Tag und Veröffentlichung
+
+Das öffentliche Repository trägt keinen Entwicklungsverlauf: es bekommt je
+Release einen Commit aus dem Arbeitsstand, damit Adressen, Ports und Messtwerte
+aus dem Betriebstagebuch nicht mitveröffentlicht werden. `.gitattributes` sorgt
+dafür schon beim Export (`export-ignore`), nicht erst beim Weglassen von Hand:
+
+```bash
+git archive HEAD | tar -x -C ../kodimans-panel-public
+cd ../kodimans-panel-public
+git config user.name "Kodiman Himself"
+git config user.email "Kodiman1402@users.noreply.github.com"
+git add -A
+git commit -m "Kodimans Server Panel 0.1.8"
+git tag -a v0.1.8 -m "Kodimans Server Panel 0.1.8"
+git push origin main --tags
+```
+
+Die beiden `git config`-Zeilen sind nicht schmückend: ein frischer Checkout ohne
+eigenes Repository erbt `user.name` und `user.email` aus der globalen Config, und
+im Commit-Objekt steht **neben** dem Autor auch der Committer. Ein Commit mit
+`--author` in Platzhalterform trägt die private Adresse also weiterhin als
+`%ce`, sichtbar über `git log --format=%ce` und über die Commit-API. Deshalb nach
+dem Commit beide Seiten prüfen:
+
+```bash
+git log -1 --format='%an <%ae>%n%cn <%ce>'
+```
+
+Der annotierte Tag trägt dieselbe Identität als Tagger — vor dem Tag also
+dieselbe Kontrolle.
+
+Getaggt wird also im öffentlichen Checkout, nicht im Arbeitsstand — ein Tag im
+internen Repository zeigt auf Commits, die niemand außerhalb sehen kann.
+
+Wird ein Tag nachträglich verschoben, dann mit `git tag -f <tag> <commit>` und
+`git push -f origin <tag>` — nicht mit `git tag -d` und neu anlegen: Das
+Löschen löst auf GitHub die Verknüpfung zum Release, der Eintrag heißt danach
+`untagged-…`, und `tag_name` muss ihn von Hand wieder binden. Verschieben ist
+unbedenklich, solange das Release ein Draft ist; ein veröffentlichtes Release
+sollte auf dem Tag bleiben, den die Clients gesehen haben.
+
+Erst danach: Release-Notes aus `CHANGELOG.md`, `.deb` und Tarball anhängen.
+Anhänge nicht aus dem Arbeitsbaum, sondern aus einem sauberen Checkout des Tags
+bauen (`git archive` + `cargo build --release --locked`).
+
+Seit 0.1.3 legt der `package`-Job das `.deb` samt `SHA256SUMS` als
+Workflow-Artefakt ab: Actions → Lauf des Commits → Artifacts →
+`kodimans-panel-deb`. Das ist der Anhang, der zum Tag gehört, und die Prüfsumme
+stammt aus dem Artefakt statt aus einer zweiten Maschine. Der Upload läuft nach
+dem Smoke-Test — ein roter Lauf hinterlässt kein Artefakt. Wer trotzdem selbst
+baut, nimmt eine Linux-Maschine: `packaging/build-deb.sh` bricht auf macOS ab,
+weil `cargo build` dort Mach-O-Binaries erzeugt und `dpkg-deb` sie trotzdem
+paketiert.
+
+## 5. Nach dem Release
+
+* [x] Upgrade-Pfad von 0.1.0 auf den nächsten Stand mit echter `panel.db`
+      durchspielen — `packaging/lifecycle-test.sh` (CI-Job `lifecycle`):
+      Site + zwei Releases, `apt-get install` der höheren Version, Vergleich von
+      Vhost, Releases, `current`, `panel.db` und Conffile, danach `apt purge`.
+      Die Migrationen selbst sind additiv; geprüft ist der Weg 0.1.0 → nächster
+      Stand, nicht ein Datenbestand aus einer älteren Vorversion (die es nicht
+      gibt).
+* [x] APT-Repository unter der festen Host-Adresse veröffentlichen
+      (Abschnitt 3b): `new-key.sh` einmalig, `build-repo.sh --export-key` je
+      Release, `selftest.sh --deb …` vor dem Upload. Vorher die fehlende
+      Passphrase auf den Archivschlüssel setzen (Abschnitt 3b). Den Fingerprint
+      des Archivschlüssels in die Release-Notes schreiben
+      (`84E59B6FC4ABC13A66E6877638D2F1971AF657DF`) — Clients können ihn sonst
+      nicht gegenprüfen, und ein stiller Schlüsselwechsel bliebe unbemerkt.
+      Am 30.11.2026 von der Test-VM `panel-test` (Ubuntu 24.04) aus
+      gegengeprüft: Schlüssel und Quelle wie in `INSTALL-UBUNTU.md` gesetzt,
+      `apt-get update` ohne Signaturwarnung, `apt-cache policy` listet alle
+      fünf Versionen aus der Pages-URL, `apt-get download` bytegleich zur
+      lokalen Datei, `apt-get install kodimans-panel=0.1.8` nach
+      `apt-get remove` mit unverändertem Conffile. Die Einzelheiten stehen im
+      Betriebstagebuch des internen Repositories.
+* [ ] Offene Punkte aus `docs/ARCHITECTURE.md` priorisieren. Der CSV-Export
+      (0.1.6), die Retention (0.1.7, opt-in), private Repositories per Token und
+      Submodules in einer Ebene (0.1.7) sind erledigt; der eigene FPM-Pool je
+      Site, der Restore aus dem Backup und das Dashboard-Monitoring samt
+      Security-Headern sind es seit 0.1.8. `X-Hub-Signature-256` ist
+      seit 0.1.3 implementiert. Offen bleiben `ssh://`/Deploy-Keys, rekursive
+      Submodules und ein Tarball-Release-Workflow pro Tag.

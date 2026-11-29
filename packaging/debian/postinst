@@ -1,0 +1,66 @@
+#!/bin/sh
+# Postinst of kodimans-panel: system user, directories, service start.
+set -e
+
+case "$1" in
+  configure)
+    # Unprivileged UI user + shared group for the IPC socket. systemd-sysusers
+    # is part of systemd, the fallback keeps the package usable without it.
+    if command -v systemd-sysusers >/dev/null 2>&1; then
+      systemd-sysusers /usr/lib/sysusers.d/kodimans-panel.conf
+    else
+      getent group kodimans >/dev/null || groupadd --system kodimans
+      getent passwd panelweb >/dev/null \
+        || useradd --system --gid kodimans --home-dir /var/lib/kodimans-panel-web \
+             --no-create-home --shell /usr/sbin/nologin panelweb
+    fi
+
+    # paneld creates its own subdirectories (releases, uploads, certs), but
+    # ProtectSystem=strict means the parents must exist before it starts.
+    install -d -m 0700 -o root -g root /etc/paneld
+    install -d -m 0755 -o root -g root /var/www
+
+    # The UI runs as panelweb: it may read the config, nobody else should.
+    if [ -f /etc/kodimans/panel.toml ]; then
+      chown root:kodimans /etc/kodimans/panel.toml
+      chmod 0640 /etc/kodimans/panel.toml
+    fi
+
+    systemctl --system daemon-reload >/dev/null 2>&1 || true
+
+    # paneld refuses to start without the include; say so instead of failing
+    # with a cryptic unit status.
+    if [ -f /etc/nginx/nginx.conf ] \
+       && ! grep -qs 'sites-enabled' /etc/nginx/nginx.conf; then
+      echo "kodimans-panel: /etc/nginx/nginx.conf does not include" >&2
+      echo "  sites-enabled/*.conf - add 'include /etc/nginx/sites-enabled/*.conf;'" >&2
+      echo "  inside the http block before using the panel." >&2
+    fi
+
+    if command -v deb-systemd-helper >/dev/null 2>&1; then
+      deb-systemd-helper enable paneld.service >/dev/null || true
+      deb-systemd-helper enable panel-web.service >/dev/null || true
+    fi
+    # `deb-systemd-helper enable` is state driven: when it still records the
+    # units as installed it only recreates symlinks that are partially there,
+    # so a fresh install can end up "enabled" without a symlink. `systemctl
+    # preset` (what the helper uses for a real first installation) has no such
+    # gap. `$2` is empty on a first installation, including after a purge.
+    if [ -z "${2:-}" ] && command -v systemctl >/dev/null 2>&1; then
+      systemctl --system enable paneld.service panel-web.service >/dev/null 2>&1 || true
+    fi
+    if command -v deb-systemd-invoke >/dev/null 2>&1; then
+      deb-systemd-invoke start paneld.service panel-web.service >/dev/null || true
+    fi
+    ;;
+
+  abort-upgrade|abort-remove|abort-deconfigure)
+    ;;
+
+  *)
+    echo "postinst called with unknown argument '$1'" >&2
+    exit 1
+    ;;
+esac
+
+exit 0

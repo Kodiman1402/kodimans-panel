@@ -1,0 +1,374 @@
+#!/usr/bin/env bash
+# Post-install smoke test for kodimans-panel on Ubuntu 24.04.
+#
+#   sudo ./packaging/smoke-test.sh
+#
+# Expects the package to be installed and nginx to be running. Creates a
+# throw-away site, checks the wiring between the units (socket, token, database,
+# proxy), drives two ZIP deploys, a rollback and one Git deploy through
+# `panelctl`, and removes the site again. Exits non-zero on the first failed
+# check so CI can attach the journal.
+set -euo pipefail
+
+config=${PANEL_CONFIG:-/etc/kodimans/panel.toml}
+export PANEL_CONFIG="$config"
+ui=${UI_URL:-http://127.0.0.1:8443}
+# `*.invalid` would be the obvious throw-away name, but panel-core rejects the
+# RFC 6761 TLDs (local, localhost, localdomain, invalid, test); example.com is
+# reserved for documentation and passes validation.
+domain=${SMOKE_DOMAIN:-smoke.example.com}
+slug=smoke
+
+step() { printf '\n==> %s\n' "$*"; }
+fail() {
+  printf 'FAILED: %s\n' "$*" >&2
+  exit 1
+}
+
+# Both units are `Type=simple`, so `systemctl restart` returns before paneld has
+# bound the socket, written the token or created the database. Poll instead of
+# racing the daemon (CI and slow VMs lose that race reliably).
+wait_for() {
+  local path=$1 limit=${2:-30} deadline
+  deadline=$((SECONDS + limit))
+  until [ -e "$path" ]; do
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep 0.2
+  done
+}
+
+# `git` comes from the cloud-init package list, not from the panel package:
+# name the missing tool here instead of failing halfway through the deploy step.
+for tool in panelctl curl git awk; do
+  command -v "$tool" >/dev/null \
+    || fail "$tool is missing — the panel package is not installed or git is absent (apt install git)"
+done
+
+step "units"
+for unit in nginx paneld panel-web; do
+  systemctl is-active --quiet "$unit" || fail "$unit is not active"
+  printf '  %-10s active\n' "$unit"
+done
+# Active is not enough: a unit that is enabled=disabled disappears with the
+# next reboot. `apt-get purge` + install used to leave exactly that state
+# behind, because deb-systemd-helper kept its "already enabled" state.
+for unit in paneld panel-web; do
+  [ "$(systemctl is-enabled "$unit" 2>/dev/null)" = enabled ] \
+    || fail "$unit is not enabled — the panel would not come back after a reboot"
+done
+
+step "permissions"
+for path in /run/paneld/paneld.sock /run/paneld/ipc.token; do
+  wait_for "$path" || fail "$path does not exist after 30s (paneld did not start)"
+  printf '  %-26s %s\n' "$path" "$(stat -c '%a %U:%G' "$path")"
+done
+[ "$(stat -c '%a' /run/paneld/paneld.sock)" = 660 ] || fail "socket is not 0660"
+[ "$(stat -c '%a' /run/paneld/ipc.token)" = 640 ] || fail "token is not 0640"
+[ "$(stat -c '%G' /run/paneld/paneld.sock)" = kodimans ] || fail "socket group is not kodimans"
+db=/var/lib/kodimans-panel-web/panel.db
+wait_for "$db" || fail "UI database $db is missing (panel-web did not start)"
+[ "$(stat -c '%U' "$db")" = panelweb ] || fail "$db is not owned by panelweb"
+printf '  %-26s %s\n' "$db" "$(stat -c '%a %U:%G' "$db")"
+
+# The backup helper ships with the package but is never enabled on its own; run
+# it into a throw-away directory so the check stays side-effect free.
+step "backup"
+helper=/usr/lib/kodimans-panel/panel-backup
+[ -x "$helper" ] || fail "$helper is missing — the package did not install it"
+# Below /var/backups on purpose: `PrivateTmp=yes` gives the unit its own /tmp, so
+# a mktemp directory there would be written into a tmpfs that vanishes with the
+# service — the helper would look successful and leave nothing behind.
+backupdir=/var/backups/kodimans-panel-smoke
+rm -rf "$backupdir"
+# Run it the way the timer does — through the unit. A direct call hides sandbox
+# mistakes: an empty CapabilityBoundingSet once took root's DAC bypass away, and
+# the helper then reported a missing database while working fine by hand.
+dropin=/run/systemd/system/panel-backup.service.d
+install -d "$dropin"
+printf '[Service]\nEnvironment=PANEL_BACKUP_DIR=%s\n' "$backupdir" > "$dropin/smoke.conf"
+systemctl daemon-reload
+started=1
+systemctl start panel-backup.service || started=0
+rm -rf "$dropin"
+systemctl daemon-reload
+[ "$started" = 1 ] || fail "panel-backup.service failed (journalctl -u panel-backup)"
+copy=$(find "$backupdir" -maxdepth 1 -name 'panel-*.db' -size +0 | sed -n 1p)
+[ -n "$copy" ] || fail "panel-backup wrote no database copy"
+# A `cp` of a live database would pass `-s` but fail here.
+[ "$(head -c 15 "$copy")" = "SQLite format 3" ] \
+  || fail "the database copy is not a SQLite file"
+for name in paneld-etc nginx-sites www; do
+  [ -n "$(find "$backupdir" -maxdepth 1 -name "$name-*.tgz" -size +0)" ] \
+    || fail "panel-backup wrote no $name archive"
+done
+# Retention: an old copy has to disappear on the next run, otherwise the helper
+# fills the disk while looking healthy.
+touch -d '30 days ago' "$backupdir/panel-1999-01-01.db"
+PANEL_BACKUP_DIR="$backupdir" "$helper" >/dev/null
+[ ! -e "$backupdir/panel-1999-01-01.db" ] || fail "panel-backup kept a 30-day-old copy"
+rm -rf "$backupdir"
+printf '  unit run, database copy, three archives, retention ok\n'
+
+# The certificate check also ships disabled; run it through the unit once so the
+# sandbox is exercised, then feed it the two answers that matter. A check that
+# never fails would be decoration — and one that fails on a healthy certificate
+# would be worse than none.
+step "certificate check"
+helper=/usr/lib/kodimans-panel/panel-cert-check
+[ -x "$helper" ] || fail "$helper is missing — the package did not install it"
+certs=/var/lib/kodimans-panel-smoke
+rm -rf "$certs"
+install -d -m 0755 "$certs"
+openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 90 \
+  -subj "/CN=$domain" -keyout "$certs/key-long.pem" -out "$certs/long.pem" 2>/dev/null
+openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3 \
+  -subj "/CN=$domain" -keyout "$certs/key-short.pem" -out "$certs/short.pem" 2>/dev/null
+dropin=/run/systemd/system/panel-cert-check.service.d
+install -d "$dropin"
+printf '[Service]\nEnvironment=PANEL_CERT_FILE=%s/long.pem\n' "$certs" > "$dropin/smoke.conf"
+systemctl daemon-reload
+systemctl start panel-cert-check.service \
+  || fail "panel-cert-check.service failed on a 90-day certificate (journalctl -u panel-cert-check)"
+rm -rf "$dropin"
+systemctl daemon-reload
+# 3 days left against the default of 30: the unit has to go red, otherwise a
+# broken acme.sh cron stays invisible until the browser complains.
+if PANEL_CERT_FILE="$certs/short.pem" "$helper" >/dev/null 2>&1; then
+  fail "panel-cert-check accepted a certificate that expires in 3 days"
+fi
+# No certificate installed (self-signed UI, or certbot elsewhere) is not a fault.
+if ! PANEL_CERT_FILE="$certs/none.pem" "$helper" >/dev/null 2>&1; then
+  fail "panel-cert-check failed on a missing certificate although the host has none"
+fi
+rm -rf "$certs"
+printf '  unit run, 3-day certificate rejected, missing certificate ignored\n'
+
+
+step "panelctl"
+paneld --config "$config" --print-config >/dev/null || fail "paneld --print-config failed"
+panelctl doctor | sed 's/^/  /'
+panelctl ping | sed 's/^/  /'
+# Without PANEL_CONFIG the CLI has to discover the packaged config by itself.
+# If it silently fell back to profile defaults, `group` would read `none` - and
+# `panelctl site apply` would reset /run/paneld to 0700, cutting panel-web off
+# from the socket.
+discovered=$(cd / && env -u PANEL_CONFIG panelctl doctor 2>&1) \
+  || fail "panelctl doctor without PANEL_CONFIG failed: $discovered"
+if printf '%s\n' "$discovered" | grep -qE '^group +none'; then
+  fail "panelctl without PANEL_CONFIG ignored $config (profile defaults: group none)"
+fi
+printf '  panelctl finds %s without PANEL_CONFIG\n' "$config"
+
+step "ui"
+deadline=$((SECONDS + 30))
+until code=$(curl -s -o /tmp/smoke-healthz.json -w '%{http_code}' "$ui/healthz") && [ "$code" = 200 ]; do
+  [ "$SECONDS" -lt "$deadline" ] || fail "GET $ui/healthz did not return 200 within 30s (last: ${code:-no response})"
+  sleep 0.5
+done
+grep -q '"status":"ok"' /tmp/smoke-healthz.json || fail "unexpected /healthz body"
+printf '  healthz ok: %s\n' "$(cat /tmp/smoke-healthz.json)"
+code=$(curl -s -o /dev/null -w '%{http_code}' "$ui/setup")
+case "$code" in
+  200|303) printf '  setup reachable (%s)\n' "$code" ;;
+  *) fail "GET $ui/setup returned $code" ;;
+esac
+# The backup page reads a root-only directory through the daemon. Without a
+# session it has to redirect: that proves the route is in the installed build
+# and that the guard is in front of it.
+code=$(curl -s -o /dev/null -w '%{http_code}' "$ui/backups")
+case "$code" in
+  303) printf '  backup page guarded (%s)\n' "$code" ;;
+  *) fail "GET $ui/backups returned $code, expected 303 to /login" ;;
+esac
+# Same guard in front of the audit export; it is the one route that hands out
+# the whole log as a file, so it must not answer without a session.
+code=$(curl -s -o /dev/null -w '%{http_code}' "$ui/audit.csv")
+case "$code" in
+  303) printf '  audit export guarded (%s)\n' "$code" ;;
+  *) fail "GET $ui/audit.csv returned $code, expected 303 to /login" ;;
+esac
+
+step "audit retention"
+# The retention is the only switch this test flips, so the conffile and the
+# running unit are restored by the same trap that would run after a failure.
+config_backup=$(mktemp)
+cp "$config" "$config_backup"
+trap 'cp "$config_backup" "$config"; systemctl restart panel-web >/dev/null 2>&1 || true; rm -f "$config_backup"' EXIT
+
+# One row older than the retention, written as the database owner: a root
+# writer would leave root-owned -wal/-shm files behind and lock panel-web out.
+setpriv --reuid="$(id -u panelweb)" --regid="$(id -g panelweb)" --clear-groups \
+  python3 - "$db" <<'PY'
+import sqlite3
+import sys
+import time
+
+with sqlite3.connect(sys.argv[1]) as conn:
+    conn.execute(
+        "INSERT INTO audit_log (at, actor, action, detail) VALUES (?, ?, ?, ?)",
+        (int(time.time()) - 90 * 86_400, "smoke-retention", "login_failed", "retention probe"),
+    )
+PY
+printf '\naudit_keep_days = 1\n' >> "$config"
+systemctl restart panel-web
+deadline=$((SECONDS + 30))
+until code=$(curl -s -o /dev/null -w '%{http_code}' "$ui/healthz") && [ "$code" = 200 ]; do
+  [ "$SECONDS" -lt "$deadline" ] || fail "panel-web did not come back within 30s after the retention restart"
+  sleep 0.5
+done
+
+# The startup prune runs before the UI answers, so the row is gone by now.
+left=$(python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True) as conn:
+    print(conn.execute(
+        "SELECT COUNT(*) FROM audit_log WHERE actor = 'smoke-retention'"
+    ).fetchone()[0])
+PY
+)
+[ "$left" = 0 ] || fail "audit_keep_days = 1 left the old row in place (count $left)"
+detail=$(python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True) as conn:
+    row = conn.execute(
+        "SELECT detail FROM audit_log WHERE action = 'audit_prune' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    print(row[0] if row else "")
+PY
+)
+[ "$detail" = "1 Einträge älter als 1 Tage" ] || fail "unexpected audit_prune entry: '$detail'"
+printf '  old row pruned, logged as: %s\n' "$detail"
+
+# Restore and reload before the next step, so the rest of the run sees the
+# packaged configuration.
+cp "$config_backup" "$config"
+rm -f "$config_backup"
+systemctl restart panel-web
+trap - EXIT
+deadline=$((SECONDS + 30))
+until code=$(curl -s -o /dev/null -w '%{http_code}' "$ui/healthz") && [ "$code" = 200 ]; do
+  [ "$SECONDS" -lt "$deadline" ] || fail "panel-web did not come back within 30s after restoring the config"
+  sleep 0.5
+done
+
+step "site lifecycle"
+panelctl site remove "$slug" >/dev/null 2>&1 || true
+panelctl site apply --name "Smoke" --domain "$domain" | sed 's/^/  /'
+grep -qs "server_name .*$domain" "/etc/nginx/sites-available/$slug.conf" \
+  || fail "vhost for $domain was not written"
+[ -L "/etc/nginx/sites-enabled/$slug.conf" ] || fail "vhost for $slug is not enabled"
+# Ubuntu's default vhost answers plain `GET /` with 200 as well, so a status
+# code alone proves nothing: the request has to be served by *our* vhost. The
+# marker lives in the site's own docroot, and the poll absorbs the fact that
+# nginx applies a reload asynchronously (the reload command returns before the
+# new workers answer requests).
+marker=kodimans-smoke-ok
+printf '%s\n' "$marker" > "/var/www/$slug/current/smoke.txt" \
+  || fail "cannot write the marker into /var/www/$slug/current"
+deadline=$((SECONDS + 30))
+until curl -fsS -H "Host: $domain" "http://127.0.0.1/smoke.txt" 2>/dev/null | grep -qx "$marker"; do
+  [ "$SECONDS" -lt "$deadline" ] \
+    || fail "the vhost for $domain did not serve the marker within 30s"
+  sleep 0.2
+done
+printf '  http://%s/smoke.txt served the marker\n' "$domain"
+# The vhost's access log proves the request really went through that server
+# block. Production logs live in `/var/log/nginx`, which the distribution
+# logrotate rotates (see the `Layout` docs).
+grep -qs 'GET /smoke.txt' "/var/log/nginx/$slug.access.log" \
+  || fail "no request in /var/log/nginx/$slug.access.log — the vhost did not log it"
+rm -f "/var/www/$slug/current/smoke.txt"
+
+# Deploys are what users actually depend on, so the smoke test drives them
+# through `panelctl` instead of trusting the unit tests alone: two ZIP releases,
+# a rollback, the protection of the active release and one Git release. The
+# archives are tiny fixtures checked in next to this script (see fixtures/).
+step "deploy"
+fixtures=$(cd "$(dirname "$0")" && pwd)/fixtures
+[ -f "$fixtures/zip-v1.zip" ] || fail "fixture $fixtures/zip-v1.zip is missing"
+
+# The line `release list` marks with "(active)" is the release `current` points
+# at, i.e. the one being served - parsing that beats guessing release names.
+active_release() { panelctl release list "$slug" | awk '/ \(active\)$/ { print $1 }'; }
+# `curl -f` turns a 404 into an error; the poll absorbs the moment between the
+# symlink switch and a worker answering from the new release.
+expect_body() {
+  local needle=$1 limit=30 deadline body
+  deadline=$((SECONDS + limit))
+  while :; do
+    body=$(curl -fsS -H "Host: $domain" "http://127.0.0.1/index.html" 2>/dev/null || true)
+    case "$body" in
+      *"$needle"*) return 0 ;;
+    esac
+    [ "$SECONDS" -lt "$deadline" ] \
+      || fail "no '$needle' from http://$domain/index.html within ${limit}s (last: ${body:-no body})"
+    sleep 0.2
+  done
+}
+
+panelctl deploy zip "$slug" --file "$fixtures/zip-v1.zip" | sed 's/^/  /'
+first=$(active_release)
+[ -n "$first" ] || fail "release list marks no active release after the first deploy"
+expect_body zip-release-one
+printf '  %s serves /index.html\n' "$first"
+
+panelctl deploy zip "$slug" --file "$fixtures/zip-v2.zip" | sed 's/^/  /'
+second=$(active_release)
+[ "$second" != "$first" ] || fail "the second deploy reused the release name $first"
+expect_body zip-release-two
+printf '  %s replaces %s\n' "$second" "$first"
+
+# Rollback: only the symlink moves, the release itself stays on disk.
+panelctl release activate "$slug" "$first" | sed 's/^/  /'
+expect_body zip-release-one
+printf '  rolled back to %s\n' "$first"
+
+# `current` must never point at a deleted release, so the active one is refused.
+if panelctl release remove "$slug" "$first" >/dev/null 2>&1; then
+  fail "removing the active release $first succeeded"
+fi
+panelctl release remove "$slug" "$second" | sed 's/^/  /'
+listing=$(panelctl release list "$slug")
+printf '%s\n' "$listing" | sed 's/^/  /'
+if printf '%s\n' "$listing" | grep -qF "$second"; then
+  fail "release $second is still listed after it was removed"
+fi
+printf '  active release protected, old one deleted\n'
+
+# Git deploys go through the same activate-and-prune path. A local bare
+# repository keeps the test offline; `file://` is the only non-https scheme
+# paneld accepts.
+step "git deploy"
+worktree=$(mktemp -d)
+repo=$worktree/smoke.git
+work=$worktree/work
+git init --quiet --bare "$repo"
+git init --quiet --initial-branch=main "$work"
+printf 'git-release-one\n' > "$work/index.html"
+git -C "$work" -c user.name="Smoke Test" -c user.email=smoke@example.com add index.html
+git -C "$work" -c user.name="Smoke Test" -c user.email=smoke@example.com \
+  commit --quiet -m "smoke deploy"
+git -C "$work" push --quiet "$repo" main
+panelctl deploy git "$slug" --repo "file://$repo" --branch main | sed 's/^/  /'
+expect_body git-release-one
+printf '  git release serves /index.html\n'
+rm -rf "$worktree"
+
+nginx -t >/dev/null 2>&1 || fail "nginx -t fails after the site was applied"
+panelctl site remove "$slug" >/dev/null
+[ ! -e "/etc/nginx/sites-enabled/$slug.conf" ] || fail "site was not removed"
+printf '  site created and removed again\n'
+
+step "cleanup"
+# `panelctl site remove` keeps the docroot on purpose; the smoke test wants a
+# clean base for the next run, so the releases go with it.
+if [ -n "$slug" ]; then
+  rm -rf "/var/www/$slug"
+fi
+rm -f /tmp/smoke-healthz.json
+echo
+echo "smoke test passed"

@@ -1,0 +1,171 @@
+//! HTTP response helpers shared by all routes.
+//!
+//! Every HTML response passes through [`html`], so the security headers
+//! (`no-store`, CSP, `nosniff`, referrer policy) cannot be forgotten in a new
+//! handler.
+
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+
+use crate::auth;
+use crate::state::AppState;
+use crate::view;
+
+/// Escape hatch for handlers that need a plain redirect.
+pub fn redirect(path: &str) -> Response {
+    Redirect::to(path).into_response()
+}
+
+pub fn html(status: StatusCode, body: String) -> Response {
+    let mut response = (status, Html(body)).into_response();
+    harden(&mut response);
+    response
+}
+
+/// Attach a `Set-Cookie` header without dropping existing ones.
+pub fn with_cookie(mut response: Response, cookie: String) -> Response {
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+    response
+}
+
+/// `true` when the browser reached the panel over HTTPS.
+///
+/// `panel-web` speaks plain HTTP on loopback, so HTTPS can only be detected via
+/// the reverse proxy — and only if the operator opted in with `trust_proxy`,
+/// because a client that reaches the UI directly could send the header too.
+pub fn secure_request(state: &AppState, headers: &HeaderMap) -> bool {
+    if !state.config.trust_proxy {
+        return false;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+}
+
+fn harden(response: &mut Response) {
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; \
+             frame-ancestors 'none'; base-uri 'none'",
+        ),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
+}
+
+/// Double-submit check for the unauthenticated forms (setup, login).
+pub fn csrf_matches(headers: &HeaderMap, submitted: &str, cookie_name: &str) -> bool {
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    match auth::cookie_value(cookie, cookie_name) {
+        Some(expected) if !expected.is_empty() => auth::const_eq(&expected, submitted),
+        _ => false,
+    }
+}
+
+pub fn csrf_failure() -> Response {
+    html(
+        StatusCode::BAD_REQUEST,
+        view::notice(
+            "Formular abgelaufen",
+            "Formular abgelaufen",
+            "Das Formular ist abgelaufen oder stammt nicht von dieser Seite. Bitte neu laden.",
+            "/login",
+            "Neu laden",
+        ),
+    )
+}
+
+/// The session is valid but the account must not perform this action.
+pub fn forbidden() -> Response {
+    html(
+        StatusCode::FORBIDDEN,
+        view::notice(
+            "Keine Berechtigung",
+            "Keine Berechtigung",
+            "Dieses Konto darf die Aktion nicht ausführen. Wende dich an einen Administrator.",
+            "/",
+            "Zum Dashboard",
+        ),
+    )
+}
+
+/// Plain-text answer for machine callers (the Git webhook).
+///
+/// No HTML, no CSP: forges only look at the status code and a short message,
+/// and a `text/plain` body makes a misconfigured browser visit readable.
+pub fn plain(status: StatusCode, body: &str) -> Response {
+    let mut response = (
+        status,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        body.to_string(),
+    )
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+/// Attachment download: a body the browser must save, not render.
+///
+/// `no-store` keeps a copy of the log out of the disk cache, `nosniff` stops a
+/// browser from re-interpreting the body as HTML, and the CSP of [`html`] is
+/// pointless here (a CSV is not a document). The filename is built by the
+/// caller from constants — no user input reaches the header.
+pub fn attachment(body: String, content_type: &'static str, filename: &str) -> Response {
+    let mut response =
+        (StatusCode::OK, [(header::CONTENT_TYPE, content_type)], body).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    response
+}
+
+pub fn internal_error(err: &anyhow::Error) -> Response {
+    tracing::error!(error = %err, "request failed");
+    html(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        view::notice(
+            "Interner Fehler",
+            "Interner Fehler",
+            "Der Vorgang ist fehlgeschlagen. Details stehen im Log von panel-web.",
+            "/",
+            "Zum Dashboard",
+        ),
+    )
+}
+
+pub fn not_found() -> Response {
+    html(
+        StatusCode::NOT_FOUND,
+        view::notice(
+            "Nicht gefunden",
+            "Seite nicht gefunden",
+            "Diese Adresse kennt das Panel nicht.",
+            "/",
+            "Zum Dashboard",
+        ),
+    )
+}

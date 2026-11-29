@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Keep an A record in the IONOS DNS API pointed at this host's public IPv4.
+
+The panel is reachable by name only while that name resolves to the address the
+line currently has. Consumer connections hand out a dynamic IPv4 that changes
+without notice, so something has to follow it. This helper owns exactly one A
+record: it reads the public address, compares it with the zone and creates or
+updates the record only when it differs.
+
+Installed as /usr/lib/kodimans-panel/kodimans-ddns and started by
+kodimans-ddns.timer, which the package deliberately does not enable: whether the
+line is reachable at all (port forwarding on the router) is an operational
+decision.
+
+    sudo DDNS_ZONE=example.com /usr/lib/kodimans-panel/kodimans-ddns --dry-run
+    sudo systemctl enable --now kodimans-ddns.timer
+
+Overrides (e.g. via `Environment=` or `EnvironmentFile=` in the unit):
+  IONOS_KEY_FILE  default /etc/kodimans-panel/ionos.env, falling back to
+                  /etc/kodimans-panel/acme/ionos.env (where the ACME recipe in
+                  docs/INSTALL-UBUNTU.md puts it). Mode 0600, two lines:
+                  IONOS_PREFIX=… / IONOS_SECRET=… (the file acme.sh reads too).
+  DDNS_ZONE       required, e.g. example.com
+                  The shipped unit reads these from /etc/kodimans-panel/ddns.env.
+  DDNS_RECORD     default: the zone itself (apex). A subdomain works too,
+                  e.g. panel.example.com - the wildcard certificate
+                  from docs/INSTALL-UBUNTU.md 4.1 covers either.
+  DDNS_TTL        default 60 seconds. A short TTL is what makes the change take
+                  effect quickly after the line reconnects.
+  DDNS_IP_URLS    space separated, default "https://api.ipify.org
+                  https://ifconfig.me/ip". The first public IPv4 answer wins.
+
+Exit codes: 0 (no change or updated), 1 (error), 2 (the name has more than one
+A record - the helper refuses to guess which one is the panel).
+"""
+
+import argparse
+import ipaddress
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+API = "https://api.hosting.ionos.com/dns/v1"
+TIMEOUT = 10
+USER_AGENT = "kodimans-ddns (Kodimans Server Panel)"
+DEFAULT_KEY_FILES = (
+    "/etc/kodimans-panel/ionos.env",
+    "/etc/kodimans-panel/acme/ionos.env",
+)
+
+
+class DdnsError(Exception):
+    """Anything that should end the run with a readable one-liner."""
+
+
+class Ambiguous(DdnsError):
+    """More than one A record for the name - refuse to guess (exit 2)."""
+
+
+def say(message, quiet=False):
+    """Chatter: address lookup, key file, "nothing to do"."""
+    if not quiet:
+        print(f"kodimans-ddns: {message}", flush=True)
+
+
+def announce(message):
+    """A write happened. Never silenced - the journal is the audit trail."""
+    print(f"kodimans-ddns: {message}", flush=True)
+
+
+def read_key(paths):
+    """Return (prefix, secret, path) from the first usable key file."""
+    for path in paths:
+        if not os.path.exists(path):
+            continue
+        values = {}
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export "):]
+                key, sep, value = line.partition("=")
+                if not sep:
+                    continue
+                values[key.strip()] = value.strip().strip("\"'")
+        missing = [n for n in ("IONOS_PREFIX", "IONOS_SECRET") if not values.get(n)]
+        if missing:
+            raise DdnsError(f"{path}: {', '.join(missing)} missing")
+        return values["IONOS_PREFIX"], values["IONOS_SECRET"], path
+    raise DdnsError(
+        "no key file found; expected IONOS_PREFIX and IONOS_SECRET in "
+        + " or ".join(paths)
+    )
+
+
+def call(method, path, api_key, body=None):
+    """One API request; HTTP errors carry the API's own message."""
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(API + path, data=data, method=method)
+    request.add_header("X-API-Key", api_key)
+    request.add_header("Accept", "application/json")
+    request.add_header("User-Agent", USER_AGENT)
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+            raw = response.read()
+    except urllib.error.HTTPError as err:
+        # 401/403 means the key is wrong or the zone is not shared with it; the
+        # body says which. The key itself is never echoed.
+        snippet = err.read()[:300].decode("utf-8", "replace").strip()
+        raise DdnsError(f"{method} {path} -> HTTP {err.code}: {snippet}") from None
+    except urllib.error.URLError as err:
+        raise DdnsError(f"{method} {path} -> {err.reason}") from None
+    except TimeoutError:
+        raise DdnsError(f"{method} {path} -> timed out after {TIMEOUT}s") from None
+    return json.loads(raw) if raw.strip() else None
+
+
+def public_ipv4(urls, quiet=False):
+    """First public IPv4 from the configured services."""
+    problems = []
+    for url in urls:
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+                text = response.read(64).decode("ascii", "replace").strip()
+            address = ipaddress.ip_address(text)
+        except (urllib.error.URLError, TimeoutError, ValueError) as err:
+            problems.append(f"{url}: {err}")
+            continue
+        if address.version != 4:
+            problems.append(f"{url}: {text} is not an IPv4 address")
+            continue
+        if not address.is_global:
+            problems.append(f"{url}: {text} is not a public address")
+            continue
+        say(f"public IPv4 {address} (via {url})", quiet)
+        return str(address)
+    raise DdnsError("no public IPv4: " + "; ".join(problems))
+
+
+def find_zone(api_key, zone):
+    """Zone id for a name the key is allowed to see."""
+    for entry in call("GET", "/zones", api_key) or []:
+        if entry.get("name", "").rstrip(".").casefold() == zone.casefold():
+            return entry["id"]
+    raise DdnsError(f"zone {zone} is not visible with this API key")
+
+
+def records_for(api_key, zone_id, name):
+    """The enabled A records that belong to this name."""
+    detail = call("GET", f"/zones/{zone_id}", api_key) or {}
+    wanted = name.rstrip(".").casefold()
+    return [
+        record
+        for record in detail.get("records", [])
+        if record.get("type") == "A"
+        and record.get("name", "").rstrip(".").casefold() == wanted
+        and not record.get("disabled")
+    ]
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Point an A record in the IONOS DNS API at this host's public IPv4."
+    )
+    parser.add_argument("--dry-run", action="store_true",
+                        help="report the action, change nothing")
+    parser.add_argument("--ip", help="use this address instead of asking a service (testing)")
+    parser.add_argument("--quiet", action="store_true", help="only report changes")
+    args = parser.parse_args(argv)
+
+    zone = os.environ.get("DDNS_ZONE", "").strip().rstrip(".")
+    if not zone:
+        raise DdnsError("DDNS_ZONE is not set, e.g. DDNS_ZONE=example.com")
+    name = (os.environ.get("DDNS_RECORD") or zone).strip().rstrip(".")
+    ttl = os.environ.get("DDNS_TTL", "60").strip()
+    urls = (os.environ.get("DDNS_IP_URLS")
+            or "https://api.ipify.org https://ifconfig.me/ip").split()
+    if not ttl.isdigit() or not 60 <= int(ttl) <= 86400:
+        raise DdnsError(f"DDNS_TTL '{ttl}' is not a number between 60 and 86400")
+    ttl = int(ttl)
+
+    given = os.environ.get("IONOS_KEY_FILE")
+    prefix, secret, key_file = read_key([given] if given else DEFAULT_KEY_FILES)
+    say(f"key {key_file}", args.quiet)
+    api_key = f"{prefix}.{secret}"
+
+    if args.ip:
+        address = ipaddress.ip_address(args.ip)
+        if address.version != 4 or not address.is_global:
+            raise DdnsError(f"--ip {args.ip} is not a public IPv4 address")
+        ip = str(address)
+        say(f"public IPv4 {ip} (given)", args.quiet)
+    else:
+        ip = public_ipv4(urls, args.quiet)
+
+    zone_id = find_zone(api_key, zone)
+    records = records_for(api_key, zone_id, name)
+
+    if len(records) > 1:
+        ids = ", ".join(record.get("id", "?") for record in records)
+        raise Ambiguous(f"{name} has {len(records)} A records ({ids}); refusing to pick one")
+    if len(records) == 1 and records[0].get("content") == ip:
+        say(f"{name} already points at {ip}, nothing to do", args.quiet)
+        return 0
+
+    if not records:
+        body = [{"name": name, "type": "A", "content": ip, "ttl": ttl, "disabled": False}]
+        if args.dry_run:
+            say(f"would create A {name} -> {ip} (ttl {ttl})", args.quiet)
+            return 0
+        # The records endpoint takes an array; a bare object is rejected with
+        # INVALID_DATA, which cost an hour of guessing during development.
+        call("POST", f"/zones/{zone_id}/records", api_key, body)
+        action = "created"
+    else:
+        record = records[0]
+        body = {"name": record["name"], "type": "A", "content": ip,
+                "ttl": ttl, "disabled": False}
+        if args.dry_run:
+            say(f"would update A {name}: {record.get('content')} -> {ip} (ttl {ttl})", args.quiet)
+            return 0
+        call("PUT", f"/zones/{zone_id}/records/{record['id']}", api_key, body)
+        action = f"updated (was {record.get('content')})"
+
+    # Trust but verify: the API accepted the write, the zone is the source of
+    # truth. Without this an ignored field would look like success.
+    after = records_for(api_key, zone_id, name)
+    if len(after) != 1 or after[0].get("content") != ip:
+        raise DdnsError(f"write accepted but the zone shows {[r.get('content') for r in after]}")
+    announce(f"{action} A {name} -> {ip} (ttl {after[0].get('ttl')})")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Ambiguous as error:
+        print(f"kodimans-ddns: {error}", file=sys.stderr)
+        sys.exit(2)
+    except DdnsError as error:
+        print(f"kodimans-ddns: {error}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
