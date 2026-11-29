@@ -1,0 +1,23 @@
+Package: kodimans-panel
+Version: @VERSION@
+Section: admin
+Priority: optional
+Architecture: @ARCH@
+Installed-Size: @SIZE@
+Depends: nginx, git, openssl, systemd, adduser
+Recommends: ca-certificates
+Maintainer: Kodiman Himself <Kodiman1402@users.noreply.github.com>
+Description: self-hosted web hosting control panel
+ Kodimans Server Panel manages nginx vhosts, TLS certificates (self-signed or
+ Let's Encrypt via ACME http-01) and static site deploys (ZIP upload or Git
+ pull with a forge webhook) through a small web interface.
+ .
+ paneld is the privileged daemon: it owns the Unix socket, re-validates every
+ request and is the only process that touches nginx, certificates and /var/www.
+ panel-web is the unprivileged UI on loopback and belongs behind a TLS
+ terminating reverse proxy. panelctl is a CLI for diagnostics and rendering.
+ .
+ The UI database lives in /var/lib/kodimans-panel-web, the sites in /var/www
+ and the daemon state in /var/lib/paneld. Certificates are stored below
+ /etc/paneld and survive a purge, websites below /var/www are never touched by
+ this package.

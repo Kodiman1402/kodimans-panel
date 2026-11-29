@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/panel-core",
+    "crates/panel-ipc",
+    "crates/panel-system",
+    "crates/panel-web",
+    "crates/paneld",
+    "crates/panel-cli",
+]
+
+[workspace.package]
+version = "0.1.2"
+edition = "2021"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+authors = ["Kodimans Server Panel contributors"]
+repository = "https://github.com/Kodiman1402/kodimans-panel"
+keywords = ["hosting", "control-panel", "nginx", "acme", "self-hosted"]
+categories = ["command-line-utilities", "web-programming::http-server"]
+
+[workspace.dependencies]
+panel-core = { path = "crates/panel-core" }
+panel-ipc = { path = "crates/panel-ipc" }
+panel-system = { path = "crates/panel-system" }
+
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "io-util",
+    "fs",
+    "time",
+    "sync",
+    "signal",
+    "process",
+] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

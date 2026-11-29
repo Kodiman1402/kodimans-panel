@@ -1,0 +1,51 @@
+#cloud-config
+# Rendered by packaging/proxmox/create-vm.sh: the hostname and the list of
+# SSH public keys are substituted before the file is handed to
+# `qm set --cicustom`. The marker line below must stay anchored at column 0.
+#
+# The guest is a throw-away test box for kodimans-panel: it must be able to
+# install a .deb (systemd, dpkg), run nginx and build the workspace from a
+# tarball when no matching .deb is available.
+hostname: @@HOSTNAME@@
+manage_etc_hosts: true
+timezone: UTC
+locale: en_US.UTF-8
+
+package_update: true
+package_upgrade: false
+packages:
+  - nginx
+  - git
+  - openssl
+  - curl
+  - ca-certificates
+  - dpkg-dev
+  - build-essential
+  - pkg-config
+  - qemu-guest-agent
+  - less
+
+users:
+  - name: ubuntu
+    gecos: kodimans test
+    groups: [adm, sudo]
+    shell: /bin/bash
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+    lock_passwd: true
+    ssh_authorized_keys:
+@@SSH_KEYS@@
+
+ssh_pwauth: false
+disable_root: true
+growpart:
+  mode: auto
+  devices: ["/"]
+resize_rootfs: true
+
+runcmd:
+  - [systemctl, enable, --now, qemu-guest-agent]
+  - [systemctl, enable, --now, nginx]
+  - [sh, -c, "cloud-init status --long >/var/log/cloud-init-kodimans.log 2>&1 || true"]
+  - [install, -m, "0755", -d, /usr/local/share/kodimans]
+
+final_message: "kodimans test VM ready after $UPTIME seconds"

@@ -1,0 +1,571 @@
+//! `paneld` — the privileged half of the panel.
+//!
+//! It owns the Unix socket, re-validates every request and is the only process
+//! that touches nginx, certificates and `/var/www`. It never listens on the
+//! network; the only outbound connections are HTTPS requests to the configured
+//! ACME directory (Let's Encrypt), and only when a certificate is due.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use panel_core::{SiteSpec, Slug, TlsState};
+use panel_ipc::{
+    DiagnoseReport, PathCheck, Request, Response, RpcError, Server, SiteAppliedReport,
+};
+use panel_system::{
+    acme, AcmeIssuer, CertIssuer, Config, Deployer, Layout, NginxInstaller, OpenSslCertIssuer,
+    ProfileKind, ReleaseManager, SystemError,
+};
+
+mod deploy;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "paneld",
+    version,
+    about = "Privileged daemon of Kodimans Server Panel"
+)]
+struct Cli {
+    /// Path to panel.toml (defaults to $PANEL_CONFIG, ./panel.toml or profile defaults)
+    #[arg(long, short, env = "PANEL_CONFIG")]
+    config: Option<PathBuf>,
+
+    /// Print the effective configuration as JSON and exit
+    #[arg(long)]
+    print_config: bool,
+}
+
+struct DaemonState {
+    config: Config,
+    layout: Layout,
+    installer: NginxInstaller,
+    releases: ReleaseManager,
+    /// Unpacks uploaded archives into new releases.
+    deployer: Deployer,
+    /// Archives that are still being received (`DeployBegin` .. `DeployCommit`).
+    uploads: deploy::Uploads,
+    certs: OpenSslCertIssuer,
+    /// `None` until `acme_email` is configured in `panel.toml`.
+    acme: Option<AcmeIssuer>,
+    /// Serialises certificate orders: a UI apply and the background renewal
+    /// must never run an order for the same site at the same time.
+    acme_lock: std::sync::Mutex<()>,
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "paneld=info,panel_system=info".into()),
+        )
+        .init();
+
+    // rustls has no default crypto provider in this workspace (we build without
+    // aws-lc-rs so that no C toolchain is needed); install *ring* once.
+    acme::install_crypto_provider();
+
+    let cli = Cli::parse();
+
+    let config = match &cli.config {
+        Some(path) => Config::load(path)?,
+        None => Config::load_env()?,
+    };
+
+    if cli.print_config {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&config_to_json(&config))?
+        );
+        return Ok(());
+    }
+
+    let layout = config.layout();
+    let group = match config.group.as_deref() {
+        Some(name) => Some(
+            panel_system::resolve_gid(name)
+                .with_context(|| format!("cannot resolve group `{name}`"))?,
+        ),
+        None => None,
+    };
+
+    layout
+        .ensure_dirs_for(group)
+        .with_context(|| format!("cannot create {}", layout.root.display()))?;
+
+    let token = ensure_token(&layout, group)?;
+    let socket = layout.socket_path();
+
+    let installer = NginxInstaller::new(config.clone()).with_group(group);
+    installer.bootstrap()?;
+
+    tracing::info!(
+        profile = config.profile.as_str(),
+        root = %layout.root.display(),
+        nginx = %config.nginx_bin.display(),
+        socket = %socket.display(),
+        db = %config.db_path().display(),
+        group = config.group.as_deref().unwrap_or("-"),
+        "starting paneld"
+    );
+
+    let state = Arc::new(DaemonState {
+        releases: ReleaseManager::new(layout.clone()),
+        deployer: Deployer::new(layout.clone()),
+        uploads: deploy::Uploads::new(&layout),
+        installer,
+        certs: OpenSslCertIssuer::new(),
+        acme: config.acme().map(AcmeIssuer::new),
+        acme_lock: std::sync::Mutex::new(()),
+        layout: layout.clone(),
+        config,
+    });
+
+    let handler: panel_ipc::Handler = {
+        let state = Arc::clone(&state);
+        Arc::new(move |request: Request| handle(&state, request))
+    };
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    runtime.block_on(async move {
+        spawn_renewal(Arc::clone(&state));
+
+        let server = Server::new(socket, token, handler).with_group(group);
+        if let Err(err) = server.run().await {
+            tracing::error!(error = %err, "paneld stopped");
+        }
+    });
+
+    Ok(())
+}
+
+/// Read the IPC token or create a fresh random one.
+///
+/// The file is `0600` by default. With a shared `group` it becomes `0640` and
+/// is chowned to that group, so the unprivileged UI can present the token while
+/// nobody else can read it.
+fn ensure_token(layout: &Layout, group: Option<u32>) -> Result<String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = layout.token_path();
+    let mode = if group.is_some() { 0o640 } else { 0o600 };
+
+    let token = match std::fs::read_to_string(&path) {
+        Ok(existing) if existing.trim().len() >= 32 => existing.trim().to_string(),
+        _ => {
+            let token = deploy::random_hex(32).context("cannot read /dev/urandom")?;
+            std::fs::write(&path, &token)
+                .with_context(|| format!("cannot write {}", path.display()))?;
+            token
+        }
+    };
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+        .with_context(|| format!("cannot chmod {}", path.display()))?;
+    if let Some(gid) = group {
+        panel_system::chown_group(&path, gid)
+            .with_context(|| format!("cannot chgrp {}", path.display()))?;
+    }
+
+    Ok(token)
+}
+
+fn config_to_json(config: &Config) -> serde_json::Value {
+    let layout = config.layout();
+    serde_json::json!({
+        "profile": config.profile.as_str(),
+        "root": config.root,
+        "nginx_bin": config.nginx_bin,
+        "reload": config.reload.as_str(),
+        "web_user": config.web_user,
+        "http_port": config.http_port,
+        "https_port": config.https_port,
+        "listen": config.listen,
+        "acme_email": config.acme_email,
+        "acme_directory": config.acme_directory,
+        "group": config.group,
+        "db": config.db_path(),
+        "nginx_prefix": layout.nginx_prefix,
+        "socket": layout.socket_path(),
+        "token": layout.token_path(),
+    })
+}
+
+fn handle(state: &DaemonState, request: Request) -> Response {
+    match request {
+        // The socket layer already verified the token before we get here.
+        Request::Authenticate { .. } => Response::Authenticated,
+        Request::Ping => Response::Pong {
+            version: panel_system::VERSION.to_string(),
+        },
+        Request::Diagnose => Response::Diagnose(diagnose(state)),
+        Request::NginxTest => match state.installer.test() {
+            Ok(output) => Response::NginxTested { output },
+            Err(err) => Response::Error(RpcError::new(error_code(&err), err.to_string())),
+        },
+        Request::SiteApply { spec } => apply_site(state, spec),
+        Request::SiteRemove { slug } => remove_site(state, &slug),
+        Request::DeployBegin { slug } => state.uploads.begin(&state.deployer, &slug),
+        Request::DeployChunk { upload, data } => state.uploads.chunk(&upload, &data),
+        Request::DeployCommit { upload } => state.uploads.commit(&state.deployer, &upload),
+        Request::DeployAbort { upload } => state.uploads.abort(&upload),
+        Request::GitPull { slug, url, branch } => {
+            deploy::git_pull(&state.deployer, &slug, &url, &branch)
+        }
+        Request::ReleaseActivate { slug, release } => {
+            deploy::activate(&state.releases, &slug, &release)
+        }
+        Request::ReleaseRemove { slug, release } => {
+            deploy::remove(&state.releases, &slug, &release)
+        }
+        Request::ReleaseList { slug } => deploy::list(&state.releases, &slug),
+    }
+}
+
+fn apply_site(state: &DaemonState, spec: SiteSpec) -> Response {
+    if let Err(err) = spec.validate() {
+        return Response::Error(RpcError::from_validation(&err));
+    }
+
+    let domains: Vec<_> = spec.all_domains().cloned().collect();
+    let cert_dir = state.layout.cert_dir(&spec.slug);
+
+    match spec.tls {
+        TlsState::Plain => {}
+        TlsState::SelfSigned => {
+            if let Err(err) = state.certs.issue_self_signed(&domains, &cert_dir) {
+                return Response::Error(RpcError::new("certificate", err.to_string()));
+            }
+        }
+        TlsState::Acme => {
+            let Some(acme) = state.acme.as_ref() else {
+                return Response::Error(RpcError::new(
+                    "acme_not_configured",
+                    "Let's Encrypt is disabled: set `acme_email` in panel.toml and restart paneld",
+                ));
+            };
+            let _guard = state
+                .acme_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            if acme.needs_issue(&cert_dir, &domains) {
+                let previous = std::fs::read_to_string(state.layout.site_config(&spec.slug)).ok();
+
+                // The CA validates over plain HTTP. Expose nothing but the
+                // challenge directory while the order is running.
+                if let Err(err) = state.installer.apply_acme_bootstrap(&spec) {
+                    restore_vhost(state, &spec, previous.as_deref());
+                    return Response::Error(RpcError::new(error_code(&err), err.to_string()));
+                }
+
+                if let Err(err) =
+                    acme.issue(&domains, &cert_dir, &state.layout.site_root(&spec.slug))
+                {
+                    restore_vhost(state, &spec, previous.as_deref());
+                    return Response::Error(RpcError::new("acme", err.to_string()));
+                }
+            }
+        }
+    }
+
+    if let Err(err) = state.releases.ensure_placeholder(&spec.slug) {
+        return Response::Error(RpcError::new(error_code(&err), err.to_string()));
+    }
+
+    match state.installer.apply(&spec) {
+        Ok(report) => Response::SiteApplied(SiteAppliedReport {
+            slug: spec.slug.to_string(),
+            config_path: report.config_path.display().to_string(),
+            docroot: report.docroot.display().to_string(),
+            reloaded: report.reloaded,
+            nginx_output: report.nginx_output,
+        }),
+        Err(err) => Response::Error(RpcError::new(error_code(&err), err.to_string())),
+    }
+}
+
+/// Undo the http-01 bootstrap after a failed order, so that the site does not
+/// stay on the 404-only configuration.
+fn restore_vhost(state: &DaemonState, spec: &SiteSpec, previous: Option<&str>) {
+    if let Err(err) = state.installer.restore(&spec.slug, previous) {
+        tracing::error!(
+            slug = %spec.slug,
+            error = %err,
+            "cannot restore the vhost after a failed ACME order"
+        );
+    }
+}
+
+/// How often the daemon looks for certificates that are close to expiry.
+const RENEWAL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// Renew certificates in the background.
+///
+/// Let's Encrypt certificates are valid for 90 days and are renewed once they
+/// have 30 days left (`ACME_RENEWAL_WINDOW_SECS`), so a check every six hours is
+/// plenty. The first pass runs right after startup, which also recovers from a
+/// missed renewal during downtime.
+fn spawn_renewal(state: Arc<DaemonState>) {
+    if state.acme.is_none() {
+        return;
+    }
+
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(RENEWAL_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            ticker.tick().await;
+
+            let state = Arc::clone(&state);
+            match tokio::task::spawn_blocking(move || renew_expiring(&state)).await {
+                Ok(0) => tracing::debug!("no certificate needs renewal"),
+                Ok(count) => tracing::info!(count, "renewed certificates"),
+                Err(err) => tracing::error!(error = %err, "renewal task failed"),
+            }
+        }
+    });
+}
+
+/// One renewal pass over `<ssl>/*/acme.json`; returns the number of renewed
+/// certificates.
+fn renew_expiring(state: &DaemonState) -> usize {
+    let Some(acme) = state.acme.as_ref() else {
+        return 0;
+    };
+
+    let _guard = state
+        .acme_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let mut renewed = 0;
+    for (slug, domains) in acme.pending_renewals(&state.layout.ssl) {
+        let cert_dir = state.layout.cert_dir(&slug);
+        let webroot = state.layout.site_root(&slug);
+
+        // The running vhost already answers `/.well-known/acme-challenge/`,
+        // so renewal does not interrupt the site.
+        match acme.issue(&domains, &cert_dir, &webroot) {
+            Ok(_) => {
+                renewed += 1;
+                tracing::info!(slug = %slug, "certificate renewed");
+            }
+            Err(err) => tracing::warn!(slug = %slug, error = %err, "certificate renewal failed"),
+        }
+    }
+    drop(_guard);
+
+    if renewed > 0 {
+        if let Err(err) = state.installer.reload() {
+            tracing::warn!(error = %err, "nginx reload after certificate renewal failed");
+        }
+    }
+
+    renewed
+}
+
+fn remove_site(state: &DaemonState, raw_slug: &str) -> Response {
+    let slug = match Slug::parse(raw_slug) {
+        Ok(slug) => slug,
+        Err(err) => return Response::Error(RpcError::from_validation(&err)),
+    };
+
+    match state.installer.remove(&slug) {
+        Ok(()) => Response::Ok,
+        Err(err) => Response::Error(RpcError::new(error_code(&err), err.to_string())),
+    }
+}
+
+fn diagnose(state: &DaemonState) -> DiagnoseReport {
+    let layout = &state.layout;
+
+    let candidates = [
+        ("root", &layout.root),
+        ("www", &layout.www),
+        ("logs", &layout.logs),
+        ("sites-available", &layout.sites_available),
+        ("sites-enabled", &layout.sites_enabled),
+        ("certs", &layout.ssl),
+        ("run", &layout.run),
+        ("uploads", &layout.uploads),
+    ];
+
+    let paths = candidates
+        .iter()
+        .map(|(_, path)| PathCheck {
+            path: path.display().to_string(),
+            exists: path.exists(),
+            writable: probe_writable(path),
+        })
+        .collect();
+
+    let nginx_version = state.installer.nginx_version();
+    let acme = state.acme.as_ref().map(|acme| acme.directory().to_string());
+    let mut warnings = Vec::new();
+
+    if nginx_version.contains("not available") {
+        warnings.push(format!(
+            "nginx binary `{}` is not runnable",
+            state.config.nginx_bin.display()
+        ));
+    }
+    if acme.is_none() {
+        warnings.push(
+            "ACME (Let's Encrypt) is disabled; set `acme_email` in panel.toml to enable it"
+                .to_string(),
+        );
+    }
+    if state.config.profile == ProfileKind::Production && !layout.nginx_conf().exists() {
+        warnings.push(format!(
+            "`{}` is missing; install nginx first",
+            layout.nginx_conf().display()
+        ));
+    }
+    if !state.certs.is_available() {
+        warnings.push("openssl is not available; TLS cannot be issued".to_string());
+    }
+    if panel_system::git::version().is_none() {
+        warnings.push(
+            "`git` is not available or not executable; Git deploys (and webhooks) are disabled"
+                .to_string(),
+        );
+    }
+    if let Some(warning) = database_warning(&state.config) {
+        warnings.push(warning);
+    }
+
+    DiagnoseReport {
+        version: panel_system::VERSION.to_string(),
+        profile: state.config.profile.as_str().to_string(),
+        root: layout.root.display().to_string(),
+        nginx_bin: state.config.nginx_bin.display().to_string(),
+        nginx_version,
+        reload_style: state.config.reload.as_str().to_string(),
+        socket: layout.socket_path().display().to_string(),
+        acme,
+        paths,
+        warnings,
+        sites: enabled_sites(layout),
+    }
+}
+
+/// Warn while the UI database is missing.
+///
+/// `panel-web` creates the database on its first start, so this is a
+/// setup-time hint and not an error. It must be based on
+/// [`Config::db_path`] rather than `<root>/panel.db`: a packaged install keeps
+/// the database in the UI's own state directory, and a warning that can never
+/// go away is worse than no warning.
+fn database_warning(config: &Config) -> Option<String> {
+    let db = config.db_path();
+    (!db.exists()).then(|| {
+        format!(
+            "database file `{}` does not exist yet (panel-web creates it)",
+            db.display()
+        )
+    })
+}
+
+/// Slugs of the vhosts that are currently enabled.
+fn enabled_sites(layout: &Layout) -> Vec<String> {
+    let entries = match std::fs::read_dir(&layout.sites_enabled) {
+        Ok(entries) => entries,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut sites: Vec<String> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            name.strip_suffix(".conf").map(|slug| slug.to_string())
+        })
+        .collect();
+
+    sites.sort();
+    sites
+}
+
+fn probe_writable(path: &std::path::Path) -> bool {
+    let probe = path.join(format!(".paneld-probe-{}", std::process::id()));
+    match std::fs::write(&probe, b"probe") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn error_code(err: &SystemError) -> &'static str {
+    match err {
+        SystemError::Validation(_) => "validation",
+        SystemError::Config(_) => "config",
+        SystemError::NginxMissing(_) => "nginx_missing",
+        SystemError::NginxTest(_) => "nginx_test",
+        SystemError::NginxReload(_) => "nginx_reload",
+        SystemError::Io { .. } => "io",
+        SystemError::Command { .. } => "command",
+        SystemError::Other(_) => "internal",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Production config whose database lives outside `root`, the way the
+    /// Debian package sets it up.
+    fn config_with_db(db: PathBuf) -> Config {
+        let mut config = Config::for_profile(ProfileKind::Production).expect("production defaults");
+        config.root = PathBuf::from("/var/lib/paneld");
+        config.db = Some(db);
+        config
+    }
+
+    #[test]
+    fn no_warning_once_the_configured_database_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("panel.db");
+        std::fs::write(&db, b"").unwrap();
+
+        assert_eq!(database_warning(&config_with_db(db)), None);
+    }
+
+    #[test]
+    fn warning_names_the_configured_path_while_it_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("panel.db");
+
+        let warning = database_warning(&config_with_db(db.clone())).expect("warning expected");
+
+        assert!(
+            warning.contains(&db.display().to_string()),
+            "warning must name the configured path, got: {warning}"
+        );
+    }
+
+    /// Without `db` the database lives at `<root>/panel.db` — the profile
+    /// default, not `/var/lib/paneld` as soon as `root` is overridden.
+    #[test]
+    fn default_database_path_follows_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_db(dir.path().join("unused.db"));
+        config.db = None;
+        config.root = dir.path().to_path_buf();
+
+        let warning = database_warning(&config).expect("warning expected");
+        assert!(
+            warning.contains(&dir.path().join("panel.db").display().to_string()),
+            "warning must point at <root>/panel.db, got: {warning}"
+        );
+
+        std::fs::write(dir.path().join("panel.db"), b"").unwrap();
+        assert_eq!(database_warning(&config), None);
+    }
+}

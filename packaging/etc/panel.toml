@@ -1,0 +1,31 @@
+# Kodimans Server Panel — production configuration (Ubuntu 24.04).
+# After changing this file: systemctl restart paneld panel-web
+# `panelctl doctor --config /etc/kodimans/panel.toml` shows the effective paths.
+
+profile = "production"
+root = "/var/lib/paneld"
+
+# panel-web.service runs as the unprivileged user "panelweb". The group lets it
+# read the IPC token and connect to the socket (0660/0640); without it both stay
+# root-only and the UI cannot reach the daemon.
+group = "kodimans"
+# Session/audit database of the UI, outside the daemon's state directory.
+db = "/var/lib/kodimans-panel-web/panel.db"
+
+# The UI serves plain HTTP and refuses anything but loopback. TLS and the
+# public hostname are the job of the reverse proxy (see INSTALL-UBUNTU.md).
+listen = "127.0.0.1:8443"
+http_port = 80
+https_port = 443
+reload = "systemd"
+web_user = "www-data"
+nginx_bin = "/usr/sbin/nginx"
+
+# Only enable this when the UI is reachable exclusively through the proxy: it
+# makes the session cookie `Secure` as soon as the proxy reports HTTPS.
+trust_proxy = true
+
+# Let's Encrypt (ACME http-01). Without acme_email ACME stays disabled and
+# `tls = "acme"` is refused with `acme_not_configured`.
+# acme_email = "admin@example.com"
+# acme_directory = "https://acme-staging-v02.api.letsencrypt.org/directory"

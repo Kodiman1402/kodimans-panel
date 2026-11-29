@@ -1,0 +1,34 @@
+[package]
+name = "paneld"
+description = "Privileged daemon of Kodimans Server Panel (Unix socket, no network listener)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "paneld"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+panel-core = { workspace = true }
+panel-ipc = { workspace = true }
+panel-system = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+# Same ZIP configuration as panel-system: the integration test writes exactly
+# the kind of archive the daemon has to unpack.
+zip = { version = "9", default-features = false, features = [
+    "deflate-flate2-zlib-rs",
+] }

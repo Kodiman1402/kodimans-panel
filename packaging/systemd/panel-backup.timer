@@ -1,0 +1,13 @@
+[Unit]
+Description=Nightly backup of Kodimans Server Panel
+
+[Timer]
+OnCalendar=*-*-* 03:15:00
+RandomizedDelaySec=10m
+# A missed run (host down) happens right after the next boot.
+Persistent=true
+# Never wake the machine up for a backup.
+WakeSystem=false
+
+[Install]
+WantedBy=timers.target

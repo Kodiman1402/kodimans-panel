@@ -1,0 +1,44 @@
+#!/bin/sh
+# Postrm of kodimans-panel: units on remove, state on purge.
+set -e
+
+case "$1" in
+  remove)
+    # No `deb-systemd-helper disable` here on purpose: prerm already stopped the
+    # units, and `disable` deletes the symlink but leaves deb-systemd-helper's
+    # "debian installed" state behind. A later `apt-get install` then only
+    # re-records that state without creating the symlink, `systemctl is-enabled`
+    # says "disabled" and `deb-systemd-invoke` skips the start without a word -
+    # a reinstall leaves a dead panel that never comes back after a reboot.
+    # debhelper-generated packages keep the symlink too (it dangles until the
+    # next install or purge).
+    systemctl --system daemon-reload >/dev/null 2>&1 || true
+    ;;
+
+  purge)
+    if command -v deb-systemd-helper >/dev/null 2>&1; then
+      # `purge` is `disable` that also drops the recorded state, so the next
+      # installation is a real first installation again (`systemctl preset`).
+      deb-systemd-helper purge paneld.service >/dev/null || true
+      deb-systemd-helper purge panel-web.service >/dev/null || true
+      # Otherwise an enabled backup timer leaves a dangling symlink in
+      # timers.target.wants.
+      deb-systemd-helper purge panel-backup.timer >/dev/null || true
+      deb-systemd-helper purge panel-backup.service >/dev/null || true
+      deb-systemd-helper purge kodimans-ddns.timer >/dev/null || true
+      deb-systemd-helper purge kodimans-ddns.service >/dev/null || true
+    fi
+    rm -f /etc/kodimans/panel.toml
+    rmdir /etc/kodimans 2>/dev/null || true
+    # Daemon state, UI database and certificates. Websites below /var/www are
+    # deliberately kept: they are the users' data, not configuration.
+    rm -rf /var/lib/paneld /var/lib/kodimans-panel-web /etc/paneld
+    ;;
+
+  upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+    ;;
+  *)
+    ;;
+esac
+
+exit 0

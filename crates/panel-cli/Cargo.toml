@@ -1,0 +1,24 @@
+[package]
+name = "panel-cli"
+description = "Administrative CLI for Kodimans Server Panel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "panelctl"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+panel-core = { workspace = true }
+panel-ipc = { workspace = true }
+panel-system = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

@@ -1,0 +1,55 @@
+# Kodimans Server Panel configuration
+#
+# Copy to `panel.toml` (repository root) or point PANEL_CONFIG at it.
+# Every key is optional; the profile below only changes the defaults.
+
+# dev          -> fakes only, no nginx, no privileged operations
+# local-nginx  -> real nginx in a sandbox prefix, ports 8080/8443 (macOS default)
+# production   -> system nginx, 80/443, systemctl reload (Ubuntu 24.04)
+profile = "local-nginx"
+
+# State root. Defaults:
+#   dev/local-nginx: $HOME/Library/Application Support/kodimans-server-panel  (macOS)
+#                    ./.sandbox                                   (dev profile)
+#   production:      /var/lib/paneld
+# root = "/Users/you/Library/Application Support/kodimans-server-panel"
+
+# nginx binary. Defaults: Homebrew path on macOS, /usr/sbin/nginx in production.
+# nginx_bin = "/opt/homebrew/bin/nginx"
+
+# How nginx picks up new vhosts: "nginx-signal" (sandbox, PID file) or "systemd".
+# reload = "nginx-signal"
+
+# Runs nginx workers as this user (production only). Empty keeps the default.
+# web_user = "www-data"
+
+# Ports the generated `listen` directives use.
+http_port = 8080
+https_port = 8443
+
+# Address the web UI binds to. This is the panel, not the hosted sites.
+# Default: 127.0.0.1:8444 for dev/local-nginx, 127.0.0.1:8443 for production.
+listen = "127.0.0.1:8444"
+
+# --- trennende Benutzer (Paketbetrieb) --------------------------------------
+# Gruppe, die den IPC-Socket (0660) und den Token (0640) lesen darf. Ohne
+# Angabe bleiben beide 0600/root-only; dann muss panel-web als root laufen.
+# Numerische gid ist erlaubt.
+# group = "kodimans"
+
+# SQLite-Datei der UI (absoluter Pfad). Default: <root>/panel.db.
+# db = "/var/lib/kodimans-panel-web/panel.db"
+
+# Proxy-Kopfzeilen glauben: `Secure`-Cookies bei `X-Forwarded-Proto: https` und
+# die echte Client-Adresse (`X-Real-IP`) für Audit-Log und Login-Sperre. Nur
+# aktivieren, wenn die UI ausschließlich über den Reverse Proxy erreichbar ist.
+# trust_proxy = true
+
+# --- ACME / Let's Encrypt ---------------------------------------------------
+# ACME needs a contact address; without it `tls = "acme"` is rejected with
+# `acme_not_configured` and the dashboard shows a warning.
+# acme_email = "admin@example.com"
+
+# CA directory URL. Defaults to Let's Encrypt production.
+# Use the staging endpoint while testing: its certificates are not trusted.
+# acme_directory = "https://acme-staging-v02.api.letsencrypt.org/directory"

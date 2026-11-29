@@ -1,0 +1,21 @@
+#!/bin/sh
+# Prerm of kodimans-panel: stop the services before the binaries disappear.
+set -e
+
+case "$1" in
+  remove|deconfigure)
+    if command -v deb-systemd-invoke >/dev/null 2>&1; then
+      # The backup and DDNS timers are not enabled by the package, but an admin
+      # may have enabled them — stop them too so no timer fires against a
+      # removed binary.
+      deb-systemd-invoke stop kodimans-ddns.timer panel-backup.timer \
+        panel-web.service paneld.service >/dev/null || true
+    fi
+    ;;
+  upgrade|failed-upgrade)
+    ;;
+  *)
+    ;;
+esac
+
+exit 0

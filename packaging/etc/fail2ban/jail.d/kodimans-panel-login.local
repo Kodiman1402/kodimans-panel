@@ -1,0 +1,31 @@
+# fail2ban-Jail für das Panel-Login. Liegt als Beispiel bei und wird vom Paket
+# nicht aktiviert (siehe packaging/README.md): fail2ban ist eine eigene
+# Entscheidung und muss ohnehin installiert sein.
+#
+#   install -m 0644 kodimans-panel-login.conf /etc/fail2ban/filter.d/
+#   install -m 0644 kodimans-panel-login.local /etc/fail2ban/jail.d/
+#   systemctl restart fail2ban
+#
+# ignoreip enthält alle privaten Netze: wer aus dem LAN kommt, ist kein
+# Angreifer, und ein Tippfehler beim eigenen Passwort soll nicht die eigene
+# Adresse sperren. Die eigene öffentliche Adresse bei Bedarf ergänzen.
+[kodimans-panel-login]
+enabled  = true
+filter   = kodimans-panel-login
+logpath  = /var/log/nginx/access.log
+# Debian und Ubuntu setzen in jail.d/defaults-debian.conf `backend = systemd`.
+# Ohne eigene Angabe liest die Jail deshalb das Journal statt der Datei: der
+# logpath oben wird ignoriert, es wird nie etwas gezählt und nie gesperrt —
+# ohne Fehlermeldung. `auto` heißt: Datei beobachten (pyinotify, sonst Polling).
+backend  = auto
+maxretry = 6
+findtime = 10m
+bantime  = 1h
+# Sperrt die Adresse auf allen Ports: das Panel kann hinter einer Freigabe auf
+# einem beliebigen externen Port laufen, in der VM kommt aber immer 443 an.
+# Für IPv6-Clients zusätzlich `ip6tables-allports` (oder `nftables-allports`).
+# Ein aktives ufw stört nicht — fail2ban setzt seine Regel an den Kopf der
+# INPUT-Kette, also vor ufw. In `ufw status` taucht sie deshalb nicht auf;
+# nachsehen mit `iptables -S | grep kodimans` bzw. `nft list ruleset`.
+banaction = iptables-allports
+ignoreip = 127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16

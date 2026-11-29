@@ -1,0 +1,2921 @@
+//! HTTP-level tests: the real router is exercised, only `paneld` is faked.
+//!
+//! `panel_ipc::Server` runs on a temporary unix socket with a stub handler, so
+//! the tests cover the full path browser -> form -> IPC -> database -> HTML.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::header;
+use axum::http::Request as HttpRequest;
+use axum::response::Response;
+use axum::Router;
+use panel_ipc::{
+    DeployReport, DiagnoseReport, GitReport, Handler, PathCheck, Request, Response as IpcResponse,
+    RpcError, Server, SiteAppliedReport,
+};
+use panel_system::{Config, ProfileKind};
+use tower::ServiceExt;
+
+use crate::auth::{self, LoginThrottle, CSRF_COOKIE, SESSION_COOKIE};
+use crate::db::{unix_now, Db, NewSite};
+use crate::routes;
+use crate::state::AppState;
+
+const PASSWORD: &str = "Korrekt-Pferd-Batterie";
+const USER: &str = "admin";
+const TOKEN: &str = "test-token";
+
+async fn state_with_token(token: Option<String>) -> (tempfile::TempDir, Arc<AppState>) {
+    state_with(token, crate::hook::HookLimiter::new()).await
+}
+
+/// A state whose webhook cooldown is chosen by the test: [`Duration::ZERO`]
+/// lets every call deploy, a long interval makes the second call a 429.
+async fn state_with_hooks(interval: Duration) -> (tempfile::TempDir, Arc<AppState>) {
+    state_with(
+        Some(TOKEN.to_string()),
+        crate::hook::HookLimiter::with_interval(interval),
+    )
+    .await
+}
+
+async fn state_with(
+    token: Option<String>,
+    hooks: crate::hook::HookLimiter,
+) -> (tempfile::TempDir, Arc<AppState>) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("panel.db")).await.unwrap();
+
+    let mut config = Config::for_profile(ProfileKind::LocalNginx).unwrap();
+    config.listen = "127.0.0.1:8444".into();
+    // Keep every derived path inside the sandbox of this test.
+    config.root = dir.path().join("root");
+    let layout = config.layout();
+
+    let state = Arc::new(AppState {
+        config,
+        layout,
+        token,
+        db,
+        secret: "test-secret".into(),
+        throttle: LoginThrottle::new(),
+        hooks,
+    });
+
+    (dir, state)
+}
+
+async fn test_app() -> (tempfile::TempDir, Arc<AppState>, Router) {
+    let (dir, state) = state_with_token(None).await;
+    let app = routes::router(Arc::clone(&state));
+    (dir, state, app)
+}
+
+/// A state with `trust_proxy` as given: only then is the client address taken
+/// from the proxy headers, and only then does the per-client lockout apply.
+async fn state_with_trust_proxy(trust: bool) -> (tempfile::TempDir, Arc<AppState>) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("panel.db")).await.unwrap();
+
+    let mut config = Config::for_profile(ProfileKind::LocalNginx).unwrap();
+    config.listen = "127.0.0.1:8444".into();
+    config.root = dir.path().join("root");
+    config.trust_proxy = trust;
+    let layout = config.layout();
+
+    let state = Arc::new(AppState {
+        config,
+        layout,
+        token: None,
+        db,
+        secret: "test-secret".into(),
+        throttle: LoginThrottle::new(),
+        hooks: crate::hook::HookLimiter::new(),
+    });
+
+    (dir, state)
+}
+
+/// How the fake daemon should answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FakeMode {
+    Apply,
+    RejectApply,
+    RejectRemove,
+    /// `DeployBegin`/`DeployChunk` succeed, `DeployCommit` fails validation.
+    RejectDeploy,
+    /// `ReleaseActivate` is answered with `not_found`.
+    RejectActivate,
+    /// `ReleaseRemove` is answered with `release_active`.
+    RejectReleaseRemove,
+    /// `GitPull` fails like a repository that vanished.
+    RejectGit,
+}
+
+#[derive(Clone, Default)]
+struct Recorded(Arc<Mutex<Vec<Request>>>);
+
+impl Recorded {
+    fn requests(&self) -> Vec<Request> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn applied(&self) -> Vec<String> {
+        self.requests()
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::SiteApply { spec } => Some(spec.slug.as_str().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn removed(&self) -> Vec<String> {
+        self.requests()
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::SiteRemove { slug } => Some(slug),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The deploy calls in the order the daemon saw them.
+    fn deploy_methods(&self) -> Vec<&'static str> {
+        self.requests()
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::DeployBegin { .. } => Some("begin"),
+                Request::DeployChunk { .. } => Some("chunk"),
+                Request::DeployCommit { .. } => Some("commit"),
+                Request::DeployAbort { .. } => Some("abort"),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// All uploaded bytes, decoded from the base64 chunks.
+    fn uploaded(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for request in self.requests() {
+            if let Request::DeployChunk { data, .. } = request {
+                bytes.extend(panel_ipc::decode_upload_chunk(&data).unwrap());
+            }
+        }
+        bytes
+    }
+
+    /// `(slug, release)` of every rollback the daemon was asked for.
+    fn activated(&self) -> Vec<(String, String)> {
+        self.requests()
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::ReleaseActivate { slug, release } => Some((slug, release)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `(slug, release)` of every release the daemon was asked to delete.
+    fn removed_releases(&self) -> Vec<(String, String)> {
+        self.requests()
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::ReleaseRemove { slug, release } => Some((slug, release)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `(url, branch)` of every Git pull the daemon was asked for.
+    fn git_pulls(&self) -> Vec<(String, String)> {
+        self.requests()
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::GitPull { url, branch, .. } => Some((url, branch)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn diagnose_report() -> DiagnoseReport {
+    DiagnoseReport {
+        version: "0.1.0".into(),
+        profile: "local-nginx".into(),
+        root: "/tmp/rp".into(),
+        nginx_bin: "nginx".into(),
+        nginx_version: "nginx version: nginx/1.31.10".into(),
+        reload_style: "nginx-signal".into(),
+        socket: "/tmp/rp/run/paneld.sock".into(),
+        acme: None,
+        paths: vec![PathCheck {
+            path: "/tmp/rp/www".into(),
+            exists: true,
+            writable: true,
+        }],
+        warnings: Vec::new(),
+        sites: vec!["demo".into()],
+    }
+}
+
+fn fake_handler(recorded: Recorded, mode: FakeMode) -> Handler {
+    Arc::new(move |request: Request| {
+        recorded.0.lock().unwrap().push(request.clone());
+        match request {
+            Request::Diagnose => IpcResponse::Diagnose(diagnose_report()),
+            Request::SiteApply { .. } if mode == FakeMode::RejectApply => IpcResponse::Error(
+                RpcError::new("nginx_test", "nginx: [emerg] unknown directive"),
+            ),
+            Request::SiteApply { spec } => IpcResponse::SiteApplied(SiteAppliedReport {
+                slug: spec.slug.as_str().to_string(),
+                config_path: "/tmp/rp/nginx/sites/demo.conf".into(),
+                docroot: "/tmp/rp/www/demo/current".into(),
+                reloaded: true,
+                nginx_output: String::new(),
+            }),
+            Request::SiteRemove { .. } if mode == FakeMode::RejectRemove => {
+                IpcResponse::Error(RpcError::new("io", "cannot remove the vhost"))
+            }
+            Request::DeployBegin { .. } => IpcResponse::DeployStarted {
+                upload: "upload-1".into(),
+                max_bytes: panel_ipc::MAX_UPLOAD_BYTES,
+            },
+            Request::DeployCommit { .. } if mode == FakeMode::RejectDeploy => IpcResponse::Error(
+                RpcError::new("validation", "archive contains no index.html"),
+            ),
+            Request::DeployCommit { .. } => IpcResponse::Deployed(DeployReport {
+                slug: "demo".into(),
+                release: "0000000001-000000000".into(),
+                files: 3,
+                bytes: 128,
+            }),
+            Request::ReleaseActivate { .. } if mode == FakeMode::RejectActivate => {
+                IpcResponse::Error(RpcError::new(
+                    "not_found",
+                    "release `gibt-es-nicht` does not exist for site `demo`",
+                ))
+            }
+            Request::ReleaseRemove { .. } if mode == FakeMode::RejectReleaseRemove => {
+                IpcResponse::Error(RpcError::new(
+                    "release_active",
+                    "release `0000000002-000000000` is the active one and cannot be removed",
+                ))
+            }
+            Request::GitPull { .. } if mode == FakeMode::RejectGit => IpcResponse::Error(
+                RpcError::new("git", "git clone failed: repository not found"),
+            ),
+            Request::GitPull { .. } => IpcResponse::GitDeployed(GitReport {
+                slug: "demo".into(),
+                release: "0000000003-000000000".into(),
+                files: 4,
+                bytes: 256,
+                commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            }),
+            _ => IpcResponse::Ok,
+        }
+    })
+}
+
+/// Start a stub daemon on the socket the app state points at.
+async fn start_daemon(
+    state: &AppState,
+    recorded: Recorded,
+    mode: FakeMode,
+) -> tokio::task::JoinHandle<()> {
+    let socket = state.layout.socket_path();
+    let handler = fake_handler(recorded, mode);
+    let bind = socket.clone();
+    let task = tokio::spawn(async move {
+        let _ = Server::new(&bind, TOKEN, handler).run().await;
+    });
+
+    for _ in 0..200 {
+        if socket.exists() {
+            return task;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("fake daemon socket never appeared");
+}
+
+fn get(uri: &str) -> HttpRequest<Body> {
+    HttpRequest::builder().uri(uri).body(Body::empty()).unwrap()
+}
+
+fn get_with(uri: &str, cookie: &str) -> HttpRequest<Body> {
+    HttpRequest::builder()
+        .uri(uri)
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())
+        .unwrap()
+}
+
+fn post_form(uri: &str, body: &str, cookie: Option<&str>) -> HttpRequest<Body> {
+    let mut builder = HttpRequest::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    if let Some(cookie) = cookie {
+        builder = builder.header(header::COOKIE, cookie);
+    }
+    builder.body(Body::from(body.to_string())).unwrap()
+}
+
+async fn send(app: &Router, request: HttpRequest<Body>) -> Response {
+    app.clone().oneshot(request).await.unwrap()
+}
+
+/// A forge-style webhook POST: JSON body plus the headers the forge sends.
+fn post_hook(uri: &str, body: &str, headers: &[(&str, &str)]) -> HttpRequest<Body> {
+    let mut builder = HttpRequest::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder.body(Body::from(body.to_string())).unwrap()
+}
+
+async fn body_text(response: Response) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn set_cookie(response: &Response, name: &str) -> Option<String> {
+    set_cookie_header(response, name).map(|line| {
+        line.split(';')
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches(&format!("{name}="))
+            .to_string()
+    })
+}
+
+/// The complete `Set-Cookie` line, including attributes.
+fn set_cookie_header(response: &Response, name: &str) -> Option<String> {
+    let prefix = format!("{name}=");
+    response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|value| value.starts_with(&prefix))
+        .map(str::to_string)
+}
+
+fn location(response: &Response) -> String {
+    response
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn hidden_csrf(html: &str) -> String {
+    let marker = "name=\"csrf\" value=\"";
+    let start = html.find(marker).expect("csrf field") + marker.len();
+    html[start..].split('"').next().unwrap().to_string()
+}
+
+fn setup_form(csrf: &str, username: &str, password: &str) -> String {
+    format!("csrf={csrf}&username={username}&password={password}&password_confirm={password}")
+}
+
+/// Walk through the wizard and return the session cookie value.
+async fn bootstrap(app: &Router) -> String {
+    let response = send(app, get("/setup")).await;
+    assert_eq!(response.status(), 200);
+    let csrf = set_cookie(&response, CSRF_COOKIE).expect("csrf cookie");
+    let cookie = format!("{CSRF_COOKIE}={csrf}");
+
+    let response = send(
+        app,
+        post_form("/setup", &setup_form(&csrf, USER, PASSWORD), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    set_cookie(&response, SESSION_COOKIE).expect("session cookie")
+}
+
+async fn login(app: &Router, password: &str) -> Response {
+    let page = send(app, get("/login")).await;
+    let csrf = set_cookie(&page, CSRF_COOKIE).expect("csrf cookie");
+    let cookie = format!("{CSRF_COOKIE}={csrf}");
+    let body = format!("csrf={csrf}&username={USER}&password={password}");
+    send(app, post_form("/login", &body, Some(&cookie))).await
+}
+
+/// A login POST as it arrives from the reverse proxy for `ip`.
+async fn login_from(app: &Router, username: &str, password: &str, ip: &str) -> Response {
+    login_behind(app, username, password, &[("x-real-ip", ip)]).await
+}
+
+/// The same POST with arbitrary forwarding headers, plus the loopback peer that
+/// a proxied request has: `panel-web` only ever sees the local nginx.
+async fn login_behind(
+    app: &Router,
+    username: &str,
+    password: &str,
+    headers: &[(&str, &str)],
+) -> Response {
+    let page = send(app, get("/login")).await;
+    let csrf = set_cookie(&page, CSRF_COOKIE).expect("csrf cookie");
+
+    let mut builder = HttpRequest::builder()
+        .method("POST")
+        .uri("/login")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::COOKIE, format!("{CSRF_COOKIE}={csrf}"));
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let body = format!("csrf={csrf}&username={username}&password={password}");
+    let mut request = builder.body(Body::from(body)).unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4711))));
+
+    send(app, request).await
+}
+
+/// CSRF token of an authenticated session, read from the dashboard.
+async fn session_csrf(app: &Router, cookie: &str) -> String {
+    let response = send(app, get_with("/", cookie)).await;
+    hidden_csrf(&body_text(response).await)
+}
+
+/// Create an account plus session and return the `Cookie` header value.
+async fn session_for(state: &AppState, username: &str, role: &str) -> String {
+    let now = unix_now();
+    let user = state
+        .db
+        .create_user(
+            username,
+            "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA",
+            role,
+            now,
+        )
+        .await
+        .unwrap();
+    let token = auth::new_token();
+    state
+        .db
+        .create_session(
+            &auth::session_id_for(&token),
+            user.id,
+            now,
+            now + 3_600,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    format!("{SESSION_COOKIE}={token}")
+}
+
+/// A second browser session for an existing account.
+async fn extra_session(state: &AppState, user_id: i64) -> String {
+    let token = auth::new_token();
+    let now = unix_now();
+    state
+        .db
+        .create_session(
+            &auth::session_id_for(&token),
+            user_id,
+            now,
+            now + 3_600,
+            Some("10.0.0.9"),
+            Some("Zweiter Browser"),
+        )
+        .await
+        .unwrap();
+    format!("{SESSION_COOKIE}={token}")
+}
+
+fn site_body(csrf: &str, name: &str, domain: &str, kind: &str, tls: &str) -> String {
+    format!(
+        "csrf={csrf}&name={name}&primary_domain={domain}&aliases=&kind={kind}\
+         &upstream=127.0.0.1:3000&preset=none&tls={tls}"
+    )
+}
+
+const BOUNDARY: &str = "----paneltestboundary";
+
+/// A `multipart/form-data` upload: the CSRF field first, then the archive.
+fn post_upload(
+    uri: &str,
+    csrf: &str,
+    file: Option<(&str, &[u8])>,
+    cookie: Option<&str>,
+) -> HttpRequest<Body> {
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(
+        format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n{csrf}\r\n")
+            .as_bytes(),
+    );
+    if let Some((name, bytes)) = file {
+        body.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; \
+                 filename=\"{name}\"\r\nContent-Type: application/zip\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+
+    let mut builder = HttpRequest::builder().method("POST").uri(uri).header(
+        header::CONTENT_TYPE,
+        format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    if let Some(cookie) = cookie {
+        builder = builder.header(header::COOKIE, cookie);
+    }
+    builder.body(Body::from(body)).unwrap()
+}
+
+fn stored_site<'a>(slug: &'a str, domains: &'a [String]) -> NewSite<'a> {
+    NewSite {
+        slug,
+        name: "Demo",
+        kind: "static",
+        upstream: None,
+        preset: "none",
+        tls: "plain",
+        status: "active",
+        docroot: "/tmp/rp/www/demo/current",
+        last_error: None,
+        domains,
+    }
+}
+
+#[tokio::test]
+async fn first_run_redirects_to_the_setup_wizard() {
+    let (_dir, _state, app) = test_app().await;
+
+    let response = send(&app, get("/login")).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/setup");
+}
+
+#[tokio::test]
+async fn dashboard_requires_a_session() {
+    let (_dir, _state, app) = test_app().await;
+
+    let response = send(&app, get("/")).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/login");
+
+    let response = send(&app, get("/api/diagnose")).await;
+    assert_eq!(response.status(), 401);
+}
+
+#[tokio::test]
+async fn setup_creates_the_admin_and_signs_in() {
+    let (_dir, state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+
+    assert_eq!(state.db.user_count().await.unwrap(), 1);
+    let user = state.db.find_user(USER).await.unwrap().unwrap();
+    assert_eq!(user.role, "admin");
+    assert!(user.password_hash.starts_with("$argon2id$"));
+    assert!(!user.password_hash.contains(PASSWORD));
+
+    let response = send(&app, get_with("/", &format!("{SESSION_COOKIE}={session}"))).await;
+    // paneld is not running in this test, but the session is valid.
+    assert_eq!(response.status(), 503);
+    let html = body_text(response).await;
+    assert!(html.contains("Abmelden"));
+    assert!(html.contains(USER));
+    assert!(html.contains("Daemon nicht erreichbar"));
+}
+
+#[tokio::test]
+async fn setup_runs_only_once() {
+    let (_dir, state, app) = test_app().await;
+    bootstrap(&app).await;
+
+    let response = send(&app, get("/setup")).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/login");
+
+    let login_page = send(&app, get("/login")).await;
+    let csrf = set_cookie(&login_page, CSRF_COOKIE).unwrap();
+    let cookie = format!("{CSRF_COOKIE}={csrf}");
+    let response = send(
+        &app,
+        post_form(
+            "/setup",
+            &setup_form(&csrf, "zweiter", PASSWORD),
+            Some(&cookie),
+        ),
+    )
+    .await;
+
+    assert_eq!(response.status(), 409);
+    assert_eq!(state.db.user_count().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn setup_rejects_a_weak_password() {
+    let (_dir, state, app) = test_app().await;
+
+    let response = send(&app, get("/setup")).await;
+    let csrf = set_cookie(&response, CSRF_COOKIE).unwrap();
+    let cookie = format!("{CSRF_COOKIE}={csrf}");
+    let response = send(
+        &app,
+        post_form("/setup", &setup_form(&csrf, USER, "kurz"), Some(&cookie)),
+    )
+    .await;
+
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+    assert!(html.contains("mindestens 12 Zeichen"));
+    assert_eq!(state.db.user_count().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn login_rejects_a_wrong_password() {
+    let (_dir, _state, app) = test_app().await;
+    bootstrap(&app).await;
+
+    let response = login(&app, "voellig-falsches-Passwort").await;
+    assert_eq!(response.status(), 401);
+    assert!(set_cookie(&response, SESSION_COOKIE).is_none());
+    assert!(body_text(response).await.contains("ist falsch"));
+}
+
+#[tokio::test]
+async fn cookies_are_secure_when_the_proxy_terminates_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("panel.db")).await.unwrap();
+    let mut config = Config::for_profile(ProfileKind::LocalNginx).unwrap();
+    config.root = dir.path().join("root");
+    config.trust_proxy = true;
+    let layout = config.layout();
+    let state = Arc::new(AppState {
+        config,
+        layout,
+        token: None,
+        db,
+        secret: "test-secret".into(),
+        throttle: LoginThrottle::new(),
+        hooks: crate::hook::HookLimiter::new(),
+    });
+    let app = routes::router(Arc::clone(&state));
+
+    let setup_page = HttpRequest::builder()
+        .uri("/setup")
+        .header("x-forwarded-proto", "https")
+        .body(Body::empty())
+        .unwrap();
+    let response = send(&app, setup_page).await;
+    assert_eq!(response.status(), 200);
+    let csrf_header = set_cookie_header(&response, CSRF_COOKIE).expect("csrf cookie");
+    assert!(csrf_header.ends_with("; Secure"), "got: {csrf_header}");
+    let csrf = set_cookie(&response, CSRF_COOKIE).unwrap();
+
+    let submit = HttpRequest::builder()
+        .method("POST")
+        .uri("/setup")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::COOKIE, format!("{CSRF_COOKIE}={csrf}"))
+        .header("x-forwarded-proto", "https")
+        .body(Body::from(setup_form(&csrf, USER, PASSWORD)))
+        .unwrap();
+    let response = send(&app, submit).await;
+    assert_eq!(response.status(), 303);
+    let session_header = set_cookie_header(&response, SESSION_COOKIE).expect("session cookie");
+    assert!(
+        session_header.ends_with("; Secure"),
+        "got: {session_header}"
+    );
+
+    // A plain-HTTP request (no proxy header) keeps working without `Secure`.
+    let response = send(&app, get("/login")).await;
+    let csrf_header = set_cookie_header(&response, CSRF_COOKIE).expect("csrf cookie");
+    assert!(!csrf_header.contains("Secure"), "got: {csrf_header}");
+}
+
+#[tokio::test]
+async fn login_with_the_right_password_opens_a_session() {
+    let (_dir, _state, app) = test_app().await;
+    bootstrap(&app).await;
+
+    let response = login(&app, PASSWORD).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/");
+    let session = set_cookie(&response, SESSION_COOKIE).unwrap();
+
+    let response = send(&app, get_with("/", &format!("{SESSION_COOKIE}={session}"))).await;
+    assert_eq!(response.status(), 503);
+    assert!(body_text(response).await.contains("Abmelden"));
+}
+
+#[tokio::test]
+async fn repeated_failures_lock_the_account_briefly() {
+    let (_dir, _state, app) = test_app().await;
+    bootstrap(&app).await;
+
+    for _ in 0..5 {
+        assert_eq!(login(&app, "immer-noch-falsch").await.status(), 401);
+    }
+
+    assert_eq!(login(&app, PASSWORD).await.status(), 429);
+}
+
+#[tokio::test]
+async fn repeated_failures_lock_only_the_client_that_caused_them() {
+    let (_dir, state) = state_with_trust_proxy(true).await;
+    let app = routes::router(Arc::clone(&state));
+    bootstrap(&app).await;
+
+    for _ in 0..5 {
+        let response = login_from(&app, USER, "immer-noch-falsch", "203.0.113.7").await;
+        assert_eq!(response.status(), 401);
+    }
+
+    // The offending client stays locked out, even with the right password…
+    let response = login_from(&app, USER, PASSWORD, "203.0.113.7").await;
+    assert_eq!(response.status(), 429);
+    // …while somebody else is not affected by it.
+    let response = login_from(&app, USER, PASSWORD, "198.51.100.9").await;
+    assert_eq!(response.status(), 303);
+}
+
+#[tokio::test]
+async fn rotating_usernames_from_one_client_hits_the_client_limit() {
+    let (_dir, state) = state_with_trust_proxy(true).await;
+    let app = routes::router(Arc::clone(&state));
+    bootstrap(&app).await;
+
+    // Five different accounts from one client: every account bucket stays clean,
+    // so only the per-client bucket can stop the sixth guess.
+    for name in ["root", "test", "info", "postgres", "oracle"] {
+        let response = login_from(&app, name, "immer-noch-falsch", "203.0.113.7").await;
+        assert_eq!(response.status(), 401, "username {name}");
+    }
+
+    let response = login_from(&app, "mysql", "immer-noch-falsch", "203.0.113.7").await;
+    assert_eq!(response.status(), 429);
+    assert!(body_text(response).await.contains("Kurzzeitig gesperrt"));
+}
+
+#[tokio::test]
+async fn a_spoofed_forwarded_for_hop_does_not_reset_the_client_limit() {
+    let (_dir, state) = state_with_trust_proxy(true).await;
+    let app = routes::router(Arc::clone(&state));
+    bootstrap(&app).await;
+
+    // The client prepends its own address to the chain; nginx appends the real
+    // one, and only that last hop counts.
+    for spoof in ["1.1.1.1", "2.2.2.2", "3.3.3.3", "4.4.4.4", "5.5.5.5"] {
+        let chain = format!("{spoof}, 203.0.113.7");
+        let response = login_behind(
+            &app,
+            USER,
+            "immer-noch-falsch",
+            &[("x-forwarded-for", &chain)],
+        )
+        .await;
+        assert_eq!(response.status(), 401, "chain {chain}");
+    }
+
+    let response = login_behind(
+        &app,
+        USER,
+        PASSWORD,
+        &[("x-forwarded-for", "9.9.9.9, 203.0.113.7")],
+    )
+    .await;
+    assert_eq!(response.status(), 429);
+}
+
+#[tokio::test]
+async fn without_a_trusted_proxy_the_forwarded_address_is_ignored() {
+    let (_dir, state) = state_with_trust_proxy(false).await;
+    let app = routes::router(Arc::clone(&state));
+    bootstrap(&app).await;
+
+    // Every attempt claims a different address. If the header were believed, each
+    // one would open a fresh bucket and the sixth would still answer 401.
+    for ip in ["203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4"] {
+        let response = login_from(&app, USER, "immer-noch-falsch", ip).await;
+        assert_eq!(response.status(), 401, "address {ip}");
+    }
+    let response = login_from(&app, USER, "immer-noch-falsch", "203.0.113.5").await;
+    assert_eq!(response.status(), 401);
+
+    let response = login_from(&app, USER, "immer-noch-falsch", "203.0.113.6").await;
+    assert_eq!(response.status(), 429);
+}
+
+#[tokio::test]
+async fn posts_without_a_csrf_cookie_are_rejected() {
+    let (_dir, _state, app) = test_app().await;
+    bootstrap(&app).await;
+
+    let body = format!("csrf=erfunden&username={USER}&password={PASSWORD}");
+    let response = send(&app, post_form("/login", &body, None)).await;
+    assert_eq!(response.status(), 400);
+}
+
+#[tokio::test]
+async fn logout_invalidates_the_session() {
+    let (_dir, _state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let csrf = session_csrf(&app, &cookie).await;
+    let response = send(
+        &app,
+        post_form("/logout", &format!("csrf={csrf}"), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/login");
+    assert!(set_cookie(&response, SESSION_COOKIE).unwrap().is_empty());
+
+    let response = send(&app, get_with("/", &cookie)).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/login");
+}
+
+#[tokio::test]
+async fn logout_needs_the_session_csrf_token() {
+    let (_dir, _state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let response = send(&app, post_form("/logout", "csrf=falsch", Some(&cookie))).await;
+    assert_eq!(response.status(), 400);
+
+    // the session survives the rejected request
+    let response = send(&app, get_with("/", &cookie)).await;
+    assert_eq!(response.status(), 503);
+}
+
+#[tokio::test]
+async fn healthz_is_public_and_reports_the_setup_state() {
+    let (_dir, _state, app) = test_app().await;
+
+    let response = send(&app, get("/healthz")).await;
+    assert_eq!(response.status(), 503);
+    let body = body_text(response).await;
+    assert!(body.contains("\"setup\":false"));
+    assert!(body.contains("degraded"));
+}
+
+#[tokio::test]
+async fn unknown_paths_answer_with_a_notice() {
+    let (_dir, _state, app) = test_app().await;
+
+    let response = send(&app, get("/gibt-es-nicht")).await;
+    assert_eq!(response.status(), 404);
+    assert!(body_text(response).await.contains("Seite nicht gefunden"));
+}
+
+#[tokio::test]
+async fn html_responses_carry_security_headers() {
+    let (_dir, _state, app) = test_app().await;
+
+    let response = send(&app, get("/setup")).await;
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+    assert!(response.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .contains("default-src 'none'"));
+}
+
+#[tokio::test]
+async fn site_pages_require_a_session() {
+    let (_dir, _state, app) = test_app().await;
+
+    for uri in ["/sites", "/sites/new"] {
+        let response = send(&app, get(uri)).await;
+        assert_eq!(response.status(), 303, "{uri}");
+        assert_eq!(location(&response), "/login", "{uri}");
+    }
+
+    let body = site_body("x", "Demo", "example.com", "static", "plain");
+    let response = send(&app, post_form("/sites", &body, None)).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/login");
+}
+
+#[tokio::test]
+async fn site_pages_render_without_a_daemon() {
+    let (_dir, _state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let response = send(&app, get_with("/sites", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("Noch keine Sites angelegt"));
+    assert!(html.contains("href=\"/sites/new\""));
+
+    let response = send(&app, get_with("/sites/new", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("action=\"/sites\""));
+    assert!(html.contains("acme_email"));
+}
+
+#[tokio::test]
+async fn creating_a_site_calls_the_daemon_and_persists_the_row() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = site_body(&csrf, "Demo", "example.com", "reverse_proxy", "self_signed");
+    let response = send(&app, post_form("/sites", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites?ok=created");
+
+    assert_eq!(recorded.applied(), vec!["demo".to_string()]);
+
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    assert_eq!(site.status, "active");
+    assert_eq!(site.tls, "self_signed");
+    assert_eq!(site.kind, "reverse_proxy");
+    assert_eq!(site.upstream.as_deref(), Some("127.0.0.1:3000"));
+    assert_eq!(site.domains, vec!["example.com".to_string()]);
+    assert!(
+        site.docroot.ends_with("www/demo/current"),
+        "unexpected docroot {}",
+        site.docroot
+    );
+
+    let response = send(&app, get_with("/sites", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("Demo"));
+    assert!(html.contains("geladen"));
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn a_rejected_apply_is_rendered_and_stored_as_error() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::RejectApply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = site_body(&csrf, "Demo", "example.com", "static", "plain");
+    let response = send(&app, post_form("/sites", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+    assert!(html.contains("abgelehnt"));
+    assert!(html.contains("nginx_test"));
+
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    assert_eq!(site.status, "error");
+    assert!(site
+        .last_error
+        .as_deref()
+        .unwrap()
+        .contains("unknown directive"));
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn acme_is_forwarded_to_the_daemon() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = site_body(&csrf, "Demo", "example.com", "static", "acme");
+    let response = send(&app, post_form("/sites", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites?ok=created");
+
+    // The daemon decides whether ACME is configured; the UI only forwards it.
+    let sent_tls: Vec<String> = recorded
+        .requests()
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::SiteApply { spec } => Some(spec.tls.as_str().to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent_tls, vec!["acme".to_string()]);
+    assert_eq!(recorded.applied(), vec!["demo".to_string()]);
+
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    assert_eq!(site.tls, "acme");
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn a_duplicate_domain_is_refused_without_a_daemon_call() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let domains = vec!["example.com".to_string()];
+    state
+        .db
+        .save_site(&stored_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    let body = site_body(&csrf, "Shop", "example.com", "static", "plain");
+    let response = send(&app, post_form("/sites", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 422);
+    assert!(body_text(response)
+        .await
+        .contains("Bereits einer anderen Site zugeordnet"));
+    assert!(recorded.applied().is_empty());
+    assert_eq!(state.db.list_sites().await.unwrap().len(), 1);
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn site_writes_need_valid_csrf_and_the_right_role() {
+    let (_dir, state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let admin = format!("{SESSION_COOKIE}={session}");
+
+    let body = site_body("falsch", "Demo", "example.com", "static", "plain");
+    let response = send(&app, post_form("/sites", &body, Some(&admin))).await;
+    assert_eq!(response.status(), 400);
+
+    let viewer = session_for(&state, "leser", "viewer").await;
+    let response = send(&app, get_with("/sites/new", &viewer)).await;
+    assert_eq!(response.status(), 403);
+
+    let csrf = session_csrf(&app, &viewer).await;
+    let body = site_body(&csrf, "Demo", "example.com", "static", "plain");
+    let response = send(&app, post_form("/sites", &body, Some(&viewer))).await;
+    assert_eq!(response.status(), 403);
+    assert!(state.db.list_sites().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn retrying_after_a_rejected_apply_is_allowed() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    // A previous attempt failed: the row exists with status "error".
+    let domains = vec!["example.com".to_string()];
+    state
+        .db
+        .save_site(&stored_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+    state
+        .db
+        .set_site_status("demo", "error", Some("nginx_test: boom"), unix_now())
+        .await
+        .unwrap();
+
+    let body = site_body(&csrf, "Demo", "example.com", "static", "plain");
+    let response = send(&app, post_form("/sites", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites?ok=created");
+
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    assert_eq!(site.status, "active");
+    assert!(site.last_error.is_none());
+    assert_eq!(recorded.applied(), vec!["demo".to_string()]);
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn deleting_a_site_removes_row_and_vhost() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let domains = vec!["example.com".to_string()];
+    state
+        .db
+        .save_site(&stored_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    let response = send(&app, get_with("/sites/demo/delete", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("action=\"/sites/demo/delete\""));
+    let csrf = hidden_csrf(&html);
+
+    let response = send(
+        &app,
+        post_form("/sites/demo/delete", &format!("csrf={csrf}"), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites?ok=deleted");
+    assert_eq!(recorded.removed(), vec!["demo".to_string()]);
+    assert!(state.db.site_by_slug("demo").await.unwrap().is_none());
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn a_rejected_remove_keeps_the_row_and_reports_the_error() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::RejectRemove).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let domains = vec!["example.com".to_string()];
+    state
+        .db
+        .save_site(&stored_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let response = send(
+        &app,
+        post_form("/sites/demo/delete", &format!("csrf={csrf}"), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites?err=remove");
+
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    assert_eq!(site.status, "error");
+    assert!(site
+        .last_error
+        .as_deref()
+        .unwrap()
+        .contains("cannot remove the vhost"));
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn delete_confirmation_404s_for_unknown_or_invalid_slugs() {
+    let (_dir, _state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let response = send(&app, get_with("/sites/gibtsnicht/delete", &cookie)).await;
+    assert_eq!(response.status(), 404);
+
+    let response = send(&app, get_with("/sites/BAD_SLUG/delete", &cookie)).await;
+    assert_eq!(response.status(), 404);
+}
+
+fn password_body(csrf: &str, current: &str, new: &str, confirm: &str) -> String {
+    format!(
+        "csrf={csrf}&current_password={current}&new_password={new}\
+         &new_password_confirm={confirm}"
+    )
+}
+
+#[tokio::test]
+async fn account_page_requires_a_session_and_lists_own_sessions() {
+    let (_dir, state, app) = test_app().await;
+
+    let response = send(&app, get("/account")).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/login");
+
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let user = state.db.find_user(USER).await.unwrap().unwrap();
+    let second = extra_session(&state, user.id).await;
+
+    let response = send(&app, get_with("/account", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("Passwort ändern"));
+    assert!(html.contains("diese Sitzung"));
+    assert!(html.contains("Zweiter Browser"));
+    assert!(html.contains("10.0.0.9"));
+    assert!(html.contains("Alle anderen Sitzungen abmelden"));
+    assert!(html.contains("Administrator"));
+
+    // the second browser sees itself as the current session
+    let other = body_text(send(&app, get_with("/account", &second)).await).await;
+    assert!(other.contains("diese Sitzung"));
+}
+
+#[tokio::test]
+async fn password_change_rejects_a_wrong_current_password() {
+    let (_dir, state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+    let before = state
+        .db
+        .find_user(USER)
+        .await
+        .unwrap()
+        .unwrap()
+        .password_hash;
+
+    let body = password_body(
+        &csrf,
+        "falsches-aber-langes-Passwort",
+        "Neues-Pferd-Batterie",
+        "Neues-Pferd-Batterie",
+    );
+    let response = send(&app, post_form("/account/password", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 422);
+    assert!(body_text(response)
+        .await
+        .contains("aktuelle Passwort ist falsch"));
+
+    let after = state.db.find_user(USER).await.unwrap().unwrap();
+    assert_eq!(after.password_hash, before);
+    assert!(state.db.audit_count().await.unwrap() >= 2);
+}
+
+#[tokio::test]
+async fn password_change_rehashes_and_revokes_other_sessions() {
+    let (_dir, state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let user = state.db.find_user(USER).await.unwrap().unwrap();
+    let second = extra_session(&state, user.id).await;
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = password_body(
+        &csrf,
+        PASSWORD,
+        "Neues-Pferd-Batterie",
+        "Neues-Pferd-Batterie",
+    );
+    let response = send(&app, post_form("/account/password", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/account?ok=password");
+
+    // the session that changed the password stays, the other one is gone
+    assert_eq!(
+        send(&app, get_with("/account", &cookie)).await.status(),
+        200
+    );
+    let gone = send(&app, get_with("/account", &second)).await;
+    assert_eq!(gone.status(), 303);
+    assert_eq!(location(&gone), "/login");
+
+    // the old credential fails, the new one works
+    assert_eq!(login(&app, PASSWORD).await.status(), 401);
+    let response = login(&app, "Neues-Pferd-Batterie").await;
+    assert_eq!(response.status(), 303);
+}
+
+#[tokio::test]
+async fn password_change_applies_the_policy() {
+    let (_dir, state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+    let before = state
+        .db
+        .find_user(USER)
+        .await
+        .unwrap()
+        .unwrap()
+        .password_hash;
+
+    let short = password_body(&csrf, PASSWORD, "kurz", "kurz");
+    let response = send(&app, post_form("/account/password", &short, Some(&cookie))).await;
+    assert_eq!(response.status(), 422);
+    assert!(body_text(response).await.contains("mindestens 12 Zeichen"));
+
+    let mismatch = password_body(
+        &csrf,
+        PASSWORD,
+        "Neues-Pferd-Batterie",
+        "Anderes-Pferd-Batterie",
+    );
+    let response = send(
+        &app,
+        post_form("/account/password", &mismatch, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+    assert!(body_text(response).await.contains("stimmen nicht überein"));
+
+    let same = password_body(&csrf, PASSWORD, PASSWORD, PASSWORD);
+    let response = send(&app, post_form("/account/password", &same, Some(&cookie))).await;
+    assert_eq!(response.status(), 422);
+    assert!(body_text(response).await.contains("unterscheiden"));
+
+    assert_eq!(
+        state
+            .db
+            .find_user(USER)
+            .await
+            .unwrap()
+            .unwrap()
+            .password_hash,
+        before
+    );
+}
+
+#[tokio::test]
+async fn other_sessions_can_be_revoked_without_logging_out() {
+    let (_dir, state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let user = state.db.find_user(USER).await.unwrap().unwrap();
+    let second = extra_session(&state, user.id).await;
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = format!("csrf={csrf}&scope=others&session=");
+    let response = send(
+        &app,
+        post_form("/account/sessions/revoke", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/account?ok=revoked");
+
+    let gone = send(&app, get_with("/account", &second)).await;
+    assert_eq!(gone.status(), 303);
+    assert_eq!(location(&gone), "/login");
+    assert_eq!(
+        send(&app, get_with("/account", &cookie)).await.status(),
+        200
+    );
+
+    let html = body_text(send(&app, get_with("/account?ok=revoked", &cookie)).await).await;
+    assert!(html.contains("Sitzung beendet."));
+}
+
+#[tokio::test]
+async fn the_current_session_cannot_be_revoked_from_the_list() {
+    let (_dir, _state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = format!(
+        "csrf={csrf}&scope=one&session={}",
+        auth::session_id_for(&session)
+    );
+    let response = send(
+        &app,
+        post_form("/account/sessions/revoke", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/account?err=current");
+    assert_eq!(
+        send(&app, get_with("/account", &cookie)).await.status(),
+        200
+    );
+
+    // unknown ids are reported as missing
+    let body = format!("csrf={csrf}&scope=one&session={}", "0".repeat(64));
+    let response = send(
+        &app,
+        post_form("/account/sessions/revoke", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(location(&response), "/account?err=missing");
+}
+
+#[tokio::test]
+async fn user_management_is_admin_only() {
+    let (_dir, state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let admin = format!("{SESSION_COOKIE}={session}");
+    let operator = session_for(&state, "ops", "operator").await;
+    let viewer = session_for(&state, "leser", "viewer").await;
+
+    assert_eq!(
+        send(&app, get_with("/users", &operator)).await.status(),
+        403
+    );
+    assert_eq!(send(&app, get_with("/users", &viewer)).await.status(), 403);
+
+    // an operator cannot create accounts either
+    let csrf = session_csrf(&app, &operator).await;
+    let body = format!(
+        "csrf={csrf}&username=neu&role=viewer&password={PASSWORD}&password_confirm={PASSWORD}"
+    );
+    let response = send(&app, post_form("/users", &body, Some(&operator))).await;
+    assert_eq!(response.status(), 403);
+    assert!(state.db.find_user("neu").await.unwrap().is_none());
+
+    let response = send(&app, get_with("/users", &admin)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("Benutzer anlegen"));
+    assert!(html.contains("href=\"/users\""));
+    assert!(html.contains("ops"));
+
+    // the operator's menu has no user link
+    let menu = body_text(send(&app, get_with("/account", &operator)).await).await;
+    assert!(!menu.contains("href=\"/users\""));
+}
+
+#[tokio::test]
+async fn admins_create_users() {
+    let (_dir, state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = format!(
+        "csrf={csrf}&username=ops&role=operator&password={PASSWORD}&password_confirm={PASSWORD}"
+    );
+    let response = send(&app, post_form("/users", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/users?ok=created");
+
+    let user = state.db.find_user("ops").await.unwrap().unwrap();
+    assert_eq!(user.role, "operator");
+    assert!(user.password_hash.starts_with("$argon2id$"));
+
+    // the new account can log in right away
+    let page = send(&app, get("/login")).await;
+    let login_csrf = set_cookie(&page, CSRF_COOKIE).unwrap();
+    let body = format!("csrf={login_csrf}&username=ops&password={PASSWORD}");
+    let response = send(
+        &app,
+        post_form(
+            "/login",
+            &body,
+            Some(&format!("{CSRF_COOKIE}={login_csrf}")),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/");
+}
+
+#[tokio::test]
+async fn user_creation_rejects_duplicates_and_weak_passwords() {
+    let (_dir, state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = format!(
+        "csrf={csrf}&username={USER}&role=viewer&password={PASSWORD}&password_confirm={PASSWORD}"
+    );
+    let response = send(&app, post_form("/users", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 422);
+    assert!(body_text(response).await.contains("bereits vergeben"));
+    assert_eq!(state.db.user_count().await.unwrap(), 1);
+
+    let body = format!("csrf={csrf}&username=ops&role=viewer&password=kurz&password_confirm=kurz");
+    let response = send(&app, post_form("/users", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+    assert!(html.contains("mindestens 12 Zeichen"));
+    assert!(html.contains("value=\"ops\"")); // the draft survives the error
+    assert_eq!(state.db.user_count().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn roles_can_change_but_the_own_account_is_protected() {
+    let (_dir, state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let admin = state.db.find_user(USER).await.unwrap().unwrap();
+    let ops = state
+        .db
+        .create_user("ops", "hash", "operator", unix_now())
+        .await
+        .unwrap();
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = format!("csrf={csrf}&role=viewer");
+    let response = send(
+        &app,
+        post_form(&format!("/users/{}/role", ops.id), &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/users?ok=role");
+    assert_eq!(
+        state.db.user_by_id(ops.id).await.unwrap().unwrap().role,
+        "viewer"
+    );
+
+    // promoting works as well
+    let body = format!("csrf={csrf}&role=admin");
+    let response = send(
+        &app,
+        post_form(&format!("/users/{}/role", ops.id), &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(location(&response), "/users?ok=role");
+    assert_eq!(
+        state.db.user_by_id(ops.id).await.unwrap().unwrap().role,
+        "admin"
+    );
+
+    // unknown roles are refused before the statement runs
+    let body = format!("csrf={csrf}&role=root");
+    let response = send(
+        &app,
+        post_form(&format!("/users/{}/role", ops.id), &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(location(&response), "/users?err=role");
+    assert_eq!(
+        state.db.user_by_id(ops.id).await.unwrap().unwrap().role,
+        "admin"
+    );
+
+    // changing your own role is not possible here
+    let body = format!("csrf={csrf}&role=viewer");
+    let response = send(
+        &app,
+        post_form(&format!("/users/{}/role", admin.id), &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(location(&response), "/users?err=self");
+    assert_eq!(
+        state.db.user_by_id(admin.id).await.unwrap().unwrap().role,
+        "admin"
+    );
+
+    // a demotion takes effect for live sessions immediately
+    let ops_cookie = extra_session(&state, ops.id).await;
+    let body = format!("csrf={csrf}&role=viewer");
+    send(
+        &app,
+        post_form(&format!("/users/{}/role", ops.id), &body, Some(&cookie)),
+    )
+    .await;
+    let html = body_text(send(&app, get_with("/sites/new", &ops_cookie)).await).await;
+    assert!(html.contains("Keine Berechtigung"));
+}
+
+#[tokio::test]
+async fn admins_delete_users_and_their_sessions() {
+    let (_dir, state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let victim = state
+        .db
+        .create_user("ops", "hash", "operator", unix_now())
+        .await
+        .unwrap();
+    let victim_cookie = extra_session(&state, victim.id).await;
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let response = send(
+        &app,
+        get_with(&format!("/users/{}/delete", victim.id), &cookie),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("Endgültig löschen"));
+    assert!(html.contains(&format!("action=\"/users/{}/delete\"", victim.id)));
+
+    let body = format!("csrf={csrf}");
+    let response = send(
+        &app,
+        post_form(
+            &format!("/users/{}/delete", victim.id),
+            &body,
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/users?ok=deleted");
+
+    assert!(state.db.user_by_id(victim.id).await.unwrap().is_none());
+    let gone = send(&app, get_with("/account", &victim_cookie)).await;
+    assert_eq!(gone.status(), 303);
+    assert_eq!(location(&gone), "/login");
+
+    // a second delete reports the missing account
+    let body = format!("csrf={csrf}");
+    let response = send(
+        &app,
+        post_form(
+            &format!("/users/{}/delete", victim.id),
+            &body,
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(location(&response), "/users?err=missing");
+}
+
+#[tokio::test]
+async fn nobody_can_delete_their_own_account() {
+    let (_dir, state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let admin = state.db.find_user(USER).await.unwrap().unwrap();
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let response = send(
+        &app,
+        get_with(&format!("/users/{}/delete", admin.id), &cookie),
+    )
+    .await;
+    assert_eq!(location(&response), "/users?err=self");
+
+    let body = format!("csrf={csrf}");
+    let response = send(
+        &app,
+        post_form(&format!("/users/{}/delete", admin.id), &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(location(&response), "/users?err=self");
+    assert!(state.db.user_by_id(admin.id).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn unknown_users_and_roles_404_or_redirect() {
+    let (_dir, state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let response = send(&app, get_with("/users/99/delete", &cookie)).await;
+    assert_eq!(response.status(), 404);
+
+    let body = format!("csrf={csrf}&role=admin");
+    let response = send(&app, post_form("/users/99/role", &body, Some(&cookie))).await;
+    assert_eq!(location(&response), "/users?err=missing");
+    assert_eq!(state.db.user_count().await.unwrap(), 1);
+}
+
+/// A site row for the deploy route; `kind` is `static` or `reverse_proxy`.
+///
+/// The domain is derived from the slug, so a test can create several sites
+/// without hitting the unique index on `site_domains.domain`.
+async fn with_site(state: &AppState, slug: &str, kind: &str) {
+    let domains = vec![format!("{slug}.example.com")];
+    let mut site = stored_site(slug, &domains);
+    site.docroot = "/tmp/rp/www/demo/current";
+    if kind != "static" {
+        site.kind = "reverse_proxy";
+        site.upstream = Some("127.0.0.1:3000");
+    }
+    state.db.save_site(&site, unix_now()).await.unwrap();
+}
+
+#[tokio::test]
+async fn deleting_a_site_removes_its_deploy_history() {
+    let (_dir, state) = state_with_token(None).await;
+    with_site(&state, "demo", "static").await;
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+
+    state
+        .db
+        .record_deploy(
+            site.id,
+            "0000000001-000000000",
+            "zip",
+            Some(128),
+            None,
+            unix_now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.db.deploys(site.id, 5).await.unwrap().len(), 1);
+
+    // `deploys.site_id` cascades, so no orphan history survives the site.
+    assert!(state.db.delete_site("demo").await.unwrap());
+    assert!(state.db.deploys(site.id, 5).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_zip_upload_is_streamed_and_becomes_the_active_release() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    with_site(&state, "demo", "static").await;
+
+    // Larger than one chunk, so the upload really is split.
+    let archive: Vec<u8> = (0..panel_ipc::UPLOAD_CHUNK_BYTES + 1_000)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let response = send(
+        &app,
+        post_upload(
+            "/sites/demo/deploy",
+            &csrf,
+            Some(("site.zip", &archive)),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites/demo/deploy?ok=deployed");
+
+    // begin, one full chunk, the remainder, commit — and no abort.
+    assert_eq!(
+        recorded.deploy_methods(),
+        vec!["begin", "chunk", "chunk", "commit"]
+    );
+    assert_eq!(recorded.uploaded(), archive);
+
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    let deploys = state.db.deploys(site.id, 5).await.unwrap();
+    assert_eq!(deploys.len(), 1);
+    assert_eq!(deploys[0].release, "0000000001-000000000");
+    assert_eq!(deploys[0].source, "zip");
+    assert_eq!(deploys[0].size_bytes, Some(128));
+
+    let response = send(&app, get_with("/sites/demo/deploy?ok=deployed", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("Aktives Release"));
+    assert!(html.contains("0000000001-000000000"));
+    assert!(html.contains("enctype=\"multipart/form-data\""));
+    assert!(html.contains("Hochladen und aktivieren"));
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn a_rejected_archive_is_reported_and_aborted() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::RejectDeploy).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    with_site(&state, "demo", "static").await;
+
+    let response = send(
+        &app,
+        post_upload(
+            "/sites/demo/deploy",
+            &csrf,
+            Some(("site.zip", b"PK\x03\x04kaputt")),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+
+    let html = body_text(response).await;
+    assert!(html.contains("index.html"));
+    assert!(html.contains("flash bad"));
+
+    // The staging file is thrown away and nothing is recorded.
+    assert_eq!(
+        recorded.deploy_methods(),
+        vec!["begin", "chunk", "commit", "abort"]
+    );
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    assert!(state.db.deploys(site.id, 5).await.unwrap().is_empty());
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn deploys_need_a_file_a_valid_csrf_and_the_right_role() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    with_site(&state, "demo", "static").await;
+
+    // No file field at all.
+    let response = send(
+        &app,
+        post_upload("/sites/demo/deploy", &csrf, None, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+    assert!(body_text(response).await.contains("keine Archivdatei"));
+
+    // Wrong CSRF token: rejected before a single byte reaches the daemon.
+    let response = send(
+        &app,
+        post_upload(
+            "/sites/demo/deploy",
+            "falsch",
+            Some(("site.zip", b"PK\x03\x04")),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+
+    // Viewer accounts may watch, but not deploy.
+    let viewer = session_for(&state, "leser", "viewer").await;
+    let viewer_csrf = session_csrf(&app, &viewer).await;
+    let response = send(
+        &app,
+        post_upload(
+            "/sites/demo/deploy",
+            &viewer_csrf,
+            Some(("site.zip", b"PK\x03\x04")),
+            Some(&viewer),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 403);
+
+    assert!(recorded.deploy_methods().is_empty());
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn proxy_sites_and_unknown_slugs_have_no_upload_form() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    with_site(&state, "proxy", "reverse_proxy").await;
+
+    let response = send(&app, get_with("/sites/proxy/deploy", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("nur für statische Sites"));
+    assert!(!html.contains("enctype=\"multipart/form-data\""));
+
+    let response = send(
+        &app,
+        post_upload(
+            "/sites/proxy/deploy",
+            &csrf,
+            Some(("a.zip", b"PK")),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+    assert!(recorded.deploy_methods().is_empty());
+
+    // Unknown and invalid slugs are 404 on both methods.
+    let response = send(&app, get_with("/sites/gibtsnicht/deploy", &cookie)).await;
+    assert_eq!(response.status(), 404);
+    let response = send(
+        &app,
+        post_upload(
+            "/sites/gibtsnicht/deploy",
+            &csrf,
+            Some(("a.zip", b"PK")),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 404);
+    let response = send(&app, get_with("/sites/Nicht_Gut/deploy", &cookie)).await;
+    assert_eq!(response.status(), 404);
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn the_deploy_page_requires_a_session() {
+    let (_dir, _state, app) = test_app().await;
+    let response = send(&app, get("/sites/demo/deploy")).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/login");
+}
+
+/// Two releases in the history; returns the site row.
+async fn with_history(state: &AppState) -> crate::db::Site {
+    with_site(state, "demo", "static").await;
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    let now = unix_now();
+    for (release, size, created) in [
+        ("0000000001-000000000", 128, now - 60),
+        ("0000000002-000000000", 64, now - 30),
+    ] {
+        state
+            .db
+            .record_deploy(site.id, release, "zip", Some(size), None, created)
+            .await
+            .unwrap();
+    }
+    site
+}
+
+#[tokio::test]
+async fn a_rollback_activates_an_older_release() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let site = with_history(&state).await;
+    let now = unix_now();
+
+    let body = format!("csrf={csrf}&release=0000000001-000000000");
+    let response = send(
+        &app,
+        post_form("/sites/demo/deploy/activate", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites/demo/deploy?ok=activated");
+    assert_eq!(
+        recorded.activated(),
+        vec![("demo".to_string(), "0000000001-000000000".to_string())]
+    );
+
+    // Only `activated_at` moved: the row keeps its deploy description.
+    let deploys = state.db.deploys(site.id, 5).await.unwrap();
+    let active = deploys
+        .iter()
+        .max_by_key(|row| row.activated_at)
+        .expect("a release is active");
+    assert_eq!(active.release, "0000000001-000000000");
+    assert!(active.activated_at.unwrap() > now - 30);
+    assert_eq!(active.created_at, now - 60);
+    assert_eq!(active.source, "zip");
+    assert_eq!(active.size_bytes, Some(128));
+
+    let response = send(&app, get_with("/sites/demo/deploy?ok=activated", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("wieder aktiv"));
+    // The other release is now the rollback target.
+    assert!(html.contains("action=\"/sites/demo/deploy/activate\""));
+    assert!(html.contains("name=\"release\" value=\"0000000002-000000000\""));
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn rollbacks_need_a_valid_csrf_the_right_role_and_a_known_release() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::RejectActivate).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    with_history(&state).await;
+
+    // Wrong CSRF token: rejected before the daemon sees anything.
+    let response = send(
+        &app,
+        post_form(
+            "/sites/demo/deploy/activate",
+            "csrf=falsch&release=0000000001-000000000",
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+
+    // Viewer accounts may look at the history, but not switch releases.
+    let viewer = session_for(&state, "leser", "viewer").await;
+    let viewer_csrf = session_csrf(&app, &viewer).await;
+    let response = send(
+        &app,
+        post_form(
+            "/sites/demo/deploy/activate",
+            &format!("csrf={viewer_csrf}&release=0000000001-000000000"),
+            Some(&viewer),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 403);
+
+    // The daemon's `not_found` becomes a 422 with the daemon's message.
+    let response = send(
+        &app,
+        post_form(
+            "/sites/demo/deploy/activate",
+            &format!("csrf={csrf}&release=gibt-es-nicht"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+    assert!(html.contains("does not exist for site"));
+    assert!(html.contains("flash bad"));
+
+    assert_eq!(
+        recorded.activated(),
+        vec![("demo".to_string(), "gibt-es-nicht".to_string())]
+    );
+
+    // Unknown slugs never reach the daemon.
+    let response = send(
+        &app,
+        post_form(
+            "/sites/gibtsnicht/deploy/activate",
+            &format!("csrf={csrf}&release=0000000001-000000000"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 404);
+    assert_eq!(recorded.activated().len(), 1);
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn a_release_can_be_deleted_from_the_history() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let site = with_history(&state).await;
+    let audit_before = state.db.audit_count().await.unwrap();
+    let old = "0000000001-000000000";
+
+    // The link in the history opens a confirmation page, it never deletes.
+    let response = send(
+        &app,
+        get_with(&format!("/sites/demo/deploy/remove/{old}"), &cookie),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("<h2>Release löschen</h2>"));
+    assert!(html.contains(&format!("action=\"/sites/demo/deploy/remove/{old}\"")));
+    assert!(html.contains("Endgültig löschen"));
+    assert!(recorded.removed_releases().is_empty());
+    assert_eq!(state.db.deploys(site.id, 5).await.unwrap().len(), 2);
+
+    let response = send(
+        &app,
+        post_form(
+            &format!("/sites/demo/deploy/remove/{old}"),
+            &format!("csrf={csrf}"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites/demo/deploy?ok=removed");
+    assert_eq!(
+        recorded.removed_releases(),
+        vec![("demo".to_string(), old.to_string())]
+    );
+
+    // The history row disappears together with the directory.
+    let deploys = state.db.deploys(site.id, 5).await.unwrap();
+    assert_eq!(deploys.len(), 1);
+    assert_eq!(deploys[0].release, "0000000002-000000000");
+    assert!(state.db.audit_count().await.unwrap() > audit_before);
+
+    let response = send(&app, get_with("/sites/demo/deploy?ok=removed", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("Rollback darauf ist nicht mehr möglich"));
+    assert!(!html.contains(&format!("/deploy/remove/{old}")));
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn deleting_releases_needs_a_valid_csrf_the_right_role_and_a_known_release() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::RejectReleaseRemove).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    with_history(&state).await;
+    // `0000000002-000000000` was activated last, so the fake daemon refuses it.
+    let active = "0000000002-000000000";
+
+    // Wrong CSRF token: rejected before the daemon sees anything.
+    let response = send(
+        &app,
+        post_form(
+            &format!("/sites/demo/deploy/remove/{active}"),
+            "csrf=falsch",
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+
+    // Viewer accounts may read the history, but not delete anything.
+    let viewer = session_for(&state, "leser", "viewer").await;
+    let viewer_csrf = session_csrf(&app, &viewer).await;
+    let response = send(
+        &app,
+        post_form(
+            &format!("/sites/demo/deploy/remove/{active}"),
+            &format!("csrf={viewer_csrf}"),
+            Some(&viewer),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 403);
+    let response = send(
+        &app,
+        get_with(&format!("/sites/demo/deploy/remove/{active}"), &viewer),
+    )
+    .await;
+    assert_eq!(response.status(), 403);
+
+    // `release_active` becomes a 422 with an explanation in German.
+    let response = send(
+        &app,
+        post_form(
+            &format!("/sites/demo/deploy/remove/{active}"),
+            &format!("csrf={csrf}"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+    assert!(html.contains("aktive Release kann nicht gelöscht werden"));
+    assert!(html.contains("flash bad"));
+    assert_eq!(
+        recorded.removed_releases(),
+        vec![("demo".to_string(), active.to_string())]
+    );
+
+    // Unknown sites are 404 on both methods and never reach the daemon.
+    let response = send(
+        &app,
+        get_with("/sites/gibtsnicht/deploy/remove/abc", &cookie),
+    )
+    .await;
+    assert_eq!(response.status(), 404);
+    let response = send(
+        &app,
+        post_form(
+            "/sites/Nicht_Gut/deploy/remove/abc",
+            &format!("csrf={csrf}"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 404);
+    assert_eq!(recorded.removed_releases().len(), 1);
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn audit_page_lists_entries_and_applies_filters() {
+    let (_dir, state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    state
+        .db
+        .audit("admin", "login", None, Some("ok"), Some("10.1.1.1"))
+        .await
+        .unwrap();
+    state
+        .db
+        .audit(
+            "admin",
+            "site_apply",
+            Some("demo"),
+            Some("nginx -t ok"),
+            Some("10.1.1.1"),
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .audit("ops", "site_deploy", Some("demo"), Some("4 KiB"), None)
+        .await
+        .unwrap();
+
+    let html = body_text(send(&app, get_with("/audit", &cookie)).await).await;
+    assert!(html.contains("<title>Kodimans Server Panel — Audit-Log</title>"));
+    // Three entries plus the one the setup wizard wrote itself.
+    assert!(html.contains("4 Einträge · Seite 1 von 1"));
+    assert!(html.contains("Einrichtung"));
+    assert!(html.contains("Site gespeichert"));
+    assert!(html.contains("nginx -t ok"));
+
+    let html = body_text(send(&app, get_with("/audit?action=site_apply", &cookie)).await).await;
+    assert!(html.contains("1 Eintrag · Seite 1 von 1"));
+    assert!(html.contains("<code>site_apply</code>"));
+    assert!(!html.contains("<code>site_deploy</code>"));
+    assert!(html.contains("<option value=\"site_apply\" selected>"));
+
+    // The search covers target and detail, case-insensitively.
+    let html = body_text(send(&app, get_with("/audit?q=DEMO", &cookie)).await).await;
+    assert!(html.contains("2 Einträge · Seite 1 von 1"));
+
+    // `%` is a literal, not a wildcard, so it matches nothing here.
+    let html = body_text(send(&app, get_with("/audit?q=%25", &cookie)).await).await;
+    assert!(html.contains("0 Einträge"));
+    assert!(html.contains("Keine Einträge für diesen Filter."));
+
+    // Broken page numbers are clamped instead of failing the request.
+    for uri in ["/audit?page=abc", "/audit?page=-5", "/audit?page=9999"] {
+        let response = send(&app, get_with(uri, &cookie)).await;
+        assert_eq!(response.status(), 200, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn audit_page_requires_a_write_role() {
+    let (_dir, state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let admin = format!("{SESSION_COOKIE}={session}");
+    let operator = session_for(&state, "ops", "operator").await;
+    let viewer = session_for(&state, "leser", "viewer").await;
+
+    assert_eq!(send(&app, get_with("/audit", &admin)).await.status(), 200);
+    assert_eq!(
+        send(&app, get_with("/audit", &operator)).await.status(),
+        200
+    );
+    assert_eq!(send(&app, get_with("/audit", &viewer)).await.status(), 403);
+
+    let response = send(&app, get("/audit")).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/login");
+}
+
+/// Git form body; `action` is `save` or `pull`.
+fn git_body(csrf: &str, url: &str, branch: &str, action: &str) -> String {
+    format!(
+        "csrf={csrf}&url={}&branch={branch}&action={action}",
+        url.replace(':', "%3A")
+            .replace('/', "%2F")
+            .replace('&', "%26")
+    )
+}
+
+#[tokio::test]
+async fn saving_a_git_source_and_pulling_records_the_commit() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+    with_site(&state, "demo", "static").await;
+
+    let body = git_body(
+        &csrf,
+        "https://example.com/owner/repo.git",
+        "release/2024-01",
+        "pull",
+    );
+    let response = send(
+        &app,
+        post_form("/sites/demo/deploy/git", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites/demo/deploy?ok=git-pulled");
+
+    assert_eq!(
+        recorded.git_pulls(),
+        vec![(
+            "https://example.com/owner/repo.git".to_string(),
+            "release/2024-01".to_string()
+        )]
+    );
+
+    // The source, the webhook token and the release are all stored.
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    assert_eq!(
+        site.git_url.as_deref(),
+        Some("https://example.com/owner/repo.git")
+    );
+    assert_eq!(site.git_branch.as_deref(), Some("release/2024-01"));
+    let token = site.hook_token.expect("the first save creates a token");
+    assert_eq!(token.len(), 64);
+
+    let deploys = state.db.deploys(site.id, 5).await.unwrap();
+    assert_eq!(deploys.len(), 1);
+    assert_eq!(deploys[0].source, "git");
+    assert_eq!(
+        deploys[0].commit_sha.as_deref(),
+        Some("0123456789abcdef0123456789abcdef01234567")
+    );
+    assert_eq!(deploys[0].size_bytes, Some(256));
+
+    // Both the configuration and the deploy are audited.
+    let actions: Vec<String> = state
+        .db
+        .audit_page(&crate::db::AuditFilter::default(), 50, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.action)
+        .collect();
+    assert!(
+        actions.contains(&"site_git_save".to_string()),
+        "{actions:?}"
+    );
+    assert!(
+        actions.contains(&"site_git_pull".to_string()),
+        "{actions:?}"
+    );
+
+    // The page shows the webhook path and the short commit.
+    let html =
+        body_text(send(&app, get_with("/sites/demo/deploy?ok=git-pulled", &cookie)).await).await;
+    assert!(html.contains("Git-Quelle"));
+    assert!(html.contains(&format!("/hooks/git/demo/{token}")));
+    assert!(html.contains("<th>Commit</th>"));
+    assert!(html.contains("<code>0123456</code>"));
+    assert!(html.contains("Token erneuern"));
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn a_bad_git_form_is_refused_before_the_daemon_is_called() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+    with_site(&state, "demo", "static").await;
+
+    for url in [
+        "http%3A%2F%2Fexample.com%2Frepo.git",
+        "ext%3A%3Ash%20-c%20id",
+    ] {
+        let body = format!("csrf={csrf}&url={url}&branch=main&action=pull");
+        let response = send(
+            &app,
+            post_form("/sites/demo/deploy/git", &body, Some(&cookie)),
+        )
+        .await;
+        assert_eq!(response.status(), 422, "{url}");
+        let html = body_text(response).await;
+        assert!(html.contains("flash bad"));
+        assert!(html.contains("https://"));
+    }
+    assert!(recorded.git_pulls().is_empty());
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    assert_eq!(site.git_url, None);
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn git_deploy_failures_are_shown_and_audited() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::RejectGit).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+    with_site(&state, "demo", "static").await;
+
+    let body = git_body(&csrf, "https://example.com/repo.git", "main", "pull");
+    let response = send(
+        &app,
+        post_form("/sites/demo/deploy/git", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+    assert!(html.contains("repository not found"));
+    assert!(html.contains("flash bad"));
+    // The form was saved before the pull, so the page now shows the source and
+    // the freshly created webhook — not the empty form it started with.
+    assert!(html.contains("value=\"https://example.com/repo.git\""));
+    assert!(html.contains("/hooks/git/demo/"));
+
+    // The configuration is kept, the history stays empty.
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    assert_eq!(
+        site.git_url.as_deref(),
+        Some("https://example.com/repo.git")
+    );
+    assert!(state.db.deploys(site.id, 5).await.unwrap().is_empty());
+
+    let actions: Vec<String> = state
+        .db
+        .audit_page(&crate::db::AuditFilter::default(), 50, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.action)
+        .collect();
+    assert!(
+        actions.contains(&"site_git_pull_failed".to_string()),
+        "{actions:?}"
+    );
+
+    daemon.abort();
+}
+
+/// A static site with a configured Git source and a known webhook token.
+async fn with_git(state: &AppState, token: &str) {
+    with_site(state, "demo", "static").await;
+    state
+        .db
+        .set_git_config(
+            "demo",
+            Some("https://example.com/owner/repo.git"),
+            Some("main"),
+            unix_now(),
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .set_hook_token("demo", Some(token), unix_now())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_webhook_needs_the_right_token_and_deploys_without_a_session() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    with_git(&state, "hook-token").await;
+
+    // No session, wrong token: neither an error nor a hint that the site exists.
+    let response = send(&app, post_form("/hooks/git/demo/falsch", "", None)).await;
+    assert_eq!(response.status(), 404);
+    assert!(recorded.git_pulls().is_empty());
+
+    // An unknown site answers the same way.
+    let response = send(
+        &app,
+        post_form("/hooks/git/gibtsnicht/hook-token", "", None),
+    )
+    .await;
+    assert_eq!(response.status(), 404);
+
+    // The right token deploys without a cookie or CSRF token.
+    let response = send(&app, post_form("/hooks/git/demo/hook-token", "", None)).await;
+    assert_eq!(response.status(), 202);
+    let body = body_text(response).await;
+    assert!(body.contains("0000000003-000000000"), "{body}");
+    assert!(body.contains("0123456"), "{body}");
+    assert_eq!(
+        recorded.git_pulls(),
+        vec![(
+            "https://example.com/owner/repo.git".to_string(),
+            "main".to_string()
+        )]
+    );
+
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    let deploys = state.db.deploys(site.id, 5).await.unwrap();
+    assert_eq!(deploys.len(), 1);
+    assert_eq!(deploys[0].source, "git");
+
+    // Both attempts are in the audit log, the successful one as `webhook`.
+    let rows = state
+        .db
+        .audit_page(&crate::db::AuditFilter::default(), 50, 0)
+        .await
+        .unwrap();
+    assert!(rows.iter().any(|row| row.action == "site_git_hook_denied"));
+    let hook = rows
+        .iter()
+        .find(|row| row.action == "site_git_hook")
+        .expect("the webhook deploy is audited");
+    assert_eq!(hook.actor, "webhook");
+    assert_eq!(hook.target.as_deref(), Some("demo"));
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn the_webhook_explains_a_missing_repository_and_reports_failures() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::RejectGit).await;
+    let app = routes::router(Arc::clone(&state));
+
+    // Token but no repository: a clear 409 instead of a pointless clone.
+    with_site(&state, "demo", "static").await;
+    state
+        .db
+        .set_hook_token("demo", Some("hook-token"), unix_now())
+        .await
+        .unwrap();
+    let response = send(&app, post_form("/hooks/git/demo/hook-token", "", None)).await;
+    assert_eq!(response.status(), 409);
+    let body = body_text(response).await;
+    assert!(body.contains("kein Repository"), "{body}");
+    assert!(recorded.git_pulls().is_empty());
+
+    // A failing clone is a 502: the forge marks the build as failed.
+    state
+        .db
+        .set_git_config(
+            "demo",
+            Some("https://example.com/repo.git"),
+            Some("main"),
+            unix_now(),
+        )
+        .await
+        .unwrap();
+    let response = send(&app, post_form("/hooks/git/demo/hook-token", "", None)).await;
+    assert_eq!(response.status(), 502);
+    let body = body_text(response).await;
+    assert!(body.contains("repository not found"), "{body}");
+    assert_eq!(recorded.git_pulls().len(), 1);
+
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    assert!(state.db.deploys(site.id, 5).await.unwrap().is_empty());
+
+    // Reverse proxies cannot deploy, even with a valid token.
+    with_site(&state, "proxy", "reverse_proxy").await;
+    state
+        .db
+        .set_hook_token("proxy", Some("proxy-token"), unix_now())
+        .await
+        .unwrap();
+    let response = send(&app, post_form("/hooks/git/proxy/proxy-token", "", None)).await;
+    assert_eq!(response.status(), 409);
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn rotating_the_token_invalidates_the_old_webhook_url() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+    with_git(&state, "alte-url").await;
+
+    let response = send(
+        &app,
+        post_form(
+            "/sites/demo/deploy/git/token",
+            &format!("csrf={csrf}"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites/demo/deploy?ok=git-token");
+
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    let token = site.hook_token.unwrap();
+    assert_ne!(token, "alte-url");
+    assert_eq!(token.len(), 64);
+
+    let response = send(&app, post_form("/hooks/git/demo/alte-url", "", None)).await;
+    assert_eq!(response.status(), 404);
+    let response = send(
+        &app,
+        post_form(&format!("/hooks/git/demo/{token}"), "", None),
+    )
+    .await;
+    assert_eq!(response.status(), 202);
+
+    // Clearing the URL keeps the token, so the forge URL survives a pause.
+    let body = format!("csrf={csrf}&url=&branch=main&action=save");
+    let response = send(
+        &app,
+        post_form("/sites/demo/deploy/git", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(location(&response), "/sites/demo/deploy?ok=git-saved");
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    assert_eq!(site.git_url, None);
+    assert_eq!(site.hook_token.as_deref(), Some(token.as_str()));
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn git_source_changes_need_the_write_role_and_a_static_site() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    with_site(&state, "demo", "static").await;
+    with_site(&state, "proxy", "reverse_proxy").await;
+
+    let viewer = session_for(&state, "leser", "viewer").await;
+    let viewer_csrf = session_csrf(&app, &viewer).await;
+    let body = git_body(&viewer_csrf, "https://example.com/repo.git", "main", "pull");
+    let response = send(
+        &app,
+        post_form("/sites/demo/deploy/git", &body, Some(&viewer)),
+    )
+    .await;
+    assert_eq!(response.status(), 403);
+    let response = send(
+        &app,
+        post_form(
+            "/sites/demo/deploy/git/token",
+            &format!("csrf={viewer_csrf}"),
+            Some(&viewer),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 403);
+    assert!(recorded.git_pulls().is_empty());
+
+    // A reverse proxy has no docroot the panel serves, so the form is refused.
+    let operator = session_for(&state, "ops", "operator").await;
+    let operator_csrf = session_csrf(&app, &operator).await;
+    let body = git_body(
+        &operator_csrf,
+        "https://example.com/repo.git",
+        "main",
+        "save",
+    );
+    let response = send(
+        &app,
+        post_form("/sites/proxy/deploy/git", &body, Some(&operator)),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+    assert!(html.contains("nur für statische Sites"));
+    let proxy = state.db.site_by_slug("proxy").await.unwrap().unwrap();
+    assert_eq!(proxy.git_url, None);
+
+    // An unknown site is a 404, never a panic.
+    let response = send(
+        &app,
+        post_form("/sites/gibtsnicht/deploy/git", &body, Some(&operator)),
+    )
+    .await;
+    assert_eq!(response.status(), 404);
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn the_webhook_skips_pings_tags_and_foreign_branches() {
+    let (_dir, state) = state_with_hooks(Duration::ZERO).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    with_git(&state, "hook-token").await;
+    let hook = "/hooks/git/demo/hook-token";
+
+    // A ping proves the URL works; cloning for it would be waste.
+    let response = send(
+        &app,
+        post_hook(
+            hook,
+            r#"{"zen":"Keep it logically awesome."}"#,
+            &[("x-github-event", "ping")],
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let body = body_text(response).await;
+    assert!(body.contains("Ping"), "{body}");
+
+    // Other events are answered, not deployed.
+    let response = send(&app, post_hook(hook, "{}", &[("x-github-event", "issues")])).await;
+    assert_eq!(response.status(), 200);
+
+    // Tags and other branches are pushed often and deployed never.
+    for payload in [
+        r#"{"ref":"refs/heads/dev"}"#,
+        r#"{"ref":"refs/tags/v1.0.0"}"#,
+        r#"{"ref":"refs/heads/main","deleted":true}"#,
+    ] {
+        let response = send(
+            &app,
+            post_hook(hook, payload, &[("x-github-event", "push")]),
+        )
+        .await;
+        assert_eq!(response.status(), 200, "{payload}");
+    }
+    assert!(recorded.git_pulls().is_empty());
+
+    // The push the site waits for deploys.
+    let response = send(
+        &app,
+        post_hook(
+            hook,
+            r#"{"ref":"refs/heads/main"}"#,
+            &[("x-github-event", "push")],
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 202);
+    assert_eq!(recorded.git_pulls().len(), 1);
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn the_webhook_secret_gates_the_call() {
+    let (_dir, state) = state_with_hooks(Duration::ZERO).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+    with_git(&state, "hook-token").await;
+    let hook = "/hooks/git/demo/hook-token";
+    let payload = r#"{"ref":"refs/heads/main"}"#;
+
+    // Without a secret the address alone deploys: the state before migration 3.
+    let response = send(&app, post_hook(hook, payload, &[])).await;
+    assert_eq!(response.status(), 202);
+
+    // Too short is refused before anything is stored.
+    let body = format!("csrf={csrf}&secret=kurz");
+    let response = send(
+        &app,
+        post_form("/sites/demo/deploy/git/secret", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    assert_eq!(site.hook_secret, None);
+
+    // A proper secret is stored and audited.
+    let secret = "ein-sehr-langes-geheimnis";
+    let body = format!("csrf={csrf}&secret={secret}");
+    let response = send(
+        &app,
+        post_form("/sites/demo/deploy/git/secret", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites/demo/deploy?ok=git-secret");
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    assert_eq!(site.hook_secret.as_deref(), Some(secret));
+
+    // Unsigned, mis-signed and wrongly shared calls are refused without a clone.
+    let cases: [&[(&str, &str)]; 3] = [
+        &[("x-hub-signature-256", "sha256=deadbeef")],
+        &[("x-gitlab-token", "falsch-aber-lang-genug")],
+        &[],
+    ];
+    for headers in cases {
+        let response = send(&app, post_hook(hook, payload, headers)).await;
+        assert_eq!(response.status(), 401, "{headers:?}");
+    }
+    assert_eq!(recorded.git_pulls().len(), 1);
+
+    // The forge's own signature passes, and so does GitLab's shared value.
+    let digest = auth::hex(&crate::hook::hmac_sha256(
+        secret.as_bytes(),
+        payload.as_bytes(),
+    ));
+    let signed = format!("sha256={digest}");
+    let response = send(
+        &app,
+        post_hook(hook, payload, &[("x-hub-signature-256", &signed)]),
+    )
+    .await;
+    assert_eq!(response.status(), 202);
+    let response = send(
+        &app,
+        post_hook(hook, payload, &[("x-gitlab-token", secret)]),
+    )
+    .await;
+    assert_eq!(response.status(), 202);
+    assert_eq!(recorded.git_pulls().len(), 3);
+
+    // The deploy page offers the form and shows the stored secret.
+    let html = body_text(send(&app, get_with("/sites/demo/deploy", &cookie)).await).await;
+    assert!(html.contains("/sites/demo/deploy/git/secret"), "{html}");
+    assert!(html.contains(&format!("value=\"{secret}\"")), "{html}");
+
+    // An empty field turns the check off again.
+    let body = format!("csrf={csrf}&secret=");
+    let response = send(
+        &app,
+        post_form("/sites/demo/deploy/git/secret", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(location(&response), "/sites/demo/deploy?ok=git-secret");
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    assert_eq!(site.hook_secret, None);
+    let response = send(&app, post_hook(hook, payload, &[])).await;
+    assert_eq!(response.status(), 202);
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn the_webhook_throttles_bursts_per_site() {
+    let (_dir, state) = state_with_hooks(Duration::from_secs(30)).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    with_git(&state, "hook-token").await;
+
+    // A second site proves the cooldown is per site, not global.
+    with_site(&state, "shop", "static").await;
+    state
+        .db
+        .set_git_config(
+            "shop",
+            Some("https://example.com/shop.git"),
+            Some("main"),
+            unix_now(),
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .set_hook_token("shop", Some("shop-token"), unix_now())
+        .await
+        .unwrap();
+
+    let response = send(&app, post_form("/hooks/git/demo/hook-token", "", None)).await;
+    assert_eq!(response.status(), 202);
+
+    // A forge fires push, tag and release at once: the second call waits.
+    let response = send(&app, post_form("/hooks/git/demo/hook-token", "", None)).await;
+    assert_eq!(response.status(), 429);
+    let retry: u64 = response
+        .headers()
+        .get("retry-after")
+        .expect("Retry-After is set")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(retry >= 1, "{retry}");
+    let body = body_text(response).await;
+    assert!(body.contains("Zu viele Deploys"), "{body}");
+    assert_eq!(recorded.git_pulls().len(), 1);
+
+    let response = send(&app, post_form("/hooks/git/shop/shop-token", "", None)).await;
+    assert_eq!(response.status(), 202);
+    assert_eq!(recorded.git_pulls().len(), 2);
+
+    daemon.abort();
+}

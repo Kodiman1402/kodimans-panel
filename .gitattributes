@@ -1,0 +1,4 @@
+# Das Betriebstagebuch protokolliert Adressen, Ports und Messwerte der
+# Testumgebung. Es bleibt im internen Repository; `export-ignore` hält es aus
+# `git archive` heraus, aus dem die Release-Tarballs gebaut werden.
+docs/WORKLOG.md export-ignore

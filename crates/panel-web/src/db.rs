@@ -1,0 +1,1531 @@
+//! SQLite persistence for the web layer.
+//!
+//! The schema lives in `migrations/` at the repository root and is embedded at
+//! compile time, so building the panel never needs a database. All timestamps
+//! are Unix seconds (UTC), matching the schema conventions.
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
+};
+use sqlx::{Row, SqlitePool};
+
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+
+/// Seconds since the Unix epoch; the single time source of the web layer.
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    pub id: i64,
+    pub username: String,
+    pub role: String,
+    pub password_hash: String,
+}
+
+/// A site as stored in `sites` plus its domains (primary first).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Site {
+    pub id: i64,
+    pub slug: String,
+    pub name: String,
+    pub kind: String,
+    pub upstream: Option<String>,
+    pub preset: String,
+    pub tls: String,
+    pub status: String,
+    pub docroot: String,
+    pub last_error: Option<String>,
+    pub domains: Vec<String>,
+    /// `https://` or `file://` repository; `None` when the site deploys by ZIP.
+    pub git_url: Option<String>,
+    /// Branch the daemon checks out; always set together with `git_url`.
+    pub git_branch: Option<String>,
+    /// Secret path segment of `/hooks/git/<slug>/<token>`.
+    ///
+    /// `None` until a Git source is configured; rotating it invalidates the old
+    /// URL immediately.
+    pub hook_token: Option<String>,
+    /// Optional secret a forge has to prove it knows (`X-Hub-Signature-256`,
+    /// `X-Gitea-Signature` or `X-Gitlab-Token`).
+    ///
+    /// `None` means the token in the URL is the only credential, which keeps
+    /// webhook URLs created before migration 0003 working.
+    pub hook_secret: Option<String>,
+}
+
+/// One entry of the deploy history of a site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeployRow {
+    /// Release directory name, e.g. `0000000001-000000000`.
+    pub release: String,
+    /// `zip`, `git`, `manual` or `placeholder` (see migration 0001).
+    pub source: String,
+    /// Git commit the release was built from; `None` for ZIP deploys.
+    pub commit_sha: Option<String>,
+    /// Uncompressed bytes written; `None` for releases the panel did not see.
+    pub size_bytes: Option<i64>,
+    pub created_at: i64,
+    /// When this release last became the active one.
+    ///
+    /// A rollback moves this timestamp without touching `created_at`, so the
+    /// newest row in the history is not necessarily the active release.
+    pub activated_at: Option<i64>,
+}
+
+/// Columns of [`Site`]; every query selecting a site uses exactly this list, so
+/// [`row_to_site`] can address them by name.
+///
+/// A macro rather than a `const` so `concat!` can splice it into a `&'static
+/// str`; that is the only string type sqlx 0.9 accepts without
+/// `AssertSqlSafe` (see `SqlSafeStr`).
+macro_rules! site_columns {
+    () => {
+        "id, slug, name, kind, upstream, preset, tls, status, docroot, \
+         last_error, git_url, git_branch, hook_token, hook_secret"
+    };
+}
+
+/// Read one `deploys` row; both queries select the same columns in this order.
+fn map_deploy_row(row: &SqliteRow) -> Result<DeployRow> {
+    Ok(DeployRow {
+        release: row.try_get("release")?,
+        source: row.try_get("source")?,
+        commit_sha: row.try_get("commit_sha")?,
+        size_bytes: row.try_get("size_bytes")?,
+        created_at: row.try_get("created_at")?,
+        activated_at: row.try_get("activated_at")?,
+    })
+}
+
+/// Values written by [`Db::save_site`]; `domains[0]` is the primary domain.
+#[derive(Debug, Clone)]
+pub struct NewSite<'a> {
+    pub slug: &'a str,
+    pub name: &'a str,
+    pub kind: &'a str,
+    pub upstream: Option<&'a str>,
+    pub preset: &'a str,
+    pub tls: &'a str,
+    pub status: &'a str,
+    pub docroot: &'a str,
+    pub last_error: Option<&'a str>,
+    pub domains: &'a [String],
+}
+
+/// A user as shown in the admin list; deliberately without the password hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserRow {
+    pub id: i64,
+    pub username: String,
+    pub role: String,
+    pub created_at: i64,
+    pub last_login_at: Option<i64>,
+}
+
+/// One live session of a user. `id` is the SHA-256 of the cookie value, so it
+/// can be displayed and posted back without leaking a usable credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRow {
+    pub id: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub ip: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+/// One entry of `audit_log`, as shown on the audit page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRow {
+    pub id: i64,
+    pub at: i64,
+    /// Username; failed logins use the name that was tried.
+    pub actor: String,
+    /// Action code, e.g. `site_deploy` (see migration 0001).
+    pub action: String,
+    /// Usually a site slug, a username or a session id.
+    pub target: Option<String>,
+    pub detail: Option<String>,
+    pub ip: Option<String>,
+}
+
+/// Filter of the audit page; all fields are optional and AND-combined.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditFilter<'a> {
+    /// Exact username.
+    pub actor: Option<&'a str>,
+    /// Exact action code.
+    pub action: Option<&'a str>,
+    /// Case-insensitive substring of `target` or `detail`.
+    pub query: Option<&'a str>,
+}
+
+/// Rows per page of the audit view.
+pub const AUDIT_PAGE_SIZE: i64 = 50;
+
+/// `WHERE` shared by the count and the page query: `?1` actor, `?2` action,
+/// `?3` LIKE pattern. A bound `NULL` disables the respective condition.
+///
+/// A macro for the same reason as [`site_columns!`] — see there.
+macro_rules! audit_from {
+    () => {
+        "FROM audit_log \
+         WHERE (?1 IS NULL OR actor = ?1) \
+           AND (?2 IS NULL OR action = ?2) \
+           AND (?3 IS NULL OR target LIKE ?3 ESCAPE '\\' OR detail LIKE ?3 ESCAPE '\\')"
+    };
+}
+
+/// `%needle%` with `\`, `%` and `_` escaped, so user input cannot widen the
+/// match into a wildcard expression.
+fn like_contains(needle: &str) -> String {
+    let mut pattern = String::with_capacity(needle.len() + 2);
+    pattern.push('%');
+    for ch in needle.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
+}
+
+#[derive(Debug, Clone)]
+pub struct Db {
+    pool: SqlitePool,
+}
+
+impl Db {
+    /// Open (creating if needed) the database and apply pending migrations.
+    pub async fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("cannot create {}", parent.display()))?;
+        }
+
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(options)
+            .await
+            .with_context(|| format!("cannot open SQLite database {}", path.display()))?;
+
+        MIGRATOR
+            .run(&pool)
+            .await
+            .context("database migration failed")?;
+
+        // The database holds password hashes and session ids: keep it private.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        Ok(Self { pool })
+    }
+
+    pub async fn user_count(&self) -> Result<i64> {
+        let row = sqlx::query("SELECT COUNT(*) AS n FROM users")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.try_get::<i64, _>("n")?)
+    }
+
+    pub async fn find_user(&self, username: &str) -> Result<Option<User>> {
+        let row =
+            sqlx::query("SELECT id, username, role, password_hash FROM users WHERE username = ?1")
+                .bind(username)
+                .fetch_optional(&self.pool)
+                .await?;
+
+        row.as_ref().map(row_to_user).transpose()
+    }
+
+    pub async fn create_user(
+        &self,
+        username: &str,
+        password_hash: &str,
+        role: &str,
+        now: i64,
+    ) -> Result<User> {
+        let id = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+        )
+        .bind(username)
+        .bind(password_hash)
+        .bind(role)
+        .bind(now)
+        .execute(&self.pool)
+        .await?
+        .last_insert_rowid();
+
+        Ok(User {
+            id,
+            username: username.to_string(),
+            role: role.to_string(),
+            password_hash: password_hash.to_string(),
+        })
+    }
+
+    pub async fn mark_login(&self, user_id: i64, now: i64) -> Result<()> {
+        sqlx::query("UPDATE users SET last_login_at = ?1, updated_at = ?1 WHERE id = ?2")
+            .bind(now)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Persist a session; `id` is the SHA-256 of the cookie value, never the
+    /// cookie value itself.
+    pub async fn create_session(
+        &self,
+        id: &str,
+        user_id: i64,
+        now: i64,
+        expires_at: i64,
+        ip: Option<&str>,
+        user_agent: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO sessions (id, user_id, created_at, expires_at, ip, user_agent) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(now)
+        .bind(expires_at)
+        .bind(ip)
+        .bind(user_agent)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Resolve a live session to its user; expired sessions yield `None`.
+    pub async fn session_user(&self, id: &str, now: i64) -> Result<Option<User>> {
+        let row = sqlx::query(
+            "SELECT u.id, u.username, u.role, u.password_hash \
+             FROM sessions s JOIN users u ON u.id = s.user_id \
+             WHERE s.id = ?1 AND s.expires_at > ?2",
+        )
+        .bind(id)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.as_ref().map(row_to_user).transpose()
+    }
+
+    pub async fn delete_session(&self, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM sessions WHERE id = ?1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn purge_expired_sessions(&self, now: i64) -> Result<u64> {
+        let done = sqlx::query("DELETE FROM sessions WHERE expires_at <= ?1")
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected())
+    }
+
+    pub async fn setting(&self, key: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT value FROM settings WHERE key = ?1")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+
+        match row {
+            Some(row) => Ok(Some(row.try_get::<String, _>("value")?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn put_setting(&self, key: &str, value: &str, now: i64) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3) \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn audit(
+        &self,
+        actor: &str,
+        action: &str,
+        target: Option<&str>,
+        detail: Option<&str>,
+        ip: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO audit_log (at, actor, action, target, detail, ip) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(unix_now())
+        .bind(actor)
+        .bind(action)
+        .bind(target)
+        .bind(detail)
+        .bind(ip)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Cheap statistics for the dashboard.
+    pub async fn audit_count(&self) -> Result<i64> {
+        let row = sqlx::query("SELECT COUNT(*) AS n FROM audit_log")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.try_get::<i64, _>("n")?)
+    }
+
+    /// Newest first; `limit`/`offset` page through the filtered log.
+    pub async fn audit_page(
+        &self,
+        filter: &AuditFilter<'_>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<AuditRow>> {
+        let pattern = filter.query.map(like_contains);
+        let rows = sqlx::query(concat!(
+            "SELECT id, at, actor, action, target, detail, ip ",
+            audit_from!(),
+            " ORDER BY at DESC, id DESC LIMIT ?4 OFFSET ?5"
+        ))
+        .bind(filter.actor)
+        .bind(filter.action)
+        .bind(pattern.as_deref())
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter()
+            .map(|row| {
+                Ok(AuditRow {
+                    id: row.try_get("id")?,
+                    at: row.try_get("at")?,
+                    actor: row.try_get("actor")?,
+                    action: row.try_get("action")?,
+                    target: row.try_get("target")?,
+                    detail: row.try_get("detail")?,
+                    ip: row.try_get("ip")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Number of entries matching `filter`, for the pager.
+    pub async fn audit_matches(&self, filter: &AuditFilter<'_>) -> Result<i64> {
+        let pattern = filter.query.map(like_contains);
+        let row = sqlx::query(concat!("SELECT COUNT(*) AS n ", audit_from!()))
+            .bind(filter.actor)
+            .bind(filter.action)
+            .bind(pattern.as_deref())
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.try_get::<i64, _>("n")?)
+    }
+
+    /// Distinct action codes, i.e. the options of the filter form.
+    pub async fn audit_actions(&self) -> Result<Vec<String>> {
+        let rows = sqlx::query("SELECT DISTINCT action FROM audit_log ORDER BY action")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| Ok(row.try_get::<String, _>("action")?))
+            .collect()
+    }
+
+    /// Distinct actors, i.e. the options of the filter form.
+    pub async fn audit_actors(&self) -> Result<Vec<String>> {
+        let rows = sqlx::query("SELECT DISTINCT actor FROM audit_log ORDER BY actor")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| Ok(row.try_get::<String, _>("actor")?))
+            .collect()
+    }
+
+    /// Insert or update a site including its domains, atomically.
+    ///
+    /// Returns the row id. Only the `site_domains` rows of this site are
+    /// replaced, so deploy and audit history stay intact.
+    pub async fn save_site(&self, site: &NewSite<'_>, now: i64) -> Result<i64> {
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query(
+            "INSERT INTO sites (slug, name, kind, upstream, preset, tls, status, docroot, \
+                                last_error, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) \
+             ON CONFLICT (slug) DO UPDATE SET name = excluded.name, kind = excluded.kind, \
+                 upstream = excluded.upstream, preset = excluded.preset, tls = excluded.tls, \
+                 status = excluded.status, docroot = excluded.docroot, \
+                 last_error = excluded.last_error, updated_at = excluded.updated_at",
+        )
+        .bind(site.slug)
+        .bind(site.name)
+        .bind(site.kind)
+        .bind(site.upstream)
+        .bind(site.preset)
+        .bind(site.tls)
+        .bind(site.status)
+        .bind(site.docroot)
+        .bind(site.last_error)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        let id: i64 = sqlx::query("SELECT id FROM sites WHERE slug = ?1")
+            .bind(site.slug)
+            .fetch_one(&mut *tx)
+            .await?
+            .try_get("id")?;
+
+        sqlx::query("DELETE FROM site_domains WHERE site_id = ?1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+
+        for (index, domain) in site.domains.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO site_domains (site_id, domain, is_primary) VALUES (?1, ?2, ?3)",
+            )
+            .bind(id)
+            .bind(domain)
+            .bind(i64::from(index == 0))
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    pub async fn list_sites(&self) -> Result<Vec<Site>> {
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            site_columns!(),
+            " FROM sites ORDER BY name COLLATE NOCASE, slug"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut sites: Vec<Site> = rows.iter().map(row_to_site).collect::<Result<_>>()?;
+
+        let domains = sqlx::query(
+            "SELECT site_id, domain FROM site_domains ORDER BY is_primary DESC, domain",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        for row in &domains {
+            let site_id: i64 = row.try_get("site_id")?;
+            let domain: String = row.try_get("domain")?;
+            if let Some(site) = sites.iter_mut().find(|site| site.id == site_id) {
+                site.domains.push(domain);
+            }
+        }
+
+        Ok(sites)
+    }
+
+    pub async fn site_by_slug(&self, slug: &str) -> Result<Option<Site>> {
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            site_columns!(),
+            " FROM sites WHERE slug = ?1"
+        ))
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let mut site = row_to_site(&row)?;
+
+        let domains = sqlx::query(
+            "SELECT domain FROM site_domains WHERE site_id = ?1 ORDER BY is_primary DESC, domain",
+        )
+        .bind(site.id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        for row in &domains {
+            site.domains.push(row.try_get("domain")?);
+        }
+
+        Ok(Some(site))
+    }
+
+    /// Domains that already belong to a *different* site.
+    pub async fn domains_taken(
+        &self,
+        domains: &[String],
+        site_id: Option<i64>,
+    ) -> Result<Vec<String>> {
+        let mut taken = Vec::new();
+        for domain in domains {
+            let row = sqlx::query("SELECT site_id FROM site_domains WHERE domain = ?1")
+                .bind(domain)
+                .fetch_optional(&self.pool)
+                .await?;
+            if let Some(row) = row {
+                let owner: i64 = row.try_get("site_id")?;
+                if Some(owner) != site_id {
+                    taken.push(domain.clone());
+                }
+            }
+        }
+        Ok(taken)
+    }
+
+    pub async fn set_site_status(
+        &self,
+        slug: &str,
+        status: &str,
+        last_error: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE sites SET status = ?2, last_error = ?3, updated_at = ?4 WHERE slug = ?1",
+        )
+        .bind(slug)
+        .bind(status)
+        .bind(last_error)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Store or clear the Git source of a site.
+    ///
+    /// `url`/`branch` are always written together: `None` disables Git deploys
+    /// again but keeps the webhook token, so re-enabling does not change the
+    /// URL the forge already posts to.
+    pub async fn set_git_config(
+        &self,
+        slug: &str,
+        url: Option<&str>,
+        branch: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE sites SET git_url = ?2, git_branch = ?3, updated_at = ?4 WHERE slug = ?1",
+        )
+        .bind(slug)
+        .bind(url)
+        .bind(branch)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Set or clear the webhook token of a site.
+    pub async fn set_hook_token(&self, slug: &str, token: Option<&str>, now: i64) -> Result<()> {
+        sqlx::query("UPDATE sites SET hook_token = ?2, updated_at = ?3 WHERE slug = ?1")
+            .bind(slug)
+            .bind(token)
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Set or clear the webhook secret of a site.
+    ///
+    /// Unlike the token this is not derived from anything: the operator pastes
+    /// the same value into the forge, and an empty value turns the signature
+    /// check off again.
+    pub async fn set_hook_secret(&self, slug: &str, secret: Option<&str>, now: i64) -> Result<()> {
+        sqlx::query("UPDATE sites SET hook_secret = ?2, updated_at = ?3 WHERE slug = ?1")
+            .bind(slug)
+            .bind(secret)
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Record an activated release in the deploy history.
+    ///
+    /// The daemon owns the release directories; this row is what the UI shows.
+    /// Re-recording the same release (a retried request) updates the timestamp
+    /// instead of failing on the unique index.
+    pub async fn record_deploy(
+        &self,
+        site_id: i64,
+        release: &str,
+        source: &str,
+        size_bytes: Option<i64>,
+        commit_sha: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO deploys (site_id, release, source, size_bytes, commit_sha, created_at, \
+                                  activated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) \
+             ON CONFLICT (site_id, release) DO UPDATE SET source = excluded.source, \
+                 size_bytes = excluded.size_bytes, commit_sha = excluded.commit_sha, \
+                 activated_at = excluded.activated_at",
+        )
+        .bind(site_id)
+        .bind(release)
+        .bind(source)
+        .bind(size_bytes)
+        .bind(commit_sha)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Deploy history of one site, newest first.
+    pub async fn deploys(&self, site_id: i64, limit: i64) -> Result<Vec<DeployRow>> {
+        let rows = sqlx::query(
+            "SELECT release, source, commit_sha, size_bytes, created_at, activated_at FROM deploys \
+             WHERE site_id = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2",
+        )
+        .bind(site_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(map_deploy_row).collect()
+    }
+
+    /// One history entry by release name, used by the delete confirmation page.
+    ///
+    /// Releases can exist without a row (deployed before the panel knew the
+    /// site), so a missing row is not an error.
+    pub async fn deploy_row(&self, site_id: i64, release: &str) -> Result<Option<DeployRow>> {
+        let row = sqlx::query(
+            "SELECT release, source, commit_sha, size_bytes, created_at, activated_at FROM deploys \
+             WHERE site_id = ?1 AND release = ?2",
+        )
+        .bind(site_id)
+        .bind(release)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.as_ref().map(map_deploy_row).transpose()
+    }
+
+    /// Forget a release the daemon has already deleted.
+    ///
+    /// Returns `false` when the release was never part of the history, which is
+    /// what a deploy from before the panel recorded history looks like.
+    pub async fn delete_deploy(&self, site_id: i64, release: &str) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM deploys WHERE site_id = ?1 AND release = ?2")
+            .bind(site_id)
+            .bind(release)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Mark an already known release as active again (rollback).
+    ///
+    /// Only `activated_at` changes: `source` and `size_bytes` describe the
+    /// deploy that created the release and must survive. A release that was
+    /// deployed before the history existed gets a `manual` row.
+    pub async fn mark_activated(&self, site_id: i64, release: &str, now: i64) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO deploys (site_id, release, source, size_bytes, created_at, activated_at) \
+             VALUES (?1, ?2, 'manual', NULL, ?3, ?3) \
+             ON CONFLICT (site_id, release) DO UPDATE SET activated_at = excluded.activated_at",
+        )
+        .bind(site_id)
+        .bind(release)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Remove a site together with its domains and deploy history.
+    ///
+    /// Both child tables declare `ON DELETE CASCADE`, so the rows disappear with
+    /// the site; the migration comment "keep history" never took effect.
+    pub async fn delete_site(&self, slug: &str) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let site_id: Option<i64> = sqlx::query("SELECT id FROM sites WHERE slug = ?1")
+            .bind(slug)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(|row| row.try_get("id"))
+            .transpose()?;
+
+        let Some(site_id) = site_id else {
+            return Ok(false);
+        };
+
+        sqlx::query("DELETE FROM site_domains WHERE site_id = ?1")
+            .bind(site_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM sites WHERE id = ?1")
+            .bind(site_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn list_users(&self) -> Result<Vec<UserRow>> {
+        let rows = sqlx::query(
+            "SELECT id, username, role, created_at, last_login_at FROM users \
+             ORDER BY username COLLATE NOCASE",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter()
+            .map(|row| {
+                Ok(UserRow {
+                    id: row.try_get("id")?,
+                    username: row.try_get("username")?,
+                    role: row.try_get("role")?,
+                    created_at: row.try_get("created_at")?,
+                    last_login_at: row.try_get("last_login_at")?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn user_by_id(&self, id: i64) -> Result<Option<User>> {
+        let row = sqlx::query("SELECT id, username, role, password_hash FROM users WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+
+        row.as_ref().map(row_to_user).transpose()
+    }
+
+    /// Change a role; refuses (returns `false`) to demote the last admin.
+    ///
+    /// The guard lives in the statement, so two concurrent requests cannot
+    /// demote both remaining admins.
+    pub async fn set_user_role(&self, id: i64, role: &str, now: i64) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE users SET role = ?2, updated_at = ?3 WHERE id = ?1 \
+             AND (?2 = 'admin' OR EXISTS \
+                  (SELECT 1 FROM users WHERE role = 'admin' AND id <> ?1))",
+        )
+        .bind(id)
+        .bind(role)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    pub async fn set_password(&self, id: i64, password_hash: &str, now: i64) -> Result<()> {
+        sqlx::query("UPDATE users SET password_hash = ?2, updated_at = ?3 WHERE id = ?1")
+            .bind(id)
+            .bind(password_hash)
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Delete a user and (via foreign key) their sessions; refuses to delete
+    /// the last admin. `false` means "not deleted", see [`Db::user_by_id`].
+    pub async fn delete_user(&self, id: i64) -> Result<bool> {
+        let done = sqlx::query(
+            "DELETE FROM users WHERE id = ?1 \
+             AND (role <> 'admin' OR EXISTS \
+                  (SELECT 1 FROM users WHERE role = 'admin' AND id <> ?1))",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Live sessions of one user, newest first.
+    pub async fn list_sessions(&self, user_id: i64, now: i64) -> Result<Vec<SessionRow>> {
+        let rows = sqlx::query(
+            "SELECT id, created_at, expires_at, ip, user_agent FROM sessions \
+             WHERE user_id = ?1 AND expires_at > ?2 ORDER BY created_at DESC",
+        )
+        .bind(user_id)
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter()
+            .map(|row| {
+                Ok(SessionRow {
+                    id: row.try_get("id")?,
+                    created_at: row.try_get("created_at")?,
+                    expires_at: row.try_get("expires_at")?,
+                    ip: row.try_get("ip")?,
+                    user_agent: row.try_get("user_agent")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Revoke every session of `user_id` except `keep` (the current one).
+    pub async fn delete_other_sessions(&self, user_id: i64, keep: &str) -> Result<u64> {
+        let done = sqlx::query("DELETE FROM sessions WHERE user_id = ?1 AND id <> ?2")
+            .bind(user_id)
+            .bind(keep)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected())
+    }
+
+    /// Revoke one session, but only if it belongs to `user_id`.
+    pub async fn delete_user_session(&self, user_id: i64, id: &str) -> Result<bool> {
+        let done = sqlx::query("DELETE FROM sessions WHERE id = ?1 AND user_id = ?2")
+            .bind(id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+}
+
+fn row_to_site(row: &SqliteRow) -> Result<Site> {
+    Ok(Site {
+        id: row.try_get("id")?,
+        slug: row.try_get("slug")?,
+        name: row.try_get("name")?,
+        kind: row.try_get("kind")?,
+        upstream: row.try_get("upstream")?,
+        preset: row.try_get("preset")?,
+        tls: row.try_get("tls")?,
+        status: row.try_get("status")?,
+        docroot: row.try_get("docroot")?,
+        last_error: row.try_get("last_error")?,
+        domains: Vec::new(),
+        git_url: row.try_get("git_url")?,
+        git_branch: row.try_get("git_branch")?,
+        hook_token: row.try_get("hook_token")?,
+        hook_secret: row.try_get("hook_secret")?,
+    })
+}
+
+fn row_to_user(row: &SqliteRow) -> Result<User> {
+    Ok(User {
+        id: row.try_get("id")?,
+        username: row.try_get("username")?,
+        role: row.try_get("role")?,
+        password_hash: row.try_get("password_hash")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn temp_db() -> (tempfile::TempDir, Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("panel.db")).await.unwrap();
+        (dir, db)
+    }
+
+    async fn admins(db: &Db) -> usize {
+        db.list_users()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|user| user.role == "admin")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn migrations_create_an_empty_schema() {
+        let (_dir, db) = temp_db().await;
+        assert_eq!(db.user_count().await.unwrap(), 0);
+        assert_eq!(db.audit_count().await.unwrap(), 0);
+        assert!(db.setting("web.secret").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn settings_roundtrip_and_overwrite() {
+        let (_dir, db) = temp_db().await;
+        db.put_setting("web.secret", "abc", 1).await.unwrap();
+        assert_eq!(
+            db.setting("web.secret").await.unwrap().as_deref(),
+            Some("abc")
+        );
+        db.put_setting("web.secret", "def", 2).await.unwrap();
+        assert_eq!(
+            db.setting("web.secret").await.unwrap().as_deref(),
+            Some("def")
+        );
+    }
+
+    #[tokio::test]
+    async fn creates_users_and_finds_them_by_name() {
+        let (_dir, db) = temp_db().await;
+        let user = db
+            .create_user("admin", "$argon2id$hash", "admin", 100)
+            .await
+            .unwrap();
+
+        assert_eq!(user.id, 1);
+        assert_eq!(user.role, "admin");
+        assert_eq!(db.user_count().await.unwrap(), 1);
+
+        let found = db.find_user("admin").await.unwrap().unwrap();
+        assert_eq!(found, user);
+        assert!(db.find_user("nobody").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn duplicate_usernames_are_rejected() {
+        let (_dir, db) = temp_db().await;
+        db.create_user("admin", "hash", "admin", 1).await.unwrap();
+        assert!(db.create_user("admin", "hash", "admin", 2).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn session_lifecycle_respects_expiry() {
+        let (_dir, db) = temp_db().await;
+        let user = db.create_user("admin", "hash", "admin", 1).await.unwrap();
+
+        db.create_session("sid", user.id, 100, 1_000, Some("127.0.0.1"), Some("test"))
+            .await
+            .unwrap();
+        assert!(db.session_user("sid", 100).await.unwrap().is_some());
+        assert!(db.session_user("sid", 1_001).await.unwrap().is_none());
+        assert!(db.session_user("other", 100).await.unwrap().is_none());
+
+        db.delete_session("sid").await.unwrap();
+        assert!(db.session_user("sid", 100).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn expired_sessions_can_be_purged() {
+        let (_dir, db) = temp_db().await;
+        let user = db.create_user("admin", "hash", "admin", 1).await.unwrap();
+        db.create_session("old", user.id, 0, 10, None, None)
+            .await
+            .unwrap();
+        db.create_session("new", user.id, 0, 10_000, None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(db.purge_expired_sessions(1_000).await.unwrap(), 1);
+        assert!(db.session_user("new", 1_000).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn audit_log_accepts_entries() {
+        let (_dir, db) = temp_db().await;
+        db.audit("admin", "login", None, Some("ok"), Some("127.0.0.1"))
+            .await
+            .unwrap();
+        assert_eq!(db.audit_count().await.unwrap(), 1);
+    }
+
+    /// Four entries written in one go (same timestamp), so ordering must fall
+    /// back to the id and every filter can be checked independently.
+    async fn audit_fixture(db: &Db) {
+        db.audit("admin", "login", None, Some("ok"), Some("10.0.0.1"))
+            .await
+            .unwrap();
+        db.audit("ops", "site_apply", Some("demo"), None, Some("10.0.0.2"))
+            .await
+            .unwrap();
+        db.audit("ops", "site_deploy", Some("shop"), Some("4 KiB"), None)
+            .await
+            .unwrap();
+        db.audit("ops", "site_apply", Some("shop"), Some("100% sicher"), None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn audit_page_returns_newest_first() {
+        let (_dir, db) = temp_db().await;
+        audit_fixture(&db).await;
+
+        let rows = db
+            .audit_page(&AuditFilter::default(), AUDIT_PAGE_SIZE, 0)
+            .await
+            .unwrap();
+        let actions: Vec<&str> = rows.iter().map(|row| row.action.as_str()).collect();
+        assert_eq!(
+            actions,
+            vec!["site_apply", "site_deploy", "site_apply", "login"]
+        );
+        assert_eq!(rows[0].actor, "ops");
+        assert_eq!(rows[0].target.as_deref(), Some("shop"));
+        assert_eq!(rows[0].ip, None);
+        assert_eq!(rows[3].ip.as_deref(), Some("10.0.0.1"));
+    }
+
+    #[tokio::test]
+    async fn audit_page_filters_by_actor_and_action() {
+        let (_dir, db) = temp_db().await;
+        audit_fixture(&db).await;
+
+        let ops = AuditFilter {
+            actor: Some("ops"),
+            ..AuditFilter::default()
+        };
+        assert_eq!(db.audit_matches(&ops).await.unwrap(), 3);
+        let rows = db.audit_page(&ops, AUDIT_PAGE_SIZE, 0).await.unwrap();
+        assert!(rows.iter().all(|row| row.actor == "ops"));
+
+        let applies = AuditFilter {
+            actor: Some("ops"),
+            action: Some("site_apply"),
+            ..AuditFilter::default()
+        };
+        assert_eq!(db.audit_matches(&applies).await.unwrap(), 2);
+        assert_eq!(
+            db.audit_actions().await.unwrap(),
+            vec!["login", "site_apply", "site_deploy"]
+        );
+        assert_eq!(db.audit_actors().await.unwrap(), vec!["admin", "ops"]);
+
+        let nothing = AuditFilter {
+            action: Some("site_remove"),
+            ..AuditFilter::default()
+        };
+        assert_eq!(db.audit_matches(&nothing).await.unwrap(), 0);
+        assert!(db
+            .audit_page(&nothing, AUDIT_PAGE_SIZE, 0)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn audit_page_searches_target_and_detail() {
+        let (_dir, db) = temp_db().await;
+        audit_fixture(&db).await;
+
+        let by_target = AuditFilter {
+            query: Some("SHO"),
+            ..AuditFilter::default()
+        };
+        assert_eq!(db.audit_matches(&by_target).await.unwrap(), 2);
+
+        let by_detail = AuditFilter {
+            query: Some("4 kib"),
+            ..AuditFilter::default()
+        };
+        let rows = db.audit_page(&by_detail, AUDIT_PAGE_SIZE, 0).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, "site_deploy");
+
+        // `%` and `_` are literals, not wildcards.
+        let literal = AuditFilter {
+            query: Some("100%"),
+            ..AuditFilter::default()
+        };
+        assert_eq!(db.audit_matches(&literal).await.unwrap(), 1);
+        let wildcard_only = AuditFilter {
+            query: Some("%"),
+            ..AuditFilter::default()
+        };
+        assert_eq!(db.audit_matches(&wildcard_only).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn audit_page_pages_through_the_log() {
+        let (_dir, db) = temp_db().await;
+        audit_fixture(&db).await;
+
+        let all = AuditFilter::default();
+        let first = db.audit_page(&all, 2, 0).await.unwrap();
+        let second = db.audit_page(&all, 2, 2).await.unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(second.len(), 2);
+        assert_eq!(first[0].id, 4);
+        assert_eq!(second[1].id, 1);
+        assert!(db.audit_page(&all, 2, 4).await.unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn database_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("panel.db");
+        let _db = Db::open(&path).await.unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    fn demo_domains() -> Vec<String> {
+        vec!["example.com".to_string(), "www.example.com".to_string()]
+    }
+
+    fn demo_site<'a>(domains: &'a [String]) -> NewSite<'a> {
+        NewSite {
+            slug: "demo",
+            name: "Demo",
+            kind: "static",
+            upstream: None,
+            preset: "none",
+            tls: "plain",
+            status: "active",
+            docroot: "/srv/demo/current",
+            last_error: None,
+            domains,
+        }
+    }
+
+    #[tokio::test]
+    async fn saves_and_lists_sites_with_domains() {
+        let (_dir, db) = temp_db().await;
+        let domains = demo_domains();
+        db.save_site(&demo_site(&domains), 10).await.unwrap();
+
+        let sites = db.list_sites().await.unwrap();
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].slug, "demo");
+        assert_eq!(sites[0].status, "active");
+        assert_eq!(sites[0].domains, domains);
+
+        let found = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert_eq!(found, sites[0]);
+        assert!(db.site_by_slug("gibtsnicht").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn upsert_replaces_domains_and_keeps_the_id() {
+        let (_dir, db) = temp_db().await;
+        let domains = demo_domains();
+        let id = db.save_site(&demo_site(&domains), 10).await.unwrap();
+
+        let renamed = vec!["shop.example.com".to_string()];
+        let mut site = demo_site(&renamed);
+        site.status = "error";
+        site.last_error = Some("nginx -t failed");
+        let again = db.save_site(&site, 20).await.unwrap();
+
+        assert_eq!(id, again);
+        let sites = db.list_sites().await.unwrap();
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].domains, renamed);
+        assert_eq!(sites[0].status, "error");
+        assert_eq!(sites[0].last_error.as_deref(), Some("nginx -t failed"));
+    }
+
+    #[tokio::test]
+    async fn domains_taken_respects_the_owner() {
+        let (_dir, db) = temp_db().await;
+        let domains = demo_domains();
+        let id = db.save_site(&demo_site(&domains), 10).await.unwrap();
+
+        let taken = db.domains_taken(&domains, None).await.unwrap();
+        assert_eq!(taken, domains);
+
+        assert!(db
+            .domains_taken(&domains, Some(id))
+            .await
+            .unwrap()
+            .is_empty());
+
+        let free = vec!["frei.example.com".to_string()];
+        assert!(db.domains_taken(&free, None).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_site_removes_site_and_domains() {
+        let (_dir, db) = temp_db().await;
+        let domains = demo_domains();
+        db.save_site(&demo_site(&domains), 10).await.unwrap();
+
+        assert!(db.delete_site("demo").await.unwrap());
+        assert!(!db.delete_site("demo").await.unwrap());
+        assert!(db.list_sites().await.unwrap().is_empty());
+        assert!(db.domains_taken(&domains, None).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_domain_cannot_belong_to_two_sites() {
+        let (_dir, db) = temp_db().await;
+        let domains = demo_domains();
+        db.save_site(&demo_site(&domains), 10).await.unwrap();
+
+        let clash = vec!["example.com".to_string()];
+        let mut other = demo_site(&clash);
+        other.slug = "other";
+        other.name = "Other";
+
+        // The unique index on site_domains.domain makes this fail loudly
+        // instead of silently re-assigning the domain.
+        assert!(db.save_site(&other, 20).await.is_err());
+        assert_eq!(db.list_sites().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn users_are_listed_with_dates_and_role_changes() {
+        let (_dir, db) = temp_db().await;
+        db.create_user("admin", "hash", "admin", 100).await.unwrap();
+        let ops = db
+            .create_user("ops", "hash", "operator", 200)
+            .await
+            .unwrap();
+        db.mark_login(ops.id, 300).await.unwrap();
+
+        let users = db.list_users().await.unwrap();
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[0].username, "admin");
+        assert_eq!(users[0].created_at, 100);
+        assert_eq!(users[0].last_login_at, None);
+        assert_eq!(users[1].username, "ops");
+        assert_eq!(users[1].last_login_at, Some(300));
+
+        assert!(db.set_user_role(ops.id, "viewer", 400).await.unwrap());
+        assert_eq!(db.user_by_id(ops.id).await.unwrap().unwrap().role, "viewer");
+        assert_eq!(admins(&db).await, 1);
+
+        assert!(db.delete_user(ops.id).await.unwrap());
+        assert!(db.user_by_id(ops.id).await.unwrap().is_none());
+        assert!(!db.delete_user(ops.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_last_admin_survives_demotion_and_deletion() {
+        let (_dir, db) = temp_db().await;
+        let first = db.create_user("chef", "hash", "admin", 1).await.unwrap();
+        let second = db.create_user("zweiter", "hash", "admin", 1).await.unwrap();
+
+        // Two admins: demoting one is fine.
+        assert!(db.set_user_role(second.id, "operator", 2).await.unwrap());
+        assert_eq!(admins(&db).await, 1);
+
+        // `first` is now the last admin and must stay one.
+        assert!(!db.set_user_role(first.id, "viewer", 3).await.unwrap());
+        assert_eq!(
+            db.user_by_id(first.id).await.unwrap().unwrap().role,
+            "admin"
+        );
+        assert!(!db.delete_user(first.id).await.unwrap());
+        assert!(db.user_by_id(first.id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn sessions_are_listed_and_revoked_one_by_one() {
+        let (_dir, db) = temp_db().await;
+        let user = db.create_user("admin", "hash", "admin", 1).await.unwrap();
+        let other = db.create_user("ops", "hash", "operator", 1).await.unwrap();
+
+        db.create_session("s1", user.id, 10, 1_000, Some("127.0.0.1"), Some("Browser"))
+            .await
+            .unwrap();
+        db.create_session("s2", user.id, 20, 1_000, None, None)
+            .await
+            .unwrap();
+        db.create_session("s3", other.id, 20, 1_000, None, None)
+            .await
+            .unwrap();
+        db.create_session("expired", user.id, 5, 10, None, None)
+            .await
+            .unwrap();
+
+        let sessions = db.list_sessions(user.id, 100).await.unwrap();
+        let ids: Vec<&str> = sessions.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, vec!["s2", "s1"]);
+        assert_eq!(sessions[1].ip.as_deref(), Some("127.0.0.1"));
+        assert_eq!(sessions[1].user_agent.as_deref(), Some("Browser"));
+
+        // Foreign sessions stay out of reach.
+        assert!(!db.delete_user_session(user.id, "s3").await.unwrap());
+        assert!(db.session_user("s3", 100).await.unwrap().is_some());
+
+        assert!(db.delete_user_session(user.id, "s1").await.unwrap());
+        assert!(db.session_user("s1", 100).await.unwrap().is_none());
+
+        // Everything but the kept session goes, expired rows included.
+        assert_eq!(db.delete_other_sessions(user.id, "s2").await.unwrap(), 1);
+        assert!(db.session_user("s2", 100).await.unwrap().is_some());
+        assert!(db.session_user("s3", 100).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn deploy_history_rows_can_be_read_and_deleted() {
+        let (_dir, db) = temp_db().await;
+        let domains = demo_domains();
+        let site_id = db.save_site(&demo_site(&domains), 10).await.unwrap();
+
+        db.record_deploy(site_id, "0000000001-000000000", "zip", Some(64), None, 100)
+            .await
+            .unwrap();
+        db.record_deploy(site_id, "0000000002-000000000", "zip", Some(32), None, 200)
+            .await
+            .unwrap();
+        // A rollback only moves `activated_at`.
+        db.mark_activated(site_id, "0000000001-000000000", 300)
+            .await
+            .unwrap();
+
+        let row = db
+            .deploy_row(site_id, "0000000001-000000000")
+            .await
+            .unwrap()
+            .expect("the release is in the history");
+        assert_eq!(row.source, "zip");
+        assert_eq!(row.size_bytes, Some(64));
+        assert_eq!(row.created_at, 100);
+        assert_eq!(row.activated_at, Some(300));
+        assert!(db
+            .deploy_row(site_id, "gibt-es-nicht")
+            .await
+            .unwrap()
+            .is_none());
+
+        assert!(db
+            .delete_deploy(site_id, "0000000001-000000000")
+            .await
+            .unwrap());
+        assert!(!db
+            .delete_deploy(site_id, "0000000001-000000000")
+            .await
+            .unwrap());
+        let left = db.deploys(site_id, 5).await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].release, "0000000002-000000000");
+    }
+
+    #[tokio::test]
+    async fn git_source_and_webhook_token_survive_a_site_save() {
+        let (_dir, db) = temp_db().await;
+        let domains = demo_domains();
+        db.save_site(&demo_site(&domains), 10).await.unwrap();
+
+        // A fresh site has no Git source and no webhook.
+        let site = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert_eq!(site.git_url, None);
+        assert_eq!(site.git_branch, None);
+        assert_eq!(site.hook_token, None);
+
+        db.set_git_config(
+            "demo",
+            Some("https://example.com/repo.git"),
+            Some("main"),
+            20,
+        )
+        .await
+        .unwrap();
+        db.set_hook_token("demo", Some("t0ken"), 21).await.unwrap();
+
+        let site = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert_eq!(
+            site.git_url.as_deref(),
+            Some("https://example.com/repo.git")
+        );
+        assert_eq!(site.git_branch.as_deref(), Some("main"));
+        assert_eq!(site.hook_token.as_deref(), Some("t0ken"));
+        assert_eq!(db.list_sites().await.unwrap()[0], site);
+
+        // Re-saving the site (a rename, a status change) must not drop the Git
+        // configuration: the upsert never names those columns.
+        let mut again = demo_site(&domains);
+        again.name = "Umbenannt";
+        db.save_site(&again, 30).await.unwrap();
+        let site = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert_eq!(site.name, "Umbenannt");
+        assert_eq!(
+            site.git_url.as_deref(),
+            Some("https://example.com/repo.git")
+        );
+        assert_eq!(site.hook_token.as_deref(), Some("t0ken"));
+
+        // Clearing the repository keeps the token, so the forge URL stays valid.
+        db.set_git_config("demo", None, None, 40).await.unwrap();
+        let site = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert_eq!(site.git_url, None);
+        assert_eq!(site.git_branch, None);
+        assert_eq!(site.hook_token.as_deref(), Some("t0ken"));
+
+        // Two rows can never share a token.
+        let other_domains = vec!["other.example.com".to_string()];
+        let mut other = demo_site(&other_domains);
+        other.slug = "other";
+        other.name = "Other";
+        db.save_site(&other, 50).await.unwrap();
+        assert!(db.set_hook_token("other", Some("t0ken"), 60).await.is_err());
+        assert!(
+            db.set_hook_token("other", Some("anderer"), 61)
+                .await
+                .is_ok(),
+            "a unique token is accepted"
+        );
+    }
+
+    #[tokio::test]
+    async fn deploy_rows_keep_the_git_commit() {
+        let (_dir, db) = temp_db().await;
+        let site_id = db.save_site(&demo_site(&demo_domains()), 10).await.unwrap();
+
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        db.record_deploy(
+            site_id,
+            "0000000001-000000000",
+            "git",
+            Some(512),
+            Some(commit),
+            100,
+        )
+        .await
+        .unwrap();
+        db.record_deploy(site_id, "0000000002-000000000", "zip", Some(64), None, 200)
+            .await
+            .unwrap();
+
+        let history = db.deploys(site_id, 5).await.unwrap();
+        assert_eq!(history[0].source, "zip");
+        assert_eq!(history[0].commit_sha, None);
+        assert_eq!(history[1].source, "git");
+        assert_eq!(history[1].commit_sha.as_deref(), Some(commit));
+
+        // The rollback keeps the commit: only `activated_at` moves.
+        db.mark_activated(site_id, "0000000001-000000000", 300)
+            .await
+            .unwrap();
+        let row = db
+            .deploy_row(site_id, "0000000001-000000000")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.commit_sha.as_deref(), Some(commit));
+        assert_eq!(row.activated_at, Some(300));
+    }
+}
