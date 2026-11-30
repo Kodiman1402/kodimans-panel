@@ -1,0 +1,271 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+# Least privilege for the whole workflow; the audit job widens this to
+# checks: write because rustsec/audit-check publishes its result as a check run
+# ("Resource not accessible by integration" without it).
+permissions:
+  contents: read
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  # A secret that reached a commit stays in every clone, so the history scan is
+  # the one that counts. The tree scan covers what a checkout contains right
+  # now. gitleaks is fetched by the script itself and verified against the
+  # release checksums: no marketplace action, which would need a licence for
+  # private repositories.
+  secrets:
+    name: secret scan (gitleaks)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Depth 1 would see only the merge commit of a pull request.
+          fetch-depth: 0
+      - name: install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+      - name: shellcheck the helper scripts
+        # These are development helpers, not package content, so they live
+        # outside packaging/ and are not covered by the package job.
+        run: shellcheck scripts/*.sh
+      - uses: actions/cache@v4
+        with:
+          # The version is part of the script, so a bump changes the key.
+          path: ~/.cache/kodimans-panel-secrets
+          key: gitleaks-${{ runner.os }}-${{ hashFiles('scripts/check-secrets.sh') }}
+      - name: scan the history
+        run: ./scripts/check-secrets.sh
+      - name: scan the tracked files of HEAD
+        run: ./scripts/check-secrets.sh --worktree
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: test (linux, case-sensitive fs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --all-targets
+
+  # The declared `rust-version` (workspace Cargo.toml) is a promise to everyone
+  # building from source, so it is checked with exactly that toolchain. Warnings
+  # are not escalated here: this job only answers "does it compile", the clippy
+  # job above owns lint quality.
+  msrv:
+    name: msrv (rust-version from Cargo.toml)
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94.0"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets
+
+  package:
+    name: deb package + smoke test (ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dpkg-dev nginx git openssl shellcheck
+      - name: shellcheck packaging scripts
+        # The helpers under bin/ have no .sh suffix on purpose (they land in
+        # /usr/lib/<pkg>/), so the glob would miss them; kodimans-ddns is Python
+        # and stays out of shellcheck.
+        run: shellcheck packaging/*.sh packaging/proxmox/*.sh packaging/debian/postinst packaging/debian/prerm packaging/debian/postrm packaging/bin/panel-backup packaging/bin/panel-cert-check
+      - name: build .deb
+        run: ./packaging/build-deb.sh
+      - name: inspect .deb
+        run: |
+          set -euo pipefail
+          deb=$(ls dist/kodimans-panel_*.deb)
+          dpkg-deb --info "$deb"
+          # Manifest and fields go to files first: piping dpkg-deb into
+          # `grep -q` kills its tar with SIGPIPE as soon as grep matches, and
+          # `pipefail` would then fail the step although the .deb is fine.
+          dpkg-deb --contents "$deb" | tee /tmp/contents
+          dpkg-deb --field "$deb" Package Version Architecture Depends | tee /tmp/fields
+          grep -q '^Package: kodimans-panel$' /tmp/fields
+          grep -q ' \./usr/bin/paneld$' /tmp/contents
+          grep -q ' \./usr/lib/systemd/system/paneld.service$' /tmp/contents
+          grep -q ' \./etc/kodimans/panel.toml$' /tmp/contents
+      - name: install package
+        run: sudo dpkg -i dist/kodimans-panel_*.deb
+      - name: verify units
+        run: |
+          systemd-analyze verify /usr/lib/systemd/system/paneld.service
+          systemd-analyze verify /usr/lib/systemd/system/panel-web.service
+          systemd-analyze verify /usr/lib/systemd/system/panel-cert-check.service
+          systemd-analyze verify /usr/lib/systemd/system/panel-cert-check.timer
+          systemd-analyze security --offline=true paneld.service
+          systemd-analyze security --offline=true panel-web.service
+      - name: smoke test
+        run: |
+          sudo systemctl enable --now nginx
+          sudo systemctl restart paneld panel-web
+          sudo ./packaging/smoke-test.sh
+      # The release attaches this .deb, so it is published from here instead of
+      # being rebuilt on a workstation: `cargo build` on macOS yields Mach-O
+      # binaries and dpkg-deb packs them without complaint (the reason
+      # build-deb.sh refuses non-Linux hosts). Deliberately after the smoke
+      # test, so a red run leaves no artifact behind. SHA256SUMS travels with
+      # the package so the checksums in the release notes come from the
+      # artifact itself.
+      - name: checksum the package
+        run: (cd dist && sha256sum kodimans-panel_*.deb | tee SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kodimans-panel-deb
+          path: |
+            dist/kodimans-panel_*.deb
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+      - name: journal on failure
+        if: failure()
+        run: |
+          sudo journalctl -u paneld -u panel-web --no-pager | tail -n 200
+          sudo systemctl status paneld panel-web --no-pager || true
+
+  # The smoke test above covers a fresh install. This job covers what has to
+  # survive afterwards: `apt-get install` of a newer version over the running
+  # panel, and `apt-get purge`, which must remove the panel's own state but
+  # never /var/www or /etc/nginx. The second .deb differs only in its version
+  # string, so cargo reuses the release build of the first one.
+  # The repository that `apt` installs from is a sign-or-nothing thing: an
+  # unsigned Release only looks like a repository. This job builds one with a
+  # throw-away key in a temporary GNUPGHOME and lets apt itself decide -
+  # `apt-get update` has to accept it, a tampered index and a foreign key have
+  # to be refused. The real archive key never leaves the release machine.
+  apt-repo:
+    name: signed apt repository (ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dpkg-dev gnupg shellcheck
+      - name: shellcheck the repository scripts
+        run: shellcheck packaging/apt/*.sh
+      - name: build-repo.sh edge cases
+        run: ./packaging/apt/build-repo-test.sh
+      # new-key.sh is the only thing that creates the archive key, and it runs
+      # once on the release machine - so it is the script most likely to rot.
+      # Checked here: the key is sign-only (no encryption subkey), the exported
+      # key is a real public key, it can sign, and a second run refuses instead
+      # of adding a second key to the same home.
+      - name: archive key script
+        run: |
+          set -euo pipefail
+          home=$(mktemp -d)
+          out=$(mktemp -d)/archive.asc
+          ./packaging/apt/new-key.sh --home "$home" --out "$out"
+          test -s "$out"
+          grep -q 'BEGIN PGP PUBLIC KEY BLOCK' "$out"
+          test "$(gpg --homedir "$home" --with-colons --list-keys | grep -c '^sub:')" -eq 0
+          ! ./packaging/apt/new-key.sh --home "$home" --out "$out"
+          fpr=$(gpg --homedir "$home" --with-colons --list-keys |
+            awk -F: '$1 == "fpr" { print $10; exit }')
+          printf 'panel\n' > /tmp/key-selftest
+          gpg --homedir "$home" --batch --yes --local-user "$fpr" \
+            --armor --detach-sign --output /tmp/key-selftest.asc /tmp/key-selftest
+          gpg --homedir "$home" --batch --verify /tmp/key-selftest.asc /tmp/key-selftest
+      - name: self-test with throw-away packages
+        run: ./packaging/apt/selftest.sh
+      - name: build .deb
+        run: ./packaging/build-deb.sh
+      - name: self-test with the real package
+        run: ./packaging/apt/selftest.sh --deb dist/kodimans-panel_*.deb
+
+  lifecycle:
+    name: upgrade + purge (ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dpkg-dev nginx git openssl
+      - name: build .deb
+        run: ./packaging/build-deb.sh
+      - name: install package
+        run: |
+          set -euo pipefail
+          sudo dpkg -i dist/kodimans-panel_*.deb
+          sudo systemctl enable --now nginx
+          sudo systemctl restart paneld panel-web
+      - name: build the newer .deb for the upgrade
+        id: upgrade
+        run: |
+          set -euo pipefail
+          # `sed -n 1p` reads the whole stream (unlike `head -n1`, which can kill
+          # the writer with SIGPIPE). `+lifecycle.1` sorts above the plain
+          # version for dpkg, so the install is a real upgrade, not a reinstall.
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | sed -n '1p')
+          PKG_VERSION="$version+lifecycle.1" ./packaging/build-deb.sh
+          echo "deb=dist/kodimans-panel_${version}+lifecycle.1_$(dpkg --print-architecture).deb" \
+            >> "$GITHUB_OUTPUT"
+      - name: lifecycle test
+        run: sudo ./packaging/lifecycle-test.sh --upgrade "${{ steps.upgrade.outputs.deb }}"
+      - name: journal on failure
+        if: failure()
+        run: |
+          sudo journalctl -u paneld -u panel-web --no-pager | tail -n 200
+          sudo systemctl status paneld panel-web --no-pager || true
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

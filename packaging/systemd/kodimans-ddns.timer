@@ -1,0 +1,13 @@
+[Unit]
+Description=Keep the panel's DNS name in sync with the current public IPv4
+
+[Timer]
+# A dynamic address can change with any reconnect, so this runs often; the
+# helper is cheap and exits immediately when nothing changed (one API read).
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+WakeSystem=false
+
+[Install]
+WantedBy=timers.target

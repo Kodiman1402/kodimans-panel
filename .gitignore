@@ -1,0 +1,28 @@
+# build output
+/target
+/dist
+
+# local sandbox (dev / local-nginx profile)
+/.sandbox
+
+# editor / OS noise
+.DS_Store
+.idea/
+*.iml
+
+# test artifacts
+*.snap.new
+
+# local secrets — never commit these
+# panel.toml holds acme_email, db paths and the IPC group; README suggests
+# creating it in the repo root for the sandbox, so keep it out of git.
+/panel.toml
+*.local.toml
+.env
+*.key
+*.pem
+# The release tooling reads its passphrase from a file (APT_GPG_PASSPHRASE_FILE),
+# the DDNS helper reads ionos.env/ddns.env - copies of those must never be
+# committed. Checked-in examples keep the *.example suffix, so `*.env` is safe.
+*.pass
+*.env

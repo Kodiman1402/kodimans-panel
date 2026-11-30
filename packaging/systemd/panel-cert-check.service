@@ -1,0 +1,38 @@
+[Unit]
+Description=Check that the panel's reverse-proxy certificate is not about to expire
+Documentation=file:///usr/share/doc/kodimans-panel/INSTALL-UBUNTU.md
+# No After=nginx: "the proxy is down" is a different problem with a different
+# answer, and this check only reads a file.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/kodimans-panel/panel-cert-check
+
+# --- hardening -------------------------------------------------------------
+# Reads one file below /etc and runs openssl: writes nothing, needs no network.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+NoNewPrivileges=yes
+# Same two capabilities as panel-backup: root runs here, but the certificate may
+# belong to another deployment path (certbot keeps its live/ copy 0750 root, a
+# wildcard deployed by a script may be 0640 acme). With an empty set the unit
+# would report "cannot read" for a certificate that is perfectly readable.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

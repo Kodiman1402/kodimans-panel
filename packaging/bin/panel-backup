@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Backup of the panel: UI database, /etc/paneld (certificates), /etc/kodimans
+# (the daemon configuration), the nginx site files and /var/www. Installed as
+# /usr/lib/kodimans-panel/panel-backup and started by
+# panel-backup.timer, which the package deliberately does not enable: where the
+# copies go and how long they stay is an operational decision.
+#
+#   sudo /usr/lib/kodimans-panel/panel-backup
+#   sudo systemctl enable --now panel-backup.timer
+#
+# Overrides (e.g. via `Environment=` in the unit):
+#   PANEL_BACKUP_DIR        default /var/backups/kodimans-panel
+#   PANEL_BACKUP_KEEP_DAYS  default 14
+#   PANEL_DB                default /var/lib/kodimans-panel-web/panel.db
+set -euo pipefail
+# The copies contain the session table and the password hashes: root only.
+umask 077
+
+dest=${PANEL_BACKUP_DIR:-/var/backups/kodimans-panel}
+db=${PANEL_DB:-/var/lib/kodimans-panel-web/panel.db}
+keep_days=${PANEL_BACKUP_KEEP_DAYS:-14}
+stamp=$(date +%Y-%m-%d)
+
+[ -f "$db" ] || {
+  echo "panel-backup: $db is missing — nothing to back up" >&2
+  exit 1
+}
+install -d -m 0700 "$dest"
+
+# A plain `cp` of a live SQLite file grabs a torn WAL; `.backup` takes a
+# consistent snapshot while panel-web keeps writing.
+if command -v sqlite3 >/dev/null 2>&1; then
+  sqlite3 "file:$db?mode=ro" ".backup '$dest/panel-$stamp.db'"
+else
+  # Cloud images often lack the sqlite3 CLI; python3 ships with Ubuntu.
+  python3 - "$db" "$dest/panel-$stamp.db" <<'PY'
+import sqlite3
+import sys
+
+source, target = sys.argv[1], sys.argv[2]
+with sqlite3.connect(f"file:{source}?mode=ro", uri=True) as src:
+    with sqlite3.connect(target) as out:
+        src.backup(out)
+PY
+fi
+chmod 0600 "$dest/panel-$stamp.db"
+
+# /etc/paneld holds the certificates (`ssl/<slug>`); the file paneld actually
+# reads is `/etc/kodimans/panel.toml` (profile, paths, ports, acme_email).
+# Without it a restore brings the database and the sites back but not the
+# settings that said where they live, so both belong in this archive. A
+# directory that does not exist is skipped instead of aborting the run: a dev
+# install may have neither.
+etc_dirs=()
+for dir in paneld kodimans; do
+  if [ -d "/etc/$dir" ]; then
+    etc_dirs+=("$dir")
+  fi
+done
+[ "${#etc_dirs[@]}" -gt 0 ] || {
+  echo "panel-backup: neither /etc/paneld nor /etc/kodimans exists — refusing to write an empty archive" >&2
+  exit 1
+}
+tar -C /etc -czf "$dest/paneld-etc-$stamp.tgz" "${etc_dirs[@]}"
+# paneld renders these from the database, but a restore should not depend on
+# that: the hand-written UI vhost lives here too.
+tar -C /etc -czf "$dest/nginx-sites-$stamp.tgz" nginx/sites-available
+# releases/ stays in the archive — without them a restore cannot roll back.
+tar -C /var/www -czf "$dest/www-$stamp.tgz" . 2>/dev/null || true
+
+find "$dest" -maxdepth 1 -type f -name '*.db' -mtime "+$keep_days" -delete
+find "$dest" -maxdepth 1 -type f -name '*.tgz' -mtime "+$keep_days" -delete
+
+printf 'panel-backup: %s in %s (keeping %s days)\n' \
+  "$(du -sh "$dest" | cut -f1)" "$dest" "$keep_days"
+find "$dest" -maxdepth 1 -type f -printf '%f\n' | sort | tail -6

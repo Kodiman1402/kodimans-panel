@@ -1,0 +1,40 @@
+[package]
+name = "panel-cli"
+description = "Administrative CLI for Kodimans Server Panel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "panelctl"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+# Password hashing for `account password`: same crate and defaults as
+# panel-web's login, and the PHC string it writes carries the parameters, so the
+# UI can verify a hash written on the shell.
+argon2 = "0.5"
+clap = { workspace = true }
+getrandom = "0.2"
+panel-core = { workspace = true }
+panel-ipc = { workspace = true }
+panel-system = { workspace = true }
+# No echo while typing a password on a terminal.
+rpassword = "7"
+serde_json = { workspace = true }
+# Reads and writes the web database for `account ...`; the same SQLite build the
+# UI uses, so there is no second SQLite in the process tree.
+sqlx = { version = "0.9", default-features = false, features = [
+    "runtime-tokio",
+    "sqlite",
+] }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

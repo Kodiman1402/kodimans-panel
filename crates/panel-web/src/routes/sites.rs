@@ -1,0 +1,624 @@
+//! Site CRUD: the browser side of `Request::SiteApply` / `Request::SiteRemove`.
+//!
+//! Every mutation is a POST with a session-bound CSRF token. The daemon is the
+//! only component that touches nginx; this module records the outcome in the
+//! panel database so that the list can show failures the daemon reported.
+
+use std::net::SocketAddr;
+
+use axum::extract::{ConnectInfo, Extension, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::Form;
+use panel_core::{SiteKind, SiteSpec, Slug};
+use panel_ipc::{LogKind, Request, Response as IpcResponse, DEFAULT_LOG_LINES, MAX_LOG_LINES};
+use serde::Deserialize;
+
+use crate::db::{unix_now, NewSite};
+use crate::http::{forbidden, html, internal_error, not_found, redirect};
+use crate::routes::{guard_write, page_for};
+use crate::siteform::SiteDraft;
+use crate::state::{self, AppState, DaemonError, SharedState};
+use crate::view::{self, Flash};
+
+#[derive(Debug, Default, Deserialize)]
+pub struct FlashQuery {
+    pub ok: Option<String>,
+    pub err: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SiteForm {
+    pub csrf: String,
+    pub name: String,
+    pub primary_domain: String,
+    #[serde(default)]
+    pub aliases: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub upstream: String,
+    #[serde(default)]
+    pub preset: String,
+    #[serde(default)]
+    pub tls: String,
+    #[serde(default)]
+    pub php: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CsrfOnly {
+    pub csrf: String,
+}
+
+/// `?which=access|error&lines=100` of the log page.
+#[derive(Debug, Default, Deserialize)]
+pub struct LogsQuery {
+    pub which: Option<String>,
+    pub lines: Option<u32>,
+}
+
+/// Redirect feedback. Only fixed strings are rendered, never query input.
+fn flash(query: &FlashQuery) -> Option<Flash<'static>> {
+    match (query.ok.as_deref(), query.err.as_deref()) {
+        (Some("created"), _) => Some(Flash {
+            ok: true,
+            text: "Site angelegt und der nginx-Vhost ist aktiv.",
+        }),
+        (Some("updated"), _) => Some(Flash {
+            ok: true,
+            text: "Site gespeichert und der nginx-Vhost neu geladen.",
+        }),
+        (Some("deleted"), _) => Some(Flash {
+            ok: true,
+            text: "Site entfernt und der nginx-Vhost gelöscht.",
+        }),
+        (_, Some("remove")) => Some(Flash {
+            ok: false,
+            text:
+                "Der Daemon konnte die Site nicht entfernen. Der letzte Fehler steht in der Liste.",
+        }),
+        _ => None,
+    }
+}
+
+async fn audit(
+    state: &AppState,
+    actor: &str,
+    action: &str,
+    target: &str,
+    detail: Option<&str>,
+    ip: &str,
+) {
+    if let Err(err) = state
+        .db
+        .audit(actor, action, Some(target), detail, Some(ip))
+        .await
+    {
+        tracing::warn!(error = %err, action = action, "cannot write audit entry");
+    }
+}
+
+/// Re-render the form with a message. `target` keeps the form in edit mode, so
+/// a rejected change cannot silently turn into a "new site" attempt.
+fn form_error(
+    state: &AppState,
+    session: &state::Session,
+    target: Option<&Slug>,
+    draft: &SiteDraft,
+    message: &str,
+) -> Response {
+    let csrf = session.csrf(state);
+    let title = if target.is_some() {
+        "Site bearbeiten"
+    } else {
+        "Neue Site"
+    };
+    let page = page_for(state, session, &csrf, title);
+    html(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        view::site_form(&page, &csrf, target.map(Slug::as_str), draft, Some(message)),
+    )
+}
+
+pub async fn list(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(query): Query<FlashQuery>,
+) -> Response {
+    let Some(session) = state::session(&state, &headers).await else {
+        return redirect("/login");
+    };
+
+    let sites = match state.db.list_sites().await {
+        Ok(sites) => sites,
+        Err(err) => return internal_error(&err),
+    };
+    // The daemon's view is optional: a stopped daemon must not break the page.
+    let active = state::diagnose(&state)
+        .await
+        .ok()
+        .map(|report| report.sites);
+
+    let csrf = session.csrf(&state);
+    let page = page_for(&state, &session, &csrf, "Sites");
+    html(
+        StatusCode::OK,
+        view::sites(
+            &page,
+            &sites,
+            active.as_deref(),
+            session.can_write(),
+            flash(&query).as_ref(),
+        ),
+    )
+}
+
+pub async fn new_form(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    let Some(session) = state::session(&state, &headers).await else {
+        return redirect("/login");
+    };
+    if !session.can_write() {
+        return forbidden();
+    }
+
+    let csrf = session.csrf(&state);
+    let page = page_for(&state, &session, &csrf, "Neue Site");
+    html(
+        StatusCode::OK,
+        view::site_form(&page, &csrf, None, &SiteDraft::default(), None),
+    )
+}
+
+/// Row values for the database; pointers borrow from the caller's values.
+fn new_site<'a>(
+    draft: &'a SiteDraft,
+    spec: &'a SiteSpec,
+    domains: &'a [String],
+    docroot: &'a str,
+    upstream: &'a Option<String>,
+    status: &'a str,
+    last_error: Option<&'a str>,
+) -> NewSite<'a> {
+    NewSite {
+        slug: spec.slug.as_str(),
+        name: draft.name.trim(),
+        kind: spec.kind.as_str(),
+        upstream: upstream.as_deref(),
+        preset: spec.preset.as_str(),
+        tls: spec.tls.as_str(),
+        php: spec.php.as_ref().map(|version| version.as_str()),
+        status,
+        docroot,
+        last_error,
+        domains,
+    }
+}
+
+/// The form fields become a draft; create and edit share every step after this.
+impl From<SiteForm> for SiteDraft {
+    fn from(form: SiteForm) -> Self {
+        Self {
+            name: form.name,
+            primary_domain: form.primary_domain,
+            aliases: form.aliases,
+            kind: form.kind,
+            upstream: form.upstream,
+            preset: form.preset,
+            tls: form.tls,
+            php: form.php,
+        }
+    }
+}
+
+pub async fn create(
+    State(state): State<SharedState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Form(form): Form<SiteForm>,
+) -> Response {
+    let (session, ip) = match guard_write(&state, &headers, peer.as_ref(), &form.csrf).await {
+        Ok(guard) => (guard.session, guard.ip),
+        Err(response) => return *response,
+    };
+
+    apply_site(&state, &session, &ip, form.into(), None).await
+}
+
+/// Shared apply path of "create" and "edit".
+///
+/// `target` names the existing site for an edit: its slug becomes the identity
+/// (renaming must not create a second site) and its docroot is kept, because
+/// the deployed files live there. `None` means a new site.
+async fn apply_site(
+    state: &AppState,
+    session: &state::Session,
+    ip: &str,
+    draft: SiteDraft,
+    target: Option<(&Slug, &str)>,
+) -> Response {
+    let editing = target.is_some();
+    let target_slug = target.map(|(slug, _)| slug);
+    let spec = match target {
+        Some((slug, _)) => draft.to_spec_for(slug),
+        None => draft.to_spec(),
+    };
+    let spec = match spec {
+        Ok(spec) => spec,
+        Err(message) => return form_error(state, session, target_slug, &draft, &message),
+    };
+
+    let domains: Vec<String> = spec
+        .all_domains()
+        .map(|domain| domain.as_str().to_string())
+        .collect();
+
+    // A domain belongs to exactly one site; catch the conflict before the
+    // daemon writes anything. The site's own row (e.g. left over from a
+    // rejected attempt) must not count as a conflict.
+    let existing_id = match state.db.site_by_slug(spec.slug.as_str()).await {
+        Ok(site) => site.map(|site| site.id),
+        Err(err) => return internal_error(&err),
+    };
+    match state.db.domains_taken(&domains, existing_id).await {
+        Ok(taken) if !taken.is_empty() => {
+            let message = format!(
+                "Bereits einer anderen Site zugeordnet: {}. Bitte dort zuerst entfernen.",
+                taken.join(", ")
+            );
+            return form_error(state, session, target_slug, &draft, &message);
+        }
+        Ok(_) => {}
+        Err(err) => return internal_error(&err),
+    }
+
+    // An edit keeps the docroot of the row: the releases are already there.
+    let docroot = match target {
+        Some((_, stored)) if !stored.is_empty() => stored.to_string(),
+        _ => state.layout.docroot(&spec.slug).display().to_string(),
+    };
+    let upstream = match &spec.kind {
+        SiteKind::ReverseProxy { upstream } => Some(upstream.to_string()),
+        SiteKind::Static => None,
+    };
+
+    match state::call(state, &Request::SiteApply { spec: spec.clone() }).await {
+        Ok(IpcResponse::SiteApplied(report)) => {
+            let record = new_site(&draft, &spec, &domains, &docroot, &upstream, "active", None);
+            if let Err(err) = state.db.save_site(&record, unix_now()).await {
+                return internal_error(&err);
+            }
+            audit(
+                state,
+                &session.user.username,
+                if editing { "site_update" } else { "site_apply" },
+                spec.slug.as_str(),
+                Some(&format!("domains: {}", domains.join(", "))),
+                ip,
+            )
+            .await;
+            tracing::info!(
+                slug = spec.slug.as_str(),
+                reloaded = report.reloaded,
+                updated = editing,
+                "site applied"
+            );
+            redirect(if editing {
+                "/sites?ok=updated"
+            } else {
+                "/sites?ok=created"
+            })
+        }
+        Ok(other) => {
+            tracing::error!(?other, "unexpected SiteApply response");
+            internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
+        }
+        Err(DaemonError::Remote(error)) => {
+            let detail = format!("{}: {}", error.code, error.message);
+            let record = new_site(
+                &draft,
+                &spec,
+                &domains,
+                &docroot,
+                &upstream,
+                "error",
+                Some(&detail),
+            );
+            if let Err(err) = state.db.save_site(&record, unix_now()).await {
+                tracing::error!(error = %err, "cannot store the failed site");
+            }
+            audit(
+                state,
+                &session.user.username,
+                if editing {
+                    "site_update_failed"
+                } else {
+                    "site_apply_failed"
+                },
+                spec.slug.as_str(),
+                Some(&detail),
+                ip,
+            )
+            .await;
+            form_error(
+                state,
+                session,
+                target_slug,
+                &draft,
+                &format!("Der Daemon hat den Vhost abgelehnt: {detail}"),
+            )
+        }
+        Err(error) if error.is_unavailable() => super::daemon_down(state, session, &error),
+        Err(error) => internal_error(&anyhow::anyhow!(error.message())),
+    }
+}
+
+/// Prefilled form for an existing site.
+pub async fn edit_form(
+    State(state): State<SharedState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(session) = state::session(&state, &headers).await else {
+        return redirect("/login");
+    };
+    let Ok(slug) = Slug::parse(&slug) else {
+        return not_found();
+    };
+
+    let site = match state.db.site_by_slug(slug.as_str()).await {
+        Ok(Some(site)) => site,
+        Ok(None) => return not_found(),
+        Err(err) => return internal_error(&err),
+    };
+    if !session.can_write() {
+        return forbidden();
+    }
+
+    let csrf = session.csrf(&state);
+    let page = page_for(&state, &session, &csrf, "Site bearbeiten");
+    let draft = SiteDraft::from_site(&site);
+    html(
+        StatusCode::OK,
+        view::site_form(&page, &csrf, Some(slug.as_str()), &draft, None),
+    )
+}
+
+/// Read-only log view of one site.
+///
+/// The daemon reads the file: nginx's logs belong to root, so `panel-web` can
+/// not open them, and the panel must not make them readable for the web user
+/// just to show a tail. An unknown slug is a `404`; a site that never received a
+/// request has no log yet, which the page explains instead of failing. Every
+/// role may look — the list already shows docroot and domains, and the log is
+/// the first place an operator looks when a site misbehaves.
+pub async fn logs(
+    State(state): State<SharedState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<LogsQuery>,
+) -> Response {
+    let Some(session) = state::session(&state, &headers).await else {
+        return redirect("/login");
+    };
+    let Ok(slug) = Slug::parse(&slug) else {
+        return not_found();
+    };
+
+    let site = match state.db.site_by_slug(slug.as_str()).await {
+        Ok(Some(site)) => site,
+        Ok(None) => return not_found(),
+        Err(err) => return internal_error(&err),
+    };
+
+    // An unknown `which` falls back to access instead of failing the page.
+    let which = query
+        .which
+        .as_deref()
+        .and_then(LogKind::parse)
+        .unwrap_or(LogKind::Access);
+    let lines = query
+        .lines
+        .unwrap_or(DEFAULT_LOG_LINES)
+        .clamp(1, MAX_LOG_LINES);
+
+    let csrf = session.csrf(&state);
+    let page = page_for(&state, &session, &csrf, "Logs");
+
+    let request = Request::SiteLogs {
+        slug: slug.as_str().to_string(),
+        which,
+        lines,
+    };
+
+    match state::call(&state, &request).await {
+        Ok(IpcResponse::Logs(report)) => html(
+            StatusCode::OK,
+            view::site_logs(&page, &site, &report, lines),
+        ),
+        Ok(other) => {
+            tracing::error!(?other, "unexpected SiteLogs response");
+            internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
+        }
+        Err(DaemonError::Remote(error)) => html(
+            StatusCode::OK,
+            view::site_logs_failed(&page, &site, which, lines, &error.message),
+        ),
+        Err(error) if error.is_unavailable() => super::daemon_down(&state, &session, &error),
+        Err(error) => internal_error(&anyhow::anyhow!(error.message())),
+    }
+}
+
+/// Read-only certificate view of one site.
+///
+/// The chain below `<ssl>/<slug>` is root-only, so the daemon reads it and
+/// sends subject, issuer, validity and SANs. The state (`missing`, `expired`,
+/// `expiring`, `unreadable`, `valid`) is decided by the daemon with the same
+/// 30-day window the renewer uses, so this page cannot disagree with what
+/// `paneld` is doing.
+pub async fn certificate(
+    State(state): State<SharedState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(session) = state::session(&state, &headers).await else {
+        return redirect("/login");
+    };
+    let Ok(slug) = Slug::parse(&slug) else {
+        return not_found();
+    };
+
+    let site = match state.db.site_by_slug(slug.as_str()).await {
+        Ok(Some(site)) => site,
+        Ok(None) => return not_found(),
+        Err(err) => return internal_error(&err),
+    };
+
+    let csrf = session.csrf(&state);
+    let page = page_for(&state, &session, &csrf, "Zertifikat");
+
+    let request = Request::CertificateStatus {
+        slug: slug.as_str().to_string(),
+    };
+
+    match state::call(&state, &request).await {
+        Ok(IpcResponse::Certificate(report)) => html(
+            StatusCode::OK,
+            view::site_certificate(&page, &site, &report),
+        ),
+        Ok(other) => {
+            tracing::error!(?other, "unexpected CertificateStatus response");
+            internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
+        }
+        Err(DaemonError::Remote(error)) => html(
+            StatusCode::OK,
+            view::site_certificate_failed(&page, &site, &error.message),
+        ),
+        Err(error) if error.is_unavailable() => super::daemon_down(&state, &session, &error),
+        Err(error) => internal_error(&anyhow::anyhow!(error.message())),
+    }
+}
+
+/// Rewrites an existing site. An unknown slug is a `404`, never an insert.
+pub async fn update(
+    State(state): State<SharedState>,
+    Path(slug): Path<String>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Form(form): Form<SiteForm>,
+) -> Response {
+    let (session, ip) = match guard_write(&state, &headers, peer.as_ref(), &form.csrf).await {
+        Ok(guard) => (guard.session, guard.ip),
+        Err(response) => return *response,
+    };
+    let Ok(slug) = Slug::parse(&slug) else {
+        return not_found();
+    };
+
+    let site = match state.db.site_by_slug(slug.as_str()).await {
+        Ok(Some(site)) => site,
+        Ok(None) => return not_found(),
+        Err(err) => return internal_error(&err),
+    };
+
+    apply_site(
+        &state,
+        &session,
+        &ip,
+        form.into(),
+        Some((&slug, site.docroot.as_str())),
+    )
+    .await
+}
+
+pub async fn delete_confirm(
+    State(state): State<SharedState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(session) = state::session(&state, &headers).await else {
+        return redirect("/login");
+    };
+    let Ok(slug) = Slug::parse(&slug) else {
+        return not_found();
+    };
+
+    let site = match state.db.site_by_slug(slug.as_str()).await {
+        Ok(Some(site)) => site,
+        Ok(None) => return not_found(),
+        Err(err) => return internal_error(&err),
+    };
+
+    if !session.can_write() {
+        return forbidden();
+    }
+
+    let csrf = session.csrf(&state);
+    let page = page_for(&state, &session, &csrf, "Site löschen");
+    html(StatusCode::OK, view::site_delete(&page, &site, &csrf))
+}
+
+pub async fn destroy(
+    State(state): State<SharedState>,
+    Path(slug): Path<String>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfOnly>,
+) -> Response {
+    let (session, ip) = match guard_write(&state, &headers, peer.as_ref(), &form.csrf).await {
+        Ok(guard) => (guard.session, guard.ip),
+        Err(response) => return *response,
+    };
+    let Ok(slug) = Slug::parse(&slug) else {
+        return not_found();
+    };
+
+    let request = Request::SiteRemove {
+        slug: slug.as_str().to_string(),
+    };
+
+    match state::call(&state, &request).await {
+        Ok(_) => {
+            match state.db.delete_site(slug.as_str()).await {
+                Ok(true) => {}
+                Ok(false) => tracing::warn!(
+                    slug = slug.as_str(),
+                    "daemon removed a site the panel did not know"
+                ),
+                Err(err) => return internal_error(&err),
+            }
+            audit(
+                &state,
+                &session.user.username,
+                "site_remove",
+                slug.as_str(),
+                None,
+                &ip,
+            )
+            .await;
+            redirect("/sites?ok=deleted")
+        }
+        Err(DaemonError::Remote(error)) => {
+            let detail = format!("{}: {}", error.code, error.message);
+            if let Err(err) = state
+                .db
+                .set_site_status(slug.as_str(), "error", Some(&detail), unix_now())
+                .await
+            {
+                tracing::warn!(error = %err, "cannot store the remove error");
+            }
+            audit(
+                &state,
+                &session.user.username,
+                "site_remove_failed",
+                slug.as_str(),
+                Some(&detail),
+                &ip,
+            )
+            .await;
+            redirect("/sites?err=remove")
+        }
+        Err(error) if error.is_unavailable() => super::daemon_down(&state, &session, &error),
+        Err(error) => internal_error(&anyhow::anyhow!(error.message())),
+    }
+}
