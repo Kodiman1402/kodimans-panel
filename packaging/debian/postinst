@@ -19,6 +19,13 @@ case "$1" in
     # ProtectSystem=strict means the parents must exist before it starts.
     install -d -m 0700 -o root -g root /etc/paneld
     install -d -m 0755 -o root -g root /var/www
+    # Cron: paneld writes `/etc/cron.d/kodimans-<slug>` and the job output to
+    # `/var/log/kodimans/<slug>.cron.log`. Both are listed in the unit's
+    # ReadWritePaths, but a path that does not exist yet is easy to miss -
+    # 0.1.14 shipped without this line and every cron save died with
+    # "Read-only file system". `/etc/cron.d` also exists once `cron` is
+    # installed; `install -d` is idempotent for that case.
+    install -d -m 0755 -o root -g root /etc/cron.d /var/log/kodimans
 
     # The UI runs as panelweb: it may read the config, nobody else should.
     if [ -f /etc/kodimans/panel.toml ]; then

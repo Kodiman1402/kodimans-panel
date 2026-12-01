@@ -5,7 +5,7 @@ Priority: optional
 Architecture: @ARCH@
 Installed-Size: @SIZE@
 Depends: nginx, git, openssh-client, openssl, systemd, adduser
-Recommends: ca-certificates, php-fpm
+Recommends: ca-certificates, php-fpm, cron
 Maintainer: Kodiman Himself <Kodiman1402@users.noreply.github.com>
 Description: self-hosted web hosting control panel
  Kodimans Server Panel manages nginx vhosts, TLS certificates (self-signed or

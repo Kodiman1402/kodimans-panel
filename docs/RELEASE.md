@@ -1,9 +1,9 @@
 # Release-Checkliste
 
-Stand: **0.1.14 veröffentlicht** (Tag `v0.1.14`, 1. Dezember 2026); davor
-`v0.1.13` (1. Dezember 2026). Öffentlich wird ein
+Stand: **0.1.15 vorbereitet** (noch nicht veröffentlicht); zuletzt
+veröffentlicht ist `v0.1.14` (1. Dezember 2026). Öffentlich wird ein
 Einzel-Commit des jeweiligen Stands im Repository `Kodiman1402/kodimans-panel`,
-getaggt als `v0.1.14`; die Entwicklungshistorie und das Betriebstagebuch bleiben
+getaggt als `v0.1.15`; die Entwicklungshistorie und das Betriebstagebuch bleiben
 im internen Repository. Das `.deb` liegt im signierten APT-Repository
 (`https://kodiman1402.github.io/kodimans-panel-apt`, Fingerprint
 `84E59B6FC4ABC13A66E6877638D2F1971AF657DF`), das Quell-Tarball samt SHA-256 an
@@ -88,9 +88,15 @@ und Conffile müssen unverändert bleiben), purged anschließend das Paket und
 verlangt, dass `/var/www` und `/etc/nginx` unangetastet sind, die Website weiter
 ausgeliefert wird und ein Reinstall die Site samt Historie wieder aufnimmt:
 
+Er vergleicht die Versionen mit `dpkg --compare-versions` und verweigert
+gleiche Versionen als Reinstall — auf der VM muss also die **0.1.14 schon
+installiert** (und smoke-getestet) sein, wenn 0.1.15 darüberläuft. Der Lauf
+endet nach `purge` und Reinstall mit einer frischen 0.1.15-Installation; dort
+prüft `smoke-test.sh` den neuen Schritt `cron wiring`.
+
 ```bash
-VERSION=0.1.14 ./packaging/build-deb.sh
-sudo ./packaging/lifecycle-test.sh --upgrade dist/kodimans-panel_0.1.14_amd64.deb
+./packaging/build-deb.sh                     # Version kommt aus Cargo.toml
+sudo ./packaging/lifecycle-test.sh --upgrade dist/kodimans-panel_0.1.15_amd64.deb
 ```
 
 Manuell zusätzlich: Setup-Wizard, Site anlegen, Site bearbeiten (Name ändern →
@@ -111,6 +117,13 @@ Und einmal neu starten: `qm reboot <vmid>` auf dem Proxmox-Host, danach
 Damit ist belegt, dass alle Units von selbst `enabled`+`active` zurückkommen und
 die UI auf Port 80 antwortet — der einzige Punkt, den weder CI noch Smoke-Test
 abdecken, weil beide auf einem laufenden System testen.
+
+Zwei Dinge, an denen `verify-vm.sh` hängt, wenn die VM gerade einen
+`lifecycle-test.sh` hinter sich hat: `setup` muss `true` sein (sonst antwortet
+`/login` mit `303` statt `200` — der Einrichtungsassistent ist beim `purge`
+verschwunden), und `panel-backup.timer`/`kodimans-ddns.timer` müssen auch
+*laufen*, nicht nur `enabled` sein: ein früheres `systemctl stop` überlebt eine
+Neuinstallation, und `--require` will `active`, nicht `enabled`.
 
 Für diese Handarbeit auf einer echten VM (statt Container) gibt es
 [`../packaging/proxmox/README.md`](../packaging/proxmox/README.md): `create-vm.sh`
@@ -272,7 +285,7 @@ Verzeichnisliste, die Wurzel der Pages-URL antwortet sonst mit `404`, während
 anlegen, dann Assets hochladen, dann `draft: false` — und `tag_name` in jedem
 `PATCH` mitsetzen, sonst verliert der Eintrag seine Tag-Bindung und heißt
 `untagged-…`. Nach einem Force-Push auf `gh-pages` den Release-Tag nachziehen
-(`git tag -f v0.1.14 <commit> && git push -f origin refs/tags/v0.1.14`).
+(`git tag -f v0.1.15 <commit> && git push -f origin refs/tags/v0.1.15`).
 
 ## 4. Tag und Veröffentlichung
 
@@ -287,8 +300,8 @@ cd ../kodimans-panel-public
 git config user.name "Kodiman Himself"
 git config user.email "Kodiman1402@users.noreply.github.com"
 git add -A
-git commit -m "Kodimans Server Panel 0.1.14"
-git tag -a v0.1.14 -m "Kodimans Server Panel 0.1.14"
+git commit -m "Kodimans Server Panel 0.1.15"
+git tag -a v0.1.15 -m "Kodimans Server Panel 0.1.15"
 git push origin main --tags
 ```
 
@@ -323,6 +336,27 @@ bauen (`git archive` + `cargo build --release --locked`).
 Seit 0.1.13 hängt der CI-Job `tarball` bei jedem `v*`-Tag das Quell-Tarball
 samt `.sha256` an die Release-Seite und legt sie als Draft an, wenn sie noch
 fehlt. Das `.deb` kommt weiter aus dem Workflow-Artefakt `kodimans-panel-deb`.
+
+Der Job legt diesen Draft mit dem **Titel** `v0.1.14` an, nicht mit dem Namen
+des Releases. Wer die Seite gleichzeitig von Hand anlegt, erzeugt zwei Einträge
+am selben Tag — die API lässt das zu, die Oberfläche nicht —, und
+`gh release upload <tag>`/`gh release edit <tag>` treffen nur den ersten
+Treffer: Am 1.12.2026 landeten die Notizen dadurch im CI-Eintrag, während der
+eigene als Draft ohne Assets zurückblieb, und veröffentlicht war der mit
+„Release notes folgen". Richtig ist: erst taggen, den Draft des Jobs abwarten
+(`gh release view v0.1.14`), dann alles **auf die Release-ID** schreiben:
+
+```bash
+gh api repos/<owner>/<repo>/releases --jq '.[] | select(.tag_name=="v0.1.14") | .id'
+gh api -X PATCH repos/<owner>/<repo>/releases/<id> --input release.json   # name, body, tag_name, make_latest
+gh release upload <id> dist/kodimans-panel_0.1.14_amd64.deb dist/SHA256SUMS
+gh api -X PATCH repos/<owner>/<repo>/releases/<id> -f draft=false
+```
+
+`tag_name` gehört in jeden `PATCH`; ohne das Feld heißt der Eintrag danach
+`untagged-…`. Gibt es nach einem versehentlichen zweiten Eintrag zwei Releases
+am Tag, das behalten, das die Assets trägt, und das andere mit
+`gh api -X DELETE …/releases/<id>` entfernen.
 
 Seit 0.1.3 legt der `package`-Job das `.deb` samt `SHA256SUMS` als
 Workflow-Artefakt ab: Actions → Lauf des Commits → Artifacts →

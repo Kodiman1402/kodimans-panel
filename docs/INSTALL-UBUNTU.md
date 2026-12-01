@@ -1103,8 +1103,9 @@ Die Units sind gehärtet (`ProtectSystem=strict`, `NoNewPrivileges`,
 `CapabilityBoundingSet`, `SystemCallFilter=@system-service`) und geben `paneld`
 nur frei, was es braucht: `/etc/nginx`, `/etc/paneld`, `/etc/php`, `/var/www`,
 `/var/lib/paneld`, `/var/lib/nginx`, `/var/log/nginx`, `/run/paneld`, `/etc/ufw`
-(für die Firewall-Seite) und `-/var/backups/kodimans-panel`. Dazu kommen
-`CAP_NET_ADMIN`, `RestrictAddressFamilies=…AF_NETLINK` und
+(für die Firewall-Seite), `/etc/cron.d` und `/var/log/kodimans` (für die
+Cron-Jobs je Site und deren Ausgabe) sowie `-/var/backups/kodimans-panel`. Dazu
+kommen `CAP_NET_ADMIN`, `RestrictAddressFamilies=…AF_NETLINK` und
 `TMPDIR=/run/paneld` — ohne diese drei scheitert `ufw` in der Sandbox, und zwar
 so, dass es nicht nach einem Rechteproblem aussieht (siehe 4.2).
 
@@ -1154,7 +1155,7 @@ sind danach weg, die Websites bleiben. Sind schon fremde Sites aktiv, bricht er
 vor dem ersten Schreibzugriff ab — `--force` gehört nur auf eine Wegwerf-Maschine.
 
 ```bash
-VERSION=0.1.3 ./packaging/build-deb.sh
+PKG_VERSION=0.1.3 ./packaging/build-deb.sh
 sudo ./packaging/lifecycle-test.sh --upgrade dist/kodimans-panel_0.1.3_amd64.deb
 ```
 

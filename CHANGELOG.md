@@ -4,6 +4,46 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionierung nach
 [SemVer](https://semver.org/lang/de/).
 
+## [0.1.15] - 2026-12-01
+
+Zwei Fehler, die erst auf einem echten Host sichtbar wurden: Cron-Jobs ließen
+sich nicht speichern, und eine über die Oberfläche abgeschaltete Firewall ließ
+sich nicht wieder einschalten.
+
+### Behoben
+
+* **Cron-Jobs scheiterten mit „Read-only file system“.** `paneld` schreibt
+  `/etc/cron.d/kodimans-<slug>` und den Job-Output nach
+  `/var/log/kodimans/<slug>.cron.log`; beide Pfade fehlten in `ReadWritePaths`
+  der Unit, und `ProtectSystem=strict` machte sie damit schreibgeschützt. Die
+  Seite selbst sah in Ordnung aus, nur das Speichern antwortete
+  `i/o error on /var/log/kodimans: Read-only file system`. Die Unit nennt beide
+  Verzeichnisse jetzt, `postinst` legt sie an (ein Pfad, der beim Start der
+  Unit fehlt, wäre derselbe Fehler), und `packaging/smoke-test.sh` liest die
+  Liste mit `systemctl show -p ReadWritePaths --value` **aus der laufenden
+  Unit** zurück und prüft, dass die Verzeichnisse existieren — ein Kommentar
+  mit dem Pfad würde ein `grep` sonst befrieden und den Fehler verdecken.
+* **Eine abgeschaltete Firewall ließ sich nicht wieder aktivieren.** `ufw
+  status` druckt bei deaktivierter Firewall keine Regeltabelle; die
+  SSH-Freigabe liegt aber weiter in `/etc/ufw/user.rules`. `set_enabled` fragte
+  nur die Tabelle und verweigerte deshalb das Einschalten mit „keine Regel
+  erlaubt SSH“ — die Firewall war damit über die Oberfläche dauerhaft aus.
+  Jetzt liest `firewall::added_allows_ssh` zusätzlich `ufw show added` (die
+  Kommandos, die die Regeln erzeugt haben) und akzeptiert `allow`/`limit` auf
+  den nackten Port oder `<port>/tcp` ohne Quelle. Profile
+  (`ufw allow OpenSSH`), Regeln mit Quelle und `deny` zählen weiterhin nicht:
+  die erste könnte einen anderen Port freigeben als den konfigurierten, die
+  beiden anderen halten die laufende Verbindung nicht offen.
+
+### Geändert
+
+* `packaging/debian/control.in` empfiehlt jetzt `cron`. Ohne cron(8) werden die
+  Job-Dateien zwar geschrieben, aber nie ausgeführt.
+* `Layout::ensure_dirs` legt `cron_dir` und `cron_logs` mit an (idempotent).
+  Der Paketweg bleibt `postinst`; ein Dev-Lauf und eine Sandbox finden damit
+  denselben Zustand vor, statt beim ersten `CronSave` an einem fehlenden
+  Elternverzeichnis zu scheitern.
+
 ## [0.1.14] - 2026-12-01
 
 ### Hinzugefügt
@@ -900,6 +940,7 @@ Erster Stand, der als Paket auf Ubuntu 24.04 installierbar ist.
 <!-- Vergleichslinks: nur für Versionen, die im öffentlichen Repository einen
      Tag haben. 0.1.0/0.1.1 liegen als .deb im APT-Repository, aber ohne Tag;
      0.1.3 bis 0.1.7 und 0.1.10 bis 0.1.12 waren interne Stände. -->
+[0.1.15]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.1.14...v0.1.15
 [0.1.14]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.1.13...v0.1.14
 [0.1.13]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.1.9...v0.1.13
 [0.1.9]: https://github.com/Kodiman1402/kodimans-panel/releases/tag/v0.1.9

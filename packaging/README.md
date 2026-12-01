@@ -110,7 +110,7 @@ entfernt — `/var/www` und `/etc/nginx` müssen unangetastet bleiben und nginx 
 Website weiter ausliefern.
 
 ```bash
-VERSION=0.1.9 ./packaging/build-deb.sh        # neuere Version bauen
+PKG_VERSION=0.1.9 ./packaging/build-deb.sh        # neuere Version bauen
 sudo ./packaging/lifecycle-test.sh --upgrade dist/kodimans-panel_0.1.9_amd64.deb
 ```
 
@@ -144,7 +144,7 @@ höhere Version tragen — bei gleicher Version wäre es ein Reinstall, den
 `apt-get` verweigert.
 
 In CI läuft das als eigener Job (`lifecycle`): Paket bauen, installieren,
-zweites Paket mit `VERSION=<version>+lifecycle.1` bauen, Skript fahren.
+zweites Paket mit `PKG_VERSION=<version>+lifecycle.1` bauen, Skript fahren.
 
 ## Test-VM auf Proxmox VE
 

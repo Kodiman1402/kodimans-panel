@@ -78,6 +78,23 @@ for needle in \
 done
 printf '  netlink, CAP_NET_ADMIN, /etc/ufw, TMPDIR and /run/mysqld are wired\n'
 
+# `/etc/cron.d` and `/var/log/kodimans` are where a site's jobs and their output
+# live. `ProtectSystem=strict` makes both read-only unless the running unit
+# lists them; 0.1.14 missed that and every cron save failed with "i/o error on
+# /var/log/kodimans: Read-only file system" while the page itself looked fine.
+# The list is read back from systemd, not grepped from the unit file: a comment
+# mentioning the path would satisfy grep and hide the bug.
+step "cron wiring"
+paths=$(systemctl show -p ReadWritePaths --value paneld.service)
+for dir in /etc/cron.d /var/log/kodimans; do
+  case " $paths " in
+    *" $dir "*) ;;
+    *) fail "paneld.service does not list $dir in ReadWritePaths — every cron save would fail" ;;
+  esac
+  [ -d "$dir" ] || fail "$dir is missing — postinst has to create it before the unit starts"
+done
+printf '  /etc/cron.d and /var/log/kodimans are writable for paneld\n'
+
 step "permissions"
 for path in /run/paneld/paneld.sock /run/paneld/ipc.token; do
   wait_for "$path" || fail "$path does not exist after 30s (paneld did not start)"

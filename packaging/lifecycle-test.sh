@@ -30,7 +30,7 @@ usage() {
   cat <<'EOF'
 usage: sudo ./packaging/lifecycle-test.sh --upgrade <newer .deb> [--force]
 
-  --upgrade FILE  newer kodimans-panel .deb (VERSION=x.y.z ./packaging/build-deb.sh)
+  --upgrade FILE  newer kodimans-panel .deb (PKG_VERSION=x.y.z ./packaging/build-deb.sh)
   --force         run even if the panel already has other sites (the test purges the database)
 EOF
 }
@@ -191,7 +191,7 @@ arch=$(dpkg-deb --field "$upgrade" Architecture)
 # The same version would be a reinstall, not an upgrade, and `apt-get` refuses
 # it anyway - the swap over the old installation is what this test is about.
 dpkg --compare-versions "$target" gt "$installed" \
-  || fail "$upgrade is $target, $installed is installed - build the newer one with VERSION=<newer than $installed>"
+  || fail "$upgrade is $target, $installed is installed - build the newer one with PKG_VERSION=<newer than $installed>"
 printf '  installed %s -> %s (%s)\n' "$installed" "$target" "$arch"
 for unit in nginx paneld panel-web; do
   systemctl is-active --quiet "$unit" \
@@ -252,9 +252,9 @@ healthz_json=$(healthz)
 setup_before=$(json_bool "$healthz_json" setup)
 sites_before=$(json_num "$healthz_json" sites)
 # `/healthz` reports `panel_system::VERSION`, i.e. the version compiled in from
-# Cargo.toml. `VERSION=` only changes the deb metadata (and the unit templates),
-# so a repo-only rebuild such as 0.1.0 -> 0.1.0+lifecycle.1 still says 0.1.0.
-# Accept both spellings instead of demanding the package version.
+# Cargo.toml. `PKG_VERSION=` only changes the deb metadata (and the unit
+# templates), so a repo-only rebuild such as 0.1.0 -> 0.1.0+lifecycle.1 still
+# says 0.1.0. Accept both spellings instead of demanding the package version.
 binary_version=${target%%[+-]*}
 paneld_pid_before=$(systemctl show -p MainPID --value paneld)
 printf '  releases %s\n' "$releases_before"

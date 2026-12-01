@@ -248,11 +248,15 @@ impl Layout {
             std::fs::create_dir_all(dir)?;
         }
 
-        // A sandbox owns its cron directory; `/etc/cron.d` and `/var/log/kodimans`
-        // belong to the package, which creates them in `postinst`.
-        if self.profile != ProfileKind::Production {
-            std::fs::create_dir_all(&self.cron_dir)?;
-        }
+        // `/etc/cron.d` and `/var/log/kodimans` belong to the package: `postinst`
+        // creates them and the unit lists them in `ReadWritePaths`, because
+        // `ProtectSystem=strict` would otherwise turn a cron save into
+        // "Read-only file system". Creating them here as well is idempotent,
+        // keeps a dev run and a sandbox working, and turns a path the package
+        // forgot into a startup error naming it — instead of a save that fails
+        // on a page that still looks fine.
+        std::fs::create_dir_all(&self.cron_dir)?;
+        std::fs::create_dir_all(&self.cron_logs)?;
 
         for temp in ["client_body", "proxy", "fastcgi", "uwsgi", "scgi"] {
             std::fs::create_dir_all(self.tmp.join(temp))?;
@@ -387,6 +391,11 @@ mod tests {
         assert!(layout.sites_available.is_dir());
         assert!(layout.sites_enabled.is_dir());
         assert!(layout.tmp.join("client_body").is_dir());
+        // `ProtectSystem=strict` lets paneld write below these paths but not
+        // create the directory itself, so a missing one is an `ENOENT` on the
+        // first cron save. A sandbox keeps both below `root`.
+        assert!(layout.cron_dir.is_dir());
+        assert!(layout.cron_logs.is_dir());
         assert_eq!(
             std::fs::metadata(&layout.ssl).unwrap().mode() & 0o777,
             0o700

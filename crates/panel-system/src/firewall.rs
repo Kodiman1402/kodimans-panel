@@ -10,7 +10,9 @@
 //! * **The UI cannot lock the operator out.** Activating the firewall is
 //!   refused while no rule allows the SSH port, and the last rule that allows
 //!   it cannot be removed while the firewall is active. Both checks look at the
-//!   live `ufw` state, not at what the form claims.
+//!   live `ufw` state, not at what the form claims — including the rules a
+//!   disabled firewall stops printing in `ufw status` but still keeps, which
+//!   [`added_allows_ssh`] reads back from `ufw show added`.
 //!
 //! Rules the panel cannot express — application profiles like `OpenSSH`,
 //! port lists like `80,443/tcp`, forwarding rules — are reported separately as
@@ -345,11 +347,42 @@ pub fn remove(runner: &dyn Runner, rule: &Rule, ssh_port: u16) -> Result<()> {
     Ok(())
 }
 
+/// Does `ufw show added` list a rule that opens `ssh_port` for every source?
+///
+/// `ufw status` prints no rule table while the firewall is disabled, so a host
+/// that was switched off from this page still keeps its allow rules in
+/// `/etc/ufw/user.rules` — invisible to [`parse_status`]. `ufw show added`
+/// prints the commands that created those rules (`ufw allow 22/tcp`), which is
+/// why this parses arguments instead of a table.
+///
+/// Only rules without a source count: `ufw allow from 10.0.0.0/8 to any port
+/// 22` does not keep the operator's own connection alive. Application profiles
+/// (`ufw allow OpenSSH`) are not resolved either — the panel always writes port
+/// rules, and guessing a profile's ports could enable the firewall over a
+/// closed port.
+pub fn added_allows_ssh(output: &str, ssh_port: u16) -> bool {
+    let bare = ssh_port.to_string();
+    let tcp = format!("{ssh_port}/tcp");
+
+    output.lines().any(|line| {
+        let Some(rest) = line.trim().strip_prefix("ufw ") else {
+            return false;
+        };
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        if words.len() != 2 || !matches!(words[0], "allow" | "limit") {
+            return false;
+        }
+        words[1] == tcp || words[1] == bare
+    })
+}
+
 /// Activate or deactivate the firewall.
 ///
-/// Activating is refused while no reported rule opens the SSH port: ufw would
-/// then drop the connection this very request came over, and the operator
-/// could not undo it from the panel.
+/// Activating is refused while no rule opens the SSH port: ufw would then drop
+/// the connection this very request came over, and the operator could not undo
+/// it from the panel. A disabled firewall prints no rules at all, so the check
+/// falls back to `ufw show added` — and a failing call there counts as "no
+/// rule", which refuses instead of guessing.
 pub fn set_enabled(runner: &dyn Runner, enabled: bool, ssh_port: u16) -> Result<()> {
     let status = read(runner)?;
     if !status.available {
@@ -362,11 +395,18 @@ pub fn set_enabled(runner: &dyn Runner, enabled: bool, ssh_port: u16) -> Result<
     }
 
     if enabled && !status.ssh_allowed(ssh_port) {
-        return Err(SystemError::Invalid(format!(
-            "Die Firewall lässt sich nicht aktivieren, solange keine Regel SSH (Port {ssh_port}) \
-             erlaubt — die laufende Verbindung würde sofort abbrechen. \
-             Erlaube zuerst Port {ssh_port}/tcp."
-        )));
+        // A disabled firewall has no rule table in `ufw status`, so its allow
+        // rules are invisible even though ufw still holds them. Ask
+        // `ufw show added` before refusing: without that, a firewall switched
+        // off from this page could never be switched on again.
+        let added = runner.run(&["show", "added"]).unwrap_or_default();
+        if !added_allows_ssh(&added, ssh_port) {
+            return Err(SystemError::Invalid(format!(
+                "Die Firewall lässt sich nicht aktivieren, solange keine Regel SSH (Port {ssh_port}) \
+                 erlaubt — die laufende Verbindung würde sofort abbrechen. \
+                 Erlaube zuerst Port {ssh_port}/tcp."
+            )));
+        }
     }
 
     if enabled {
@@ -636,6 +676,8 @@ mod tests {
     struct FakeUfw {
         installed: bool,
         output: String,
+        /// Answer for `ufw show added`; `None` repeats [`Self::output`].
+        added: Option<String>,
         failure: Option<String>,
         calls: Mutex<Vec<Vec<String>>>,
     }
@@ -645,8 +687,18 @@ mod tests {
             Self {
                 installed: true,
                 output: output.to_string(),
+                added: None,
                 failure: None,
                 calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// A firewall whose `ufw status` says nothing about the rules but whose
+        /// `ufw show added` still lists them — the state after `ufw disable`.
+        fn with_added(output: &str, added: &str) -> Self {
+            Self {
+                added: Some(added.to_string()),
+                ..Self::new(output)
             }
         }
 
@@ -673,9 +725,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(args.iter().map(|arg| arg.to_string()).collect());
-            match &self.failure {
-                Some(message) => Err(SystemError::Other(message.clone())),
-                None => Ok(self.output.clone()),
+            if let Some(message) = &self.failure {
+                return Err(SystemError::Other(message.clone()));
+            }
+            match (args, &self.added) {
+                (["show", "added"], Some(added)) => Ok(added.clone()),
+                _ => Ok(self.output.clone()),
             }
         }
 
@@ -955,6 +1010,68 @@ To                         Action      From
 
         set_enabled(&runner, true, 22).unwrap();
         assert_eq!(runner.calls()[1], vec!["--force", "enable"]);
+    }
+
+    /// `ufw show added` prints the commands that created the rules, not a
+    /// table — the only source while the firewall is disabled.
+    const SHOW_ADDED: &str = "\
+Added user rules (see 'ufw status' for running firewall):
+ufw allow 22/tcp
+ufw allow 80/tcp
+";
+
+    #[test]
+    fn a_firewall_switched_off_here_can_be_switched_on_again() {
+        // `ufw status` prints no table while it is disabled; the rules live on
+        // in `/etc/ufw/user.rules` and only `ufw show added` still shows them.
+        // Without reading it, a firewall disabled from this page could never be
+        // enabled again.
+        let runner = FakeUfw::with_added("Status: inactive\n", SHOW_ADDED);
+
+        set_enabled(&runner, true, 22).unwrap();
+        assert_eq!(runner.calls()[1], vec!["show", "added"]);
+        assert_eq!(runner.calls()[2], vec!["--force", "enable"]);
+    }
+
+    #[test]
+    fn show_added_does_not_excuse_a_closed_ssh_port() {
+        // No SSH rule, only another port that merely contains "22".
+        let runner = FakeUfw::with_added(
+            "Status: inactive\n",
+            "Added user rules (see 'ufw status' for running firewall):\nufw allow 2222/tcp\n",
+        );
+
+        let err = set_enabled(&runner, true, 22).unwrap_err();
+        assert!(matches!(err, SystemError::Invalid(_)));
+        assert!(
+            runner.calls().iter().all(|call| call[0] != "--force"),
+            "ufw must not have been enabled"
+        );
+    }
+
+    #[test]
+    fn show_added_counts_only_unscoped_port_rules() {
+        // A deny, a source-restricted rule, a profile and the wrong protocol do
+        // not keep the operator's own connection alive.
+        let restricted = "\
+ufw deny 22/tcp
+ufw allow from 203.0.113.0/24 to any port 22 proto tcp
+ufw allow OpenSSH
+ufw allow 22/udp
+";
+        assert!(!added_allows_ssh(restricted, 22));
+        // Both spellings ufw writes for `allow 22/tcp` and `allow 22`.
+        assert!(added_allows_ssh("ufw allow 22/tcp\n", 22));
+        assert!(added_allows_ssh("ufw allow 22\n", 22));
+        // `limit` is an allow with logging.
+        assert!(added_allows_ssh("ufw limit 22/tcp\n", 22));
+        // The configured SSH port counts, not the default.
+        assert!(added_allows_ssh("ufw allow 2222/tcp\n", 2222));
+        // The header of `ufw show added` is not a rule.
+        assert!(!added_allows_ssh(
+            "Added user rules (see 'ufw status' for running firewall):\n",
+            22
+        ));
     }
 
     #[test]
