@@ -21,7 +21,7 @@ use axum::response::Response;
 use axum::Form;
 use panel_core::Slug;
 use panel_ipc::{GitReport, Request, Response as IpcResponse};
-use panel_system::{GitAuth, GitSource};
+use panel_system::{GitAuth, GitSource, SshKey};
 use serde::Deserialize;
 
 use crate::auth;
@@ -93,6 +93,23 @@ fn credential_for(site: &Site, form: &GitForm) -> Result<Option<GitAuth>, String
             }),
         None => Ok(None),
     }
+}
+
+/// The deploy key for a URL, when it is an `ssh://` source.
+///
+/// Everything is checked before a `git` process starts — SSH enabled, key
+/// present and `0600`, host pinned — so the form shows "no key yet" instead of
+/// an SSH error that means nothing to the operator.
+fn ssh_key_for(state: &AppState, site: &Site, url: &str) -> Result<Option<SshKey>, String> {
+    if !url.trim().starts_with("ssh://") {
+        return Ok(None);
+    }
+    let slug = Slug::parse(&site.slug).map_err(|err| err.to_string())?;
+    state
+        .config
+        .git_ssh(&state.layout, &slug)
+        .map(Some)
+        .map_err(|err| err.to_string())
 }
 
 /// Re-render the deploy page with a message, so a broken form loses nothing.
@@ -195,7 +212,25 @@ pub async fn save(
         }
     };
 
-    let source = match GitSource::with_auth(&form.url, &form.branch, auth) {
+    let ssh = match ssh_key_for(&state, &site, &form.url) {
+        Ok(ssh) => ssh,
+        Err(message) => {
+            let flash = Flash {
+                ok: false,
+                text: &message,
+            };
+            return render(
+                &state,
+                &session,
+                &site,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Some(&flash),
+            )
+            .await;
+        }
+    };
+
+    let source = match GitSource::with_credentials(&form.url, &form.branch, auth, ssh) {
         Ok(source) => source,
         Err(err) => {
             let message = format!("{err}");
@@ -267,6 +302,8 @@ pub async fn save(
             source.branch(),
             if source.auth().is_some() {
                 " · mit Zugangstoken"
+            } else if source.ssh().is_some() {
+                " · mit Deploy-Key"
             } else {
                 ""
             }
@@ -507,16 +544,32 @@ pub async fn webhook(
         }
         None => None,
     };
-    let source =
-        match GitSource::with_auth(url, site.git_branch.as_deref().unwrap_or_default(), auth) {
-            Ok(source) => source,
-            Err(err) => {
-                return plain(
-                    StatusCode::CONFLICT,
-                    &format!("Die gespeicherte Git-Quelle ist ungültig: {err}\n"),
-                )
-            }
-        };
+    let ssh = match ssh_key_for(&state, &site, url) {
+        Ok(ssh) => ssh,
+        Err(message) => {
+            return plain(
+                StatusCode::CONFLICT,
+                &format!(
+                    "Der SSH-Deploy ist nicht einsatzbereit: {message}\n\
+                     Auf der Deploy-Seite steht, welcher Schritt fehlt.\n"
+                ),
+            )
+        }
+    };
+    let source = match GitSource::with_credentials(
+        url,
+        site.git_branch.as_deref().unwrap_or_default(),
+        auth,
+        ssh,
+    ) {
+        Ok(source) => source,
+        Err(err) => {
+            return plain(
+                StatusCode::CONFLICT,
+                &format!("Die gespeicherte Git-Quelle ist ungültig: {err}\n"),
+            )
+        }
+    };
 
     // A configured secret is a second credential: the token in the path ends up
     // in proxy logs and `Referer` headers, the signature does not.

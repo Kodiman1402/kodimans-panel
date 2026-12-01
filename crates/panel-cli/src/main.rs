@@ -12,6 +12,7 @@ use panel_ipc::{
 use panel_system::{Config, NginxInstaller};
 
 mod accounts;
+mod gitkeys;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -82,6 +83,11 @@ enum Command {
         #[command(subcommand)]
         action: ReleaseAction,
     },
+    /// Prepare `ssh://` deploys: deploy keys and pinned host keys
+    Git {
+        #[command(subcommand)]
+        action: GitAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -148,7 +154,7 @@ enum DeployAction {
     Git {
         /// Site slug, e.g. demo
         slug: String,
-        /// Repository URL (https:// or file://)
+        /// Repository URL (https://, file:// or ssh://)
         #[arg(long)]
         repo: String,
         /// Branch to deploy (empty means main)
@@ -165,6 +171,37 @@ enum DeployAction {
         #[arg(long, default_value = "")]
         token_user: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum GitAction {
+    /// Create the site's ed25519 deploy key and print the public half
+    ///
+    /// Paste the output into the repository as a deploy key (read-only is
+    /// enough). The private half stays in `<root>/git/keys/<slug>` with mode
+    /// 0600; it is never shown and never leaves the server.
+    Key {
+        /// Site slug, e.g. demo
+        slug: String,
+        /// Replace an existing key (the forge must then get the new one)
+        #[arg(long)]
+        force: bool,
+    },
+    /// Pin a host key: scan `host`, show the fingerprints, then write them
+    /// into `<root>/git/known_hosts`
+    ///
+    /// The host has to be listed in `git_ssh_allowed_hosts` first. Deploys use
+    /// `StrictHostKeyChecking=yes` against exactly this file, so an unknown
+    /// host is refused instead of trusted on first use.
+    Trust {
+        /// Host or host:port, e.g. github.com
+        host: String,
+        /// Do not ask for confirmation (for scripts)
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Show the allowlist, the pinned host keys and the deploy keys
+    Show,
 }
 
 #[derive(Debug, Subcommand)]
@@ -225,6 +262,11 @@ fn main() -> Result<()> {
         Command::Account { action } => runtime()?.block_on(account(config, action)),
         Command::Deploy { action } => runtime()?.block_on(deploy(config, action)),
         Command::Release { action } => runtime()?.block_on(release(config, action)),
+        Command::Git { action } => match action {
+            GitAction::Key { slug, force } => gitkeys::key(&config, &slug, force),
+            GitAction::Trust { host, yes } => gitkeys::trust(&config, &host, yes),
+            GitAction::Show => gitkeys::show(&config),
+        },
     }
 }
 

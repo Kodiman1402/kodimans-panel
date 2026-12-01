@@ -3945,6 +3945,71 @@ async fn a_bad_git_form_is_refused_before_the_daemon_is_called() {
 }
 
 #[tokio::test]
+async fn ssh_sources_are_refused_while_ssh_is_off() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+    with_site(&state, "demo", "static").await;
+
+    let body = git_body(
+        &csrf,
+        "ssh://git@example.com/owner/repo.git",
+        "main",
+        "pull",
+    );
+    let response = send(
+        &app,
+        post_form("/sites/demo/deploy/git", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+    assert!(html.contains("ssh deploys are not enabled"), "{html}");
+    assert!(html.contains("git_ssh_allowed_hosts"), "{html}");
+
+    // Refused before anything was stored or pulled.
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    assert_eq!(site.git_url, None);
+    assert!(site.hook_token.is_none());
+}
+
+#[tokio::test]
+async fn ssh_sources_need_a_pinned_host_key_before_the_key_is_read() {
+    let (_dir, mut state) = state_with_token(Some(TOKEN.to_string())).await;
+    Arc::get_mut(&mut state)
+        .expect("no other reference yet")
+        .config
+        .git_ssh_allowed_hosts = vec!["example.com".to_string()];
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+    with_site(&state, "demo", "static").await;
+
+    let body = git_body(
+        &csrf,
+        "ssh://git@example.com/owner/repo.git",
+        "main",
+        "pull",
+    );
+    let response = send(
+        &app,
+        post_form("/sites/demo/deploy/git", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+    // The host is allowed, but nothing is pinned — the message names the fix.
+    assert!(html.contains("panelctl git trust"), "{html}");
+    assert!(!html.contains("ssh deploys are not enabled"), "{html}");
+
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    assert_eq!(site.git_url, None);
+}
+
+#[tokio::test]
 async fn git_deploy_failures_are_shown_and_audited() {
     let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
     let recorded = Recorded::default();
@@ -6199,4 +6264,16 @@ async fn a_site_without_a_row_leaves_mariadb_alone() {
     assert!(state.db.site_databases().await.unwrap().is_empty());
 
     daemon.abort();
+}
+
+/// The prune entry is a sentence a person reads: `1 Eintrag älter als 1 Tag`,
+/// not `1 Einträge älter als 1 Tage`.
+#[test]
+fn the_prune_entry_is_grammatical() {
+    use crate::prune_detail;
+
+    assert_eq!(prune_detail(1, 1), "1 Eintrag älter als 1 Tag");
+    assert_eq!(prune_detail(1, 90), "1 Eintrag älter als 90 Tage");
+    assert_eq!(prune_detail(3, 1), "3 Einträge älter als 1 Tag");
+    assert_eq!(prune_detail(3, 90), "3 Einträge älter als 90 Tage");
 }

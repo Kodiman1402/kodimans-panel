@@ -125,14 +125,16 @@ Debian-Paket mit zwei gehärteten systemd-Units und getrennten Benutzern.
   aktiviert und in `deploys` protokolliert. Die Deploy-Seite listet die letzten
   Releases, schaltet sie per Klick wieder aktiv (Rollback) und löscht einzelne
   Releases nach einer Bestätigungsseite — das aktive bleibt geschützt.
-* Git-Deploy pro statischer Site: Repository (`https://` oder `file://`) und
-  Branch in der Deploy-Seite hinterlegen, per Knopf oder Webhook ziehen. Der
-  Daemon klont flach (`--depth 1`), entfernt `.git` und `.gitmodules`, lehnt
-  Symlinks ab und legt ein normales Release an; der Commit steht in der
-  Historie. Private Repositories über ein Zugangstoken (GitHub/GitLab/Gitea,
-  host-scoped als HTTP-Header, write-only gespeichert), Submodules in einer
-  Ebene. Der Webhook (`POST /hooks/git/<slug>/<token>`) ist pro Site
-  tokengeschützt und wird auditiert.
+* Git-Deploy pro statischer Site: Repository (`https://`, `file://` oder
+  `ssh://`) und Branch in der Deploy-Seite hinterlegen, per Knopf oder Webhook
+  ziehen. Der Daemon klont flach (`--depth 1`), entfernt `.git` und
+  `.gitmodules`, lehnt Symlinks ab und legt ein normales Release an; der Commit
+  steht in der Historie. Private Repositories über ein Zugangstoken
+  (GitHub/GitLab/Gitea, host-scoped als HTTP-Header, write-only gespeichert) oder
+  über einen Deploy-Key (`panelctl git key|trust`, Host-Allowlist, gepinnte
+  `known_hosts`); Submodules werden rekursiv Ebene für Ebene geprüft. Der
+  Webhook (`POST /hooks/git/<slug>/<token>`) ist pro Site tokengeschützt und
+  wird auditiert.
 * Drei Profile: `dev`, `local-nginx` (macOS), `production` (Ubuntu 24.04).
 * Debian-Paket für Ubuntu 24.04 (`packaging/`): `paneld`, `panel-web` und
   `panelctl`, zwei gehärtete systemd-Units (`ProtectSystem=strict`,
@@ -438,14 +440,18 @@ ist das bisherige Verhalten):
   erreicht.
 * Git-Deploys laufen als `git`-Kindprozess mit geleertem Environment
   (`env_clear`, `GIT_CONFIG_NOSYSTEM`, `GIT_TERMINAL_PROMPT=0`), erlaubten
-  Protokollen `https`/`file` (`ext::` ist gesperrt), 120-Sekunden-Timeout und
-  flachem Clone. Ein Zugangstoken geht als host-scoped `http.<host>/.extraHeader`
-  über `GIT_CONFIG_*` in die Umgebung des Kindprozesses — nie in die URL, nie in
-  `argv`, und mit `http.followRedirects=false` reicht es auch kein Redirect
-  weiter. Der Worktree wird mit denselben Regeln wie ein Archiv in ein Release
-  kopiert (Symlinks abgelehnt, Größenlimits, `.git` und `.gitmodules` entfernt).
-  Der Webhook ist tokengeschützt, vergleicht in konstanter Zeit und
-  protokolliert jeden Versuch im Audit-Log.
+  Protokollen `https`/`file` (und `ssh` nur mit Deploy-Key; `ext::` ist
+  gesperrt), 120-Sekunden-Timeout und flachem Clone. Ein Zugangstoken geht als
+  host-scoped `http.<host>/.extraHeader` über `GIT_CONFIG_*` in die Umgebung des
+  Kindprozesses — nie in die URL, nie in `argv`, und mit
+  `http.followRedirects=false` reicht es auch kein Redirect weiter. Bei `ssh://`
+  ersetzt `GIT_SSH_COMMAND` die Umgebung von `git` vollständig: nur der Key der
+  Site, nur die gepinnte `known_hosts`, `-F /dev/null` (keine
+  `~/.ssh/config`), `StrictHostKeyChecking=yes`, kein Agent, keine Passphrase.
+  Der Worktree wird mit denselben Regeln wie ein Archiv in ein Release kopiert
+  (Symlinks abgelehnt, Größenlimits, `.git`/`.gitmodules` in jeder
+  Submodul-Ebene entfernt). Der Webhook ist tokengeschützt, vergleicht in
+  konstanter Zeit und protokolliert jeden Versuch im Audit-Log.
 * Die Web-Schicht hält keine privilegierten Rechte: sie spricht nur über den
   Socket mit `paneld`. Passwort-Hashes (Argon2id) und Sessions liegen in
   `panel.db` (`0600`); der Server-Secret für CSRF-Tokens steht in `settings`.
@@ -457,7 +463,7 @@ Details: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 ## Tests
 
 ```bash
-cargo test --workspace          # 503 Tests, inkl. echtem nginx- und php-fpm-Integrationstest
+cargo test --workspace          # 684 Tests, inkl. echtem nginx- und php-fpm-Integrationstest
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```

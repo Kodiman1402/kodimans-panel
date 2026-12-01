@@ -19,3 +19,18 @@ regexes = [
   '''5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843''',
   '''60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54''',
 ]
+
+[[allowlists]]
+description = '''Password placeholders in the panel-web test fixtures: `password: "…".into()` and `assert_eq!(rows[0].password, "…")` assert what a handler stores or redacts. The values are literal placeholders ("testpasswort-platzhalter"), not credentials. Only this test file is exempt.'''
+paths = ['''crates/panel-web/src/tests\.rs$''']
+regexTarget = "line"
+regexes = [
+  '''password: "[^"]+"\.into\(\)''',
+  '''assert_eq!\(rows\[0\]\.password, "[^"]+"\)''',
+]
+
+[[allowlists]]
+description = '''Placeholder in docs/WORKLOG.md: `APT_GPG_KEY=…` shows how the signing key is passed to the build. It is the variable name in an example command, not a key.'''
+paths = ['''docs/WORKLOG\.md$''']
+regexTarget = "line"
+regexes = ['''APT_GPG_KEY=''']

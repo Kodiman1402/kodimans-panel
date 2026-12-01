@@ -123,6 +123,14 @@ pub struct Config {
     /// Releases kept per site after a deploy, active one included. Raising it
     /// keeps more rollback targets; lowering it frees disk on the next deploy.
     pub release_keep: usize,
+    /// Hosts an `ssh://` deploy may talk to, e.g. `github.com` or
+    /// `git.example.com:2222`.
+    ///
+    /// Empty — the default — means SSH deploys are off. The panel never trusts
+    /// a host just because a URL names it: a deploy key in
+    /// `<root>/git/keys/<slug>` plus a pinned `<root>/git/known_hosts` are
+    /// required as well. See [`Config::git_ssh`].
+    pub git_ssh_allowed_hosts: Vec<String>,
 }
 
 /// On-disk representation. Every field is optional so that a minimal
@@ -158,6 +166,7 @@ struct FileConfig {
     database_bin: Option<PathBuf>,
     database_socket: Option<PathBuf>,
     release_keep: Option<usize>,
+    git_ssh_allowed_hosts: Option<Vec<String>>,
 }
 
 impl Config {
@@ -245,6 +254,8 @@ impl Config {
                 _ => None,
             },
             release_keep: crate::deploy::KEEP_RELEASES,
+            // SSH deploys stay off until an admin lists a host.
+            git_ssh_allowed_hosts: Vec::new(),
         })
     }
 
@@ -341,6 +352,9 @@ impl Config {
         }
         if let Some(keep) = file.release_keep {
             config.release_keep = keep;
+        }
+        if let Some(hosts) = file.git_ssh_allowed_hosts {
+            config.git_ssh_allowed_hosts = hosts;
         }
 
         config.validate()?;
@@ -510,7 +524,29 @@ impl Config {
                 "release_keep must be at least 1 (the active release is always kept)".into(),
             ));
         }
+        // A malformed entry would silently never match, so an `ssh://` deploy
+        // to that host would fail with "not allowed" long after the typo.
+        for host in &self.git_ssh_allowed_hosts {
+            if !crate::git::valid_ssh_host(host.trim()) {
+                return Err(SystemError::Config(format!(
+                    "git_ssh_allowed_hosts contains `{host}` — use `host` or `host:port`"
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// Deploy key, pinned `known_hosts` and allowlist for one site.
+    ///
+    /// Fails for every reason that would otherwise turn into a confusing `git`
+    /// error: SSH off, key missing or world-readable, no host pinned yet.
+    pub fn git_ssh(&self, layout: &Layout, slug: &panel_core::Slug) -> Result<crate::git::SshKey> {
+        crate::git::SshKey::new(
+            &layout.git_key(slug),
+            &layout.git_known_hosts(),
+            &self.git_ssh_allowed_hosts,
+        )
+        .map_err(|err| SystemError::Other(err.to_string()))
     }
 
     /// SQLite database of the web UI: explicit `db` or `<root>/panel.db`.
@@ -890,6 +926,56 @@ mod tests {
         let (_dir, path) = write_config("profile = \"production\"\naudit_keep_days = 0\n");
         let err = Config::load(&path).unwrap_err();
         assert!(err.to_string().contains("audit_keep_days"), "got: {err}");
+    }
+
+    #[test]
+    fn ssh_deploys_are_opt_in_and_their_allowlist_is_validated() {
+        // Default: SSH is off, so every `ssh://` URL is refused.
+        for profile in [
+            ProfileKind::Dev,
+            ProfileKind::LocalNginx,
+            ProfileKind::Production,
+        ] {
+            assert!(Config::for_profile(profile)
+                .unwrap()
+                .git_ssh_allowed_hosts
+                .is_empty());
+        }
+
+        let (_dir, path) = write_config(
+            "profile = \"production\"\n\
+             git_ssh_allowed_hosts = [\"github.com\", \"git.example.com:2222\"]\n",
+        );
+        let config = Config::load(&path).unwrap();
+        assert_eq!(
+            config.git_ssh_allowed_hosts,
+            ["github.com", "git.example.com:2222"]
+        );
+        // The key lives below the root and is derived from the slug, so the web
+        // layer and the daemon always agree on the path.
+        let layout = config.layout();
+        let slug = panel_core::Slug::parse("demo").unwrap();
+        assert_eq!(layout.git_key(&slug), config.root.join("git/keys/demo"));
+        assert_eq!(
+            layout.git_key_public(&slug),
+            config.root.join("git/keys/demo.pub")
+        );
+        assert_eq!(
+            layout.git_known_hosts(),
+            config.root.join("git/known_hosts")
+        );
+
+        // A scheme or a path in the entry would never match a URL host.
+        for entry in ["https://github.com", "github.com/repo", "github.com:0"] {
+            let (_dir, path) = write_config(&format!(
+                "profile = \"production\"\ngit_ssh_allowed_hosts = [\"{entry}\"]\n"
+            ));
+            let err = Config::load(&path).unwrap_err();
+            assert!(
+                err.to_string().contains("git_ssh_allowed_hosts"),
+                "entry {entry}: {err}"
+            );
+        }
     }
 
     #[test]

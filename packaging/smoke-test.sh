@@ -37,11 +37,12 @@ wait_for() {
   done
 }
 
-# `git` comes from the cloud-init package list, not from the panel package:
-# name the missing tool here instead of failing halfway through the deploy step.
-for tool in panelctl curl git awk; do
+# `git` and `ssh-keygen` come from the cloud-init/package list, not from the
+# panel package: name a missing tool here instead of failing halfway through
+# the deploy step.
+for tool in panelctl curl git ssh-keygen awk; do
   command -v "$tool" >/dev/null \
-    || fail "$tool is missing — the panel package is not installed or git is absent (apt install git)"
+    || fail "$tool is missing — install the package dependencies first (apt install git openssh-client)"
 done
 
 step "units"
@@ -232,6 +233,13 @@ import sys
 import time
 
 with sqlite3.connect(sys.argv[1]) as conn:
+    # A repeated run on the same VM still holds the old rows of the previous
+    # one, and the count below would then be about both runs. The site is
+    # throw-away, so drop everything older than the cutoff first.
+    conn.execute(
+        "DELETE FROM audit_log WHERE at < ?",
+        (int(time.time()) - 86_400,),
+    )
     conn.execute(
         "INSERT INTO audit_log (at, actor, action, detail) VALUES (?, ?, ?, ?)",
         (int(time.time()) - 90 * 86_400, "smoke-retention", "login_failed", "retention probe"),
@@ -268,7 +276,7 @@ with sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True) as conn:
     print(row[0] if row else "")
 PY
 )
-[ "$detail" = "1 Einträge älter als 1 Tage" ] || fail "unexpected audit_prune entry: '$detail'"
+[ "$detail" = "1 Eintrag älter als 1 Tag" ] || fail "unexpected audit_prune entry: '$detail'"
 printf '  old row pruned, logged as: %s\n' "$detail"
 
 # Restore and reload before the next step, so the rest of the run sees the
@@ -385,6 +393,20 @@ panelctl deploy git "$slug" --repo "file://$repo" --branch main | sed 's/^/  /'
 expect_body git-release-one
 printf '  git release serves /index.html\n'
 rm -rf "$worktree"
+
+# The ssh path: a key per site, mode 0600, and nothing pinned yet (SSH itself
+# stays off in this config). No network involved — `ssh-keyscan` only runs in
+# `panelctl git trust`, which is an operator step, not a smoke test.
+step "ssh deploy key"
+panelctl git key "$slug" | grep -q '^ssh-ed25519 ' \
+  || fail "panelctl git key did not print a public key"
+key=/var/lib/paneld/git/keys/$slug
+[ -f "$key" ] || fail "deploy key $key is missing"
+mode=$(stat -c '%a' "$key")
+[ "$mode" = "600" ] || fail "deploy key mode is $mode, expected 600"
+panelctl git show | grep -q "$slug" || fail "panelctl git show does not list $slug"
+rm -f "$key" "$key.pub"
+printf '  deploy key created with 0600 and no host pinned\n'
 
 nginx -t >/dev/null 2>&1 || fail "nginx -t fails after the site was applied"
 panelctl site remove "$slug" >/dev/null

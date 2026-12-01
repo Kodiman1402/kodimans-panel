@@ -39,7 +39,7 @@ pub use firewall::{
     Rule as FirewallRule, Status as FirewallStatus, UnmanagedRule as FirewallUnmanagedRule,
     DEFAULT_SSH_PORT,
 };
-pub use git::{Checkout, GitAuth, GitSource, GitSourceError};
+pub use git::{Checkout, GitAuth, GitSource, GitSourceError, SshKey};
 pub use layout::Layout;
 pub use logs::{LogTail, MAX_TAIL_BYTES};
 pub use nginx::{ApplyReport, NginxInstaller};

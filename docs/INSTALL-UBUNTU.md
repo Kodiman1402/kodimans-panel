@@ -174,6 +174,7 @@ trust_proxy = true                                # Cookie wird Secure
 # acme_email = "admin@example.com"                # schaltet Let's Encrypt ein
 # audit_keep_days = 90                            # Audit-Log-Retention, sonst unbegrenzt
 # release_keep = 5                                # Releases pro Site (Rollback-Ziele)
+# git_ssh_allowed_hosts = ["github.com"]          # ssh-Deploys (Deploy-Key)
 # notify_mail = "admin@example.com"               # Mail bei Störungen (braucht MTA)
 # notify_webhook = "https://hooks.example.com/x"  # JSON-POST je Ereignis
 notify_min_level = "warning"                      # info | warning | critical
@@ -242,6 +243,11 @@ Wichtig:
 * `release_keep` bestimmt, wie viele Releases pro Site nach einem Deploy
   bleiben (Standard 5, inklusive des aktiven). `0` wird abgelehnt; ein höherer
   Wert kostet Speicher, ein niedrigerer weniger Rollback-Ziele.
+* `git_ssh_allowed_hosts` schaltet `ssh://`-Deploys frei; leer heißt aus. Die
+  Einträge sind `host` oder `host:port` (kein Schema, kein Pfad, kein Wildcard).
+  Erst damit funktionieren `panelctl git key`/`trust`; die drei Schritte stehen
+  in §6. Änderungen greifen nach `systemctl restart paneld panel-web` (beide
+  lesen die Liste beim Start).
 * **PHP (optional):** `sudo apt install php8.3-fpm` (oder eine andere Version).
   Danach im Site-Formular unter „PHP“ die passende Version wählen; der Daemon
   schreibt `/etc/php/8.3/fpm/pool.d/<slug>.conf` und lädt `php8.3-fpm` neu.
@@ -1009,6 +1015,55 @@ rsync -a --delete /var/backups/kodimans-panel/ ziel:/backup/kodimans-panel/
 bleiben, ältere räumt der Daemon beim Deployen auf, einzelne Releases lassen
 sich in der UI löschen (das aktive nicht).
 
+### SSH-Deploys mit einem Deploy-Key
+
+Ein Deploy-Key ersetzt das Zugangstoken, wenn die Forge ihn akzeptiert (GitHub,
+Gitea, GitLab: „Deploy Key“, Lesen genügt). Drei Schritte, alle als root:
+
+1. **Host freigeben.** In `/etc/kodimans/panel.toml`
+   `git_ssh_allowed_hosts = ["github.com"]` eintragen (nur `host` oder
+   `host:port`, kein Schema, kein Pfad), dann
+   `sudo systemctl restart paneld panel-web`. Ohne diesen Eintrag wird jede
+   `ssh://`-URL mit „ssh deploys are not enabled“ abgelehnt.
+2. **Schlüssel erzeugen und hinterlegen.** `sudo panelctl git key demo` legt
+   `/var/lib/paneld/git/keys/demo` an (ed25519, `0600`, ohne Passphrase — ein
+   Webhook kann keine tippen) und gibt den Public Key aus. Diesen bei der Forge
+   als Deploy-Key eintragen. Der private Teil verlässt den Server nie;
+   `--force` ersetzt ihn (dann muss die Forge den neuen bekommen). Ohne `--force`
+   bleibt ein vorhandener Key unangetastet und der Befehl bricht mit einem
+   Hinweis ab; `sudo cat /var/lib/paneld/git/keys/demo.pub` zeigt den Public Key
+   jederzeit erneut.
+3. **Host-Key pinnen.** `sudo panelctl git trust github.com` scannt den Host,
+   zeigt die SHA-256-Fingerprints und schreibt erst nach Bestätigung (oder
+   `--yes`) nach `/var/lib/paneld/git/known_hosts`. Vergleiche die Werte mit
+   denen, die die Forge veröffentlicht — der Prompt ist der einzige Punkt, an
+   dem Vertrauen entsteht. GitHub listet die aktuellen unter
+   <https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints>;
+   für `github.com` lautete der ED25519-Key am 1.12.2026
+   `SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU`. Weicht der Scan davon
+   ab, nicht bestätigen: Entweder hat die Forge rotiert (dann den neuen Wert aus
+   ihrer Doku holen) oder es antwortet jemand anderes.
+
+Danach auf der Deploy-Seite `ssh://git@github.com/owner/repo.git` eintragen.
+`sudo panelctl git show` listet Allowlist, gepinnte Hosts und vorhandene Keys.
+Der schnellste Probelauf ohne Browser ist derselbe Weg von der Kommandozeile:
+
+```bash
+sudo panelctl deploy git demo --repo ssh://git@github.com/owner/repo.git --branch main
+```
+
+Kommt `Permission denied (publickey)`, fehlt der Public Key bei der Forge; kommt
+`Host key verification failed`, fehlt der Pin aus Schritt 3. Beides sind
+Meldungen aus `git`, die der Daemon unverändert durchreicht — der Deploy selbst
+scheitert dabei, ohne das aktive Release anzufassen.
+Fehlt ein Schritt, steht das im Formular (bzw. im Webhook als `409`); es gibt
+keinen stillen Fallback auf den SSH-Agent oder `/root/.ssh`: `-F /dev/null`,
+`GlobalKnownHostsFile=/dev/null` und `StrictHostKeyChecking=yes` schließen
+`~/.ssh/config` und `/etc/ssh` bewusst aus. Deshalb muss nach einem Wechsel des
+Host-Keys (etwa nach einer Neuinstallation der Forge) erneut gepinnt werden —
+`trust` ergänzt die neue Zeile und lässt die alte stehen, damit der Unterschied
+sichtbar bleibt.
+
 **Upgrade**:
 
 ```bash
@@ -1072,8 +1127,12 @@ Bewusst offen:
   kopiert auf dieselbe Maschine, sein Timer ist nicht voreingestellt aktiv, und
   ACME-Fehler stehen nur im Journal.
 * Private Git-Repositories laufen über ein Zugangstoken mit `https://` (Feld auf
-  der Deploy-Seite, write-only). `ssh://`/Deploy-Keys und rekursive Submodules
-  (mehr als eine Ebene) werden noch nicht unterstützt.
+  der Deploy-Seite, write-only) oder über `ssh://` mit einem Deploy-Key je Site
+  (§6). Grenzen des SSH-Wegs: nur das URL-Schema `ssh://` (kein
+  `host:pfad`-Kurzschema), keine Keys mit Passphrase (ein Webhook kann keine
+  tippen), kein SSH-Agent und keine `~/.ssh/config` — der Host-Key wird bewusst
+  einmal von Hand gepinnt. Submodules werden rekursiv ausgecheckt, aber auf fünf
+  Ebenen und 64 Einträge begrenzt.
 
 ## 8. Smoke-Test
 

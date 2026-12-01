@@ -49,6 +49,16 @@ trust_proxy = true
 # keeps more rollback targets; lowering it frees disk on the next deploy.
 # release_keep = 5
 
+# SSH deploys (`ssh://`, e.g. with a deploy key at GitHub/Gitea). Empty — the
+# default — means off: every `ssh://` URL is refused. Only the hosts listed
+# here (`host` or `host:port`) may be used. Per site:
+#   panelctl git key <slug>     # generate the key, paste the public half into the forge
+#   panelctl git trust <host>   # pin the host key after checking the fingerprint
+#   panelctl git show           # allowlist, pinned hosts and keys
+# Deploys then run with `StrictHostKeyChecking=yes` against
+# /var/lib/paneld/git/known_hosts only — never against ~/.ssh or /etc/ssh.
+# git_ssh_allowed_hosts = ["github.com"]
+
 # Out-of-band notifications. Both channels are off until one is set; each topic
 # is announced once when it appears and once when it clears.
 # notify_mail = "admin@example.com"       # needs a sendmail-compatible MTA

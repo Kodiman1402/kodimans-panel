@@ -251,7 +251,8 @@ ist. Kein root, kein systemd-Timer, kein zweiter SQLite-Client: die UI ist die
 einzige Schreiberin von `audit_log`, und ein Löschlauf über einen zweiten Pfad
 hätte ein zweites Schema-Wissen. `Db::audit_prune` ist das einzige `DELETE` auf
 der Tabelle; der Aufrufer schreibt direkt danach einen Eintrag `audit_prune`
-(Akteur `system`, Detail „N Einträge älter als D Tage“). Dieser Eintrag ist
+(Akteur `system`, Detail „N Einträge älter als D Tage“, gebeugt: „1 Eintrag
+älter als 1 Tag“). Dieser Eintrag ist
 neuer als die Grenze und überlebt seinen eigenen Lauf — das Log bleibt der
 Nachweis, dass ein Teil davon entfernt wurde, mit Zahl. Die Seite `/audit` nennt
 die eingestellte Frist neben dem Append-only-Hinweis; `panelctl doctor` und
@@ -491,6 +492,7 @@ auseinanderlaufen.
 | Docroots | `<root>/www/<slug>/current` | `/var/www/<slug>/current` |
 | Zertifikate | `<root>/certs/<slug>` (0700) | `/etc/paneld/ssl/<slug>` |
 | Runtime | `<root>/run` (0700, mit `group` 0750) | `/run/paneld` |
+| SSH-Deploy-Keys | `<root>/git` (0711, `keys/<slug>` 0600, `known_hosts` 0644) | `/var/lib/paneld/git` |
 | DB | `<root>/panel.db` | `/var/lib/paneld/panel.db` (Paket: `db = …` → `/var/lib/kodimans-panel-web/panel.db`) |
 
 `db` in `panel.toml` überschreibt den DB-Pfad für alle drei Binaries
@@ -554,10 +556,13 @@ www/<slug>/releases/<secs>-<nanos>/   # wie beim ZIP-Deploy
    gespeicherte Token, der Knopf „Token löschen“ (`action=drop_token`) ist der
    einzige Weg, es zu entfernen. User und Token werden gemeinsam geschrieben und
    gelöscht, ein leerer User wird zu `NULL` („Standard des Daemons“).
-2. `panel-web` validiert das Formular mit `GitSource::with_auth`
-   (nur `https://` und `file://`, druckbares ASCII, kein führendes `-`,
-   Branch nach `git check-ref-format`-Regeln; ein Token verlangt `https://`,
-   Userinfo in der URL wird abgelehnt). Der Daemon prüft erneut.
+2. `panel-web` validiert das Formular mit `GitSource::with_credentials`
+   (`https://`, `file://` und — nur mit freigegebenem Host und vorhandenem
+   Deploy-Key — `ssh://`, druckbares ASCII, kein führendes `-`, Branch nach
+   `git check-ref-format`-Regeln; ein Token verlangt `https://`, Userinfo in
+   `https://`-URLs wird abgelehnt, `ssh://user:pass@…` ebenso). Der Daemon
+   prüft erneut und baut den `SshKey` aus `git_ssh_allowed_hosts` plus
+   `<root>/git/keys/<slug>`; der Key-Pfad geht **nie** über die IPC-Leitung.
 3. `Request::GitPull { slug, url, branch, token, token_user }`: `token` und
    `token_user` sind optionale Felder (`#[serde(default)]`), damit alte Clients
    und öffentliche Repositories weiter funktionieren; ein Token aus reinem
@@ -572,24 +577,41 @@ www/<slug>/releases/<secs>-<nanos>/   # wie beim ZIP-Deploy
    implementiert, keine neue Crate) plus `http.followRedirects=false` — das
    Token steht nie in der URL und nie in `argv`, und der Host-Scope verhindert,
    dass ein Submodul auf einem anderen Host es mitbekommt. `git rev-parse HEAD`
-   liefert den Commit.
-4. **Submodules** (eine Ebene, `update_submodules`): `parse_gitmodules` liest
-   `path`/`url`, erlaubt nur `https://`, `file://` und relative `./`/`../`-URLs
-   (relativ zum Parent, Auflösung gegen die Parent-URL), erzwingt pro Submodul
-   `submodule.<name>.update=checkout` (ein `update = !command` aus einer
-   fremden `.gitmodules` läuft damit nie) und reicht den Auth-Header nur weiter,
-   wenn der Submodul-Host der Parent-Host ist. Ein verschachteltes
-   `.gitmodules` im Submodul ist ein Fehler. Danach entfernt
-   `strip_git_metadata` `.git` und `.gitmodules` (auch in Submodul-Verzeichnissen),
-   damit weder URLs noch Historie im Docroot landen.
+   liefert den Commit. Bei `ssh://` kommt statt des Headers `ssh`/`ssh`-Protokoll
+   (`protocol.ssh.allow=always`, `GIT_ALLOW_PROTOCOL=https:file:ssh`) und
+   `GIT_SSH_COMMAND` hinzu: `ssh -F /dev/null -i <key> -o StrictHostKeyChecking=yes
+   -o UserKnownHostsFile=<root>/git/known_hosts -o GlobalKnownHostsFile=/dev/null
+   -o BatchMode=yes -o IdentitiesOnly=yes -o PasswordAuthentication=no
+   -o KbdInteractiveAuthentication=no`. `-F /dev/null` und
+   `GlobalKnownHostsFile=/dev/null` sind der Kern: ohne sie könnte ein
+   `ProxyCommand` in der `~/.ssh/config` von root (oder ein fremder Host-Key aus
+   `/etc/ssh`) den Deploy umleiten — `ProtectHome=yes` in der Unit ist die zweite
+   Schranke. Der Key der Site muss regulär und `0600` sein, sonst bricht der
+   Deploy mit einem Hinweis auf `chmod 600` ab; ein Fallback auf Agent oder
+   `~/.ssh` gibt es nicht. `panelctl git key <slug>` erzeugt den Key, `panelctl
+   git trust <host>` pinnt den Host-Key nach Fingerprint-Bestätigung, `panelctl
+   git show` zeigt Allowlist, gepinnte Hosts und Keys.
+4. **Submodules** (rekursiv, Ebene für Ebene, `update_submodules`):
+   `parse_gitmodules` liest `path`/`url`, erlaubt nur `https://`, `file://` und
+   relative `./`/`../`-URLs (relativ zum Parent, Auflösung gegen die Parent-URL);
+   `ssh://` nur, wenn der Deploy selbst einen Key nutzt und der Host auf dessen
+   Allowlist steht (kein Passwort in der URL). Jede Ebene wird einzeln gelesen,
+   validiert und mit `git -C <dir> submodule update --init` (ohne `--recursive`)
+   ausgecheckt, `submodule.<name>.update=checkout` dabei pro Submodul erzwungen —
+   ein `update = !command` aus irgendeiner `.gitmodules` läuft damit nie. Der
+   Auth-Header wird nur auf dem Parent-Host weitergereicht. `MAX_SUBMODULE_DEPTH`
+   (5) und `MAX_SUBMODULES` (64) begrenzen Arbeit und Selbstreferenzen. Danach
+   entfernt `strip_git_metadata` `.git` und `.gitmodules` in jeder Ebene, damit
+   weder URLs noch Historie im Docroot landen.
 5. `Deployer::deploy_tree` kopiert den Worktree in ein frisches Release:
    `symlink_metadata` statt `follow` (Symlinks und Spezialdateien ⇒ Fehler),
    dieselben Limits wie beim Archiv (`max_entries`, `max_unpacked_bytes`),
    `0644`/`0755`, `.git` wird zusätzlich übersprungen. Publish und Prune sind
    identisch zum ZIP-Pfad, ein Fehler entfernt das halbe Release.
 6. `panel-web` schreibt `source = 'git'` plus `commit_sha` in `deploys` und
-   auditiert `site_git_save` (Detail: URL, Branch, „· mit Zugangstoken“ — nie der
-   Wert) / `site_git_pull`; die Historie zeigt den gekürzten Commit (7 Zeichen).
+   auditiert `site_git_save` (Detail: URL, Branch, „· mit Zugangstoken“ oder
+   „· mit Deploy-Key“ — nie der Wert) / `site_git_pull`; die Historie zeigt den
+   gekürzten Commit (7 Zeichen).
 7. **Webhook** `POST /hooks/git/<slug>/<token>` ist die einzige Route ohne
    Session. Der Token im Pfad ist Pflicht, wird per `auth::const_eq` verglichen,
    und ein falscher Token antwortet wie eine unbekannte Site mit 404. Optional
@@ -614,14 +636,16 @@ www/<slug>/releases/<secs>-<nanos>/   # wie beim ZIP-Deploy
    Git-Zugangstoken ist die Ausnahme: es wird nie wieder angezeigt (write-only),
    weil es von der Forge stammt und nicht vom Panel.
 
-**Grenzen:** Submodules nur eine Ebene (kein rekursives Update), keine
-Deploy-Keys/privaten Repositories über `ssh://` (SSH-Agent, `known_hosts` und
-Host-Key-Pinning wären ein eigener Pfad; `https://` mit Token deckt GitHub,
-GitLab und Gitea ab), kein Replay-Schutz (ein abgefangener, signierter Body ist
-innerhalb des Cooldowns höchstens einen weiteren Deploy wert). `file://` ist erlaubt,
-damit lokale Spiegel und Tests funktionieren; wer es nutzt, kann wie beim
-ZIP-Upload beliebige lesbare Dateien veröffentlichen — die Rechte sind also
-nicht größer als beim bestehenden Upload.
+**Grenzen:** Rekursive Submodules sind auf fünf Ebenen und 64 Einträge begrenzt
+(ein tieferer Baum wird abgelehnt, nicht halb ausgeliefert); `ssh://`-URLs
+brauchen einen freigegebenen Host, einen Deploy-Key und einen gepinnten
+Host-Key — ohne diese drei Dinge bleibt das Schema zu. IPv6-Literale in
+`ssh://`-URLs (`ssh://[::1]/…`) werden abgelehnt, weil die Allowlist auf
+`host`/`host:port` ausgelegt ist. Es gibt keinen Replay-Schutz (ein abgefangener,
+signierter Body ist innerhalb des Cooldowns höchstens einen weiteren Deploy
+wert). `file://` ist erlaubt, damit lokale Spiegel und Tests funktionieren; wer
+es nutzt, kann wie beim ZIP-Upload beliebige lesbare Dateien veröffentlichen —
+die Rechte sind also nicht größer als beim bestehenden Upload.
 
 ### Rollback (`ReleaseActivate`)
 
@@ -980,11 +1004,12 @@ Sandbox-Profile bleiben unverändert.
   Selbsttest in CI), und der CI-Job `tarball` hängt bei jedem `v*`-Tag ein
   Quell-Tarball samt SHA-256 an die Release-Seite. Offen ist nur das
   Veröffentlichen unter einer festen Host-Adresse (siehe `docs/RELEASE.md`).
-* **Git-Deploy**: HTTPS mit Token und `file://` sind umgesetzt, Submodule werden
-  eine Ebene tief mit geprüften URLs ausgecheckt. Offen sind `ssh://` mit
-  Deploy-Keys (braucht eine verwaltete `known_hosts`; ohne Host-Key-Prüfung
-  wäre es ein MITM-Pfad) und rekursive Submodule (jede Ebene braucht dieselbe
-  URL-Prüfung wie die erste).
+* **Git-Deploy**: HTTPS mit Token, `file://` und `ssh://` mit Deploy-Key sind
+  umgesetzt — SSH nur mit `git_ssh_allowed_hosts`, einer gepinnten
+  `<root>/git/known_hosts` und einem Key pro Site (`panelctl git key|trust|show`),
+  also ohne TOFU und ohne Fallback auf den SSH-Agent. Submodule werden rekursiv
+  Ebene für Ebene mit derselben URL-Prüfung ausgecheckt (Tiefe 5, 64 Einträge).
+  Offen bleibt nur der Betrieb: Keys müssen bei der Forge hinterlegt werden.
 * **PHP-FPM**: eigener Adapter, eigener Socket pro Site, Presets dann scharf.
 * **Sessions**: serverseitig in `sessions` (nur SHA-256 des Cookies), absolute
   TTL 12 h, Rollenwechsel wirkt sofort; Passwortwechsel und „alle anderen
@@ -1000,13 +1025,14 @@ Sandbox-Profile bleiben unverändert.
   Domain-Konfliktprüfung gegen fremde Sites und `422` mit dem Formular im
   Bearbeiten-Modus, wenn der Daemon ablehnt. Audit-Aktionen: `site_update` /
   `site_update_failed`. Ein unbekannter Slug ist ein `404`, nie ein Insert.
-* **Git-Deploys**: Umgesetzt sind `https://`/`file://` mit Validierung im Daemon,
-  flachem Clone, Symlink-Ablehnung, Webhook-Token, einem optionalen
+* **Git-Deploys**: Umgesetzt sind `https://`/`file://`/`ssh://` mit Validierung im
+  Daemon, flachem Clone, Symlink-Ablehnung, Webhook-Token, einem optionalen
   Signatur-Secret (`X-Hub-Signature-256`, `X-Gitea-Signature`,
   `X-Gitlab-Token`; siehe oben), Zugangstoken für private Repositories
-  (host-scoped HTTP-Header, nie in URL/`argv`, write-only in der UI) und
-  Submodules in einer Ebene (Protokoll-Allowlist, `update=checkout` erzwungen,
-  Auth nur auf dem Parent-Host). Offen bleiben Deploy-Keys/`ssh://`.
+  (host-scoped HTTP-Header, nie in URL/`argv`, write-only in der UI), Deploy-Keys
+  für `ssh://` (Allowlist, gepinnte Host-Keys, `0600` erzwungen) und rekursive
+  Submodules (Protokoll-Allowlist je Ebene, `update=checkout` erzwungen, Auth nur
+  auf dem Parent-Host).
 * **Reload-Semantik**: `nginx -s reload` kehrt zurück, bevor alle Worker
   getauscht sind. Für sofortige Verifikation nach `apply` kurze Retry-Schleife
   im Client (der Integrationstest macht das bereits).

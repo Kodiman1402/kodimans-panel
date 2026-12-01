@@ -14,10 +14,12 @@
 //!   (`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`): not on the command line, where
 //!   `ps` would show it to every other user, and not sent to any other host,
 //!   so a submodule pointing elsewhere never sees it;
-//! * submodules are checked out one level deep, with every URL in `.gitmodules`
-//!   validated against the same allowlist and with `update = checkout` forced
-//!   per submodule — `.gitmodules` may name an `update = !command`, and that
-//!   must never run;
+//! * submodules are checked out level by level, with every URL in every
+//!   `.gitmodules` validated against the same allowlist and with
+//!   `update = checkout` forced per submodule — `.gitmodules` may name an
+//!   `update = !command`, and that must never run. Level by level (instead of
+//!   `--recursive`) is what keeps that guarantee for nested submodules; depth
+//!   and count are capped;
 //! * the branch name is validated instead of passed through (`git` treats a
 //!   leading `-` as an option);
 //! * the child gets a scrubbed environment (`env_clear`), so neither
@@ -70,6 +72,15 @@ pub const DEFAULT_TOKEN_USER: &str = "x-access-token";
 /// repository from making the daemon read an arbitrarily large file.
 pub const MAX_GITMODULES_LEN: u64 = 64 * 1024;
 
+/// How deep submodules may nest (`sub/sub/sub/...`).
+///
+/// Real repositories nest one or two levels. The cap bounds the work a hostile
+/// repository can cause, and it catches a repository that references itself.
+pub const MAX_SUBMODULE_DEPTH: usize = 5;
+
+/// Total number of submodules across all levels.
+pub const MAX_SUBMODULES: usize = 64;
+
 /// Fine-grained validation errors of [`GitSource`] (no filesystem involved).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GitSourceError {
@@ -97,6 +108,22 @@ pub enum GitSourceError {
     TokenChars,
     #[error("the token user name is longer than {MAX_USER_LEN} characters or contains characters that are not allowed")]
     TokenUser,
+    #[error("an ssh:// repository needs a deploy key and an allowed host — no access token")]
+    SshNeedsSshUrl,
+    #[error("ssh deploys are not enabled — set `git_ssh_allowed_hosts` in panel.toml first")]
+    SshNotEnabled,
+    #[error("host `{0}` is not in `git_ssh_allowed_hosts`")]
+    SshHostNotAllowed(String),
+    #[error("ssh:// URLs must not carry a password — use a deploy key")]
+    SshUrlPassword,
+    #[error("deploy key `{0}` is missing or empty")]
+    SshKeyMissing(String),
+    #[error("deploy key `{0}` must not be readable by group or others (chmod 600)")]
+    SshKeyPermissions(String),
+    #[error("`{0}` is missing or empty — run `panelctl git trust <host>` first")]
+    SshKnownHostsMissing(String),
+    #[error("`git_ssh_allowed_hosts` is empty or contains `{0}`")]
+    SshAllowlistInvalid(String),
     #[error("branch name is longer than {MAX_BRANCH_LEN} characters")]
     BranchTooLong,
     #[error("branch name `{0}` is not allowed")]
@@ -206,18 +233,217 @@ fn base64(input: &[u8]) -> String {
     out
 }
 
+/// Single-quote a value for `GIT_SSH_COMMAND`, which git hands to a shell.
+fn shell_quote(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | ':'))
+    {
+        return value.to_string();
+    }
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// A group/world-readable key is refused (Unix only; other platforms have no
+/// mode bits to check).
+#[cfg(unix)]
+fn mode_is_private(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o077 == 0
+}
+
+#[cfg(not(unix))]
+fn mode_is_private(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// `host` or `host:port`, lower-case, no scheme and no path.
+pub fn valid_ssh_host(host: &str) -> bool {
+    let (name, port) = match host.rsplit_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
+    };
+    if name.is_empty() || name.len() > 253 || name.starts_with('-') || name.starts_with('.') {
+        return false;
+    }
+    if !name
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+    {
+        return false;
+    }
+    match port {
+        Some(port) => port.parse::<u16>().is_ok_and(|port| port != 0),
+        None => true,
+    }
+}
+
+/// Host of an `ssh://[user@]host[:port]/path` URL, without the user name.
+fn ssh_host(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("ssh://")?;
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    (!host.is_empty()).then_some(host)
+}
+
+/// `host` and optional port from that authority; `None` for a bracketed IPv6.
+fn ssh_host_port(url: &str) -> Option<(&str, Option<u16>)> {
+    let host = ssh_host(url)?;
+    if host.contains(['[', ']']) {
+        return None;
+    }
+    match host.rsplit_once(':') {
+        Some((name, port)) => {
+            let port = port.parse::<u16>().ok().filter(|port| *port != 0)?;
+            (!name.is_empty()).then_some((name, Some(port)))
+        }
+        None => Some((host, None)),
+    }
+}
+
+/// SSH credentials for one deploy: the site's deploy key, the pinned
+/// `known_hosts` and the hosts the admin allowed.
+///
+/// The daemon never falls back to the SSH agent or `~/.ssh` of the user it runs
+/// as: a deploy uses exactly this key against exactly these hosts, with
+/// `StrictHostKeyChecking=yes` and `UserKnownHostsFile` pointing at the pinned
+/// file. That is what keeps an `ssh://` source from becoming a man-in-the-middle
+/// path — and the allowlist keeps it from becoming a port scanner.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SshKey {
+    key: PathBuf,
+    known_hosts: PathBuf,
+    allowed_hosts: Vec<String>,
+}
+
+/// Paths are not secrets; the key material never enters this type.
+impl std::fmt::Debug for SshKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshKey")
+            .field("key", &self.key)
+            .field("known_hosts", &self.known_hosts)
+            .field("allowed_hosts", &self.allowed_hosts)
+            .finish()
+    }
+}
+
+impl SshKey {
+    /// Check that the key and the pinned host file are usable.
+    ///
+    /// A key readable by group or others is refused instead of silently
+    /// accepted: `ssh` would reject it too, just with a much less helpful
+    /// message. An empty allowlist means SSH is off, which is an error here and
+    /// not "allow everything".
+    pub fn new(
+        key: &Path,
+        known_hosts: &Path,
+        allowed_hosts: &[String],
+    ) -> std::result::Result<Self, GitSourceError> {
+        let allowed: Vec<String> = allowed_hosts
+            .iter()
+            .map(|host| host.trim().to_ascii_lowercase())
+            .filter(|host| !host.is_empty())
+            .collect();
+        if allowed.is_empty() {
+            return Err(GitSourceError::SshNotEnabled);
+        }
+        for host in &allowed {
+            if !valid_ssh_host(host) {
+                return Err(GitSourceError::SshAllowlistInvalid(host.clone()));
+            }
+        }
+
+        let hosts_meta = std::fs::metadata(known_hosts);
+        let hosts_ok = hosts_meta
+            .as_ref()
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0);
+        if !hosts_ok {
+            return Err(GitSourceError::SshKnownHostsMissing(
+                known_hosts.display().to_string(),
+            ));
+        }
+
+        let key_meta = std::fs::metadata(key);
+        let key_ok = key_meta
+            .as_ref()
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0);
+        if !key_ok {
+            return Err(GitSourceError::SshKeyMissing(key.display().to_string()));
+        }
+        if let Ok(meta) = key_meta {
+            if !mode_is_private(&meta) {
+                return Err(GitSourceError::SshKeyPermissions(key.display().to_string()));
+            }
+        }
+
+        Ok(Self {
+            key: key.to_path_buf(),
+            known_hosts: known_hosts.to_path_buf(),
+            allowed_hosts: allowed,
+        })
+    }
+
+    pub fn key(&self) -> &Path {
+        &self.key
+    }
+
+    pub fn known_hosts(&self) -> &Path {
+        &self.known_hosts
+    }
+
+    pub fn allowed_hosts(&self) -> &[String] {
+        &self.allowed_hosts
+    }
+
+    /// Whether `host` (optionally with a port) was allowed by the admin.
+    ///
+    /// A bare host in the list allows every port on it; a `host:port` entry
+    /// allows only that one. Both spellings are compared lower-case.
+    fn allows(&self, host: &str, port: Option<u16>) -> bool {
+        let host = host.to_ascii_lowercase();
+        if self.allowed_hosts.iter().any(|entry| entry == &host) {
+            return true;
+        }
+        match port {
+            Some(port) => self
+                .allowed_hosts
+                .iter()
+                .any(|entry| entry == &format!("{host}:{port}")),
+            None => false,
+        }
+    }
+
+    /// `GIT_SSH_COMMAND` for this key.
+    ///
+    /// `-F /dev/null` is not optional: without it `ssh` would read the root
+    /// user's `~/.ssh/config`, which may contain a `ProxyCommand` — a single
+    /// line there would turn every deploy into arbitrary command execution.
+    fn command(&self) -> String {
+        format!(
+            "ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes \
+             -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null \
+             -o UserKnownHostsFile={hosts} -o ConnectTimeout=15 \
+             -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -i {key}",
+            hosts = shell_quote(&self.known_hosts.display().to_string()),
+            key = shell_quote(&self.key.display().to_string()),
+        )
+    }
+}
+
 /// A repository plus the branch to deploy, with optional credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitSource {
     url: String,
     branch: String,
     auth: Option<GitAuth>,
+    ssh: Option<SshKey>,
 }
 
 impl GitSource {
     /// Validate user input; an empty branch means [`DEFAULT_BRANCH`].
     pub fn new(url: &str, branch: &str) -> std::result::Result<Self, GitSourceError> {
-        Self::with_auth(url, branch, None)
+        Self::with_credentials(url, branch, None, None)
     }
 
     /// Like [`Self::new`], plus credentials for a private repository.
@@ -229,6 +455,20 @@ impl GitSource {
         branch: &str,
         auth: Option<GitAuth>,
     ) -> std::result::Result<Self, GitSourceError> {
+        Self::with_credentials(url, branch, auth, None)
+    }
+
+    /// Like [`Self::with_auth`], plus a deploy key for an `ssh://` repository.
+    ///
+    /// `ssh://` is only accepted together with an [`SshKey`]: the key carries
+    /// the allowlist the host has to be on, and a URL without a pinning key
+    /// would silently use the daemon's ambient SSH setup.
+    pub fn with_credentials(
+        url: &str,
+        branch: &str,
+        auth: Option<GitAuth>,
+        ssh: Option<SshKey>,
+    ) -> std::result::Result<Self, GitSourceError> {
         let url = url.trim();
         let branch = branch.trim();
 
@@ -238,7 +478,8 @@ impl GitSource {
         if url.len() > MAX_URL_LEN {
             return Err(GitSourceError::UrlTooLong);
         }
-        if !(url.starts_with("https://") || url.starts_with("file://")) {
+        let is_ssh = url.starts_with("ssh://");
+        if !(url.starts_with("https://") || url.starts_with("file://") || is_ssh) {
             return Err(GitSourceError::UrlScheme);
         }
         // `--` keeps a leading dash harmless, but a URL with whitespace or
@@ -246,16 +487,50 @@ impl GitSource {
         if url.starts_with('-') || !url.chars().all(|ch| ch.is_ascii_graphic()) {
             return Err(GitSourceError::UrlChars);
         }
-        // `https://user:token@host/...` puts the credential in every log line
-        // and into `ps`; the token field exists exactly to avoid that.
-        if url.starts_with("https://") && authority(url).contains('@') {
-            return Err(GitSourceError::UrlCredentials);
-        }
-        if url.starts_with("https://") && https_host(url).is_none_or(str::is_empty) {
-            return Err(GitSourceError::UrlHost);
-        }
-        if auth.is_some() && !url.starts_with("https://") {
-            return Err(GitSourceError::TokenNeedsHttps);
+
+        if is_ssh {
+            if auth.is_some() {
+                return Err(GitSourceError::SshNeedsSshUrl);
+            }
+            // `ssh://user:pass@host/...` would end up in every log line; a
+            // deploy key is the way to authenticate.
+            if let Some((user, _)) = authority(url).rsplit_once('@') {
+                if user.contains(':') {
+                    return Err(GitSourceError::SshUrlPassword);
+                }
+                let user_ok = !user.is_empty()
+                    && user.len() <= MAX_USER_LEN
+                    && !user.starts_with('-')
+                    && user.chars().all(|ch| ch.is_ascii_graphic() && ch != '@');
+                if !user_ok {
+                    return Err(GitSourceError::TokenUser);
+                }
+            }
+            let Some((host, port)) = ssh_host_port(url) else {
+                return Err(GitSourceError::UrlHost);
+            };
+            let Some(key) = ssh.as_ref() else {
+                return Err(GitSourceError::SshNotEnabled);
+            };
+            // The allowlist is the difference between a deploy and a port scan.
+            if !key.allows(host, port) {
+                return Err(GitSourceError::SshHostNotAllowed(host.to_string()));
+            }
+        } else {
+            // `https://user:token@host/...` puts the credential in every log
+            // line and into `ps`; the token field exists exactly to avoid that.
+            if url.starts_with("https://") && authority(url).contains('@') {
+                return Err(GitSourceError::UrlCredentials);
+            }
+            if url.starts_with("https://") && https_host(url).is_none_or(str::is_empty) {
+                return Err(GitSourceError::UrlHost);
+            }
+            if ssh.is_some() {
+                return Err(GitSourceError::SshNeedsSshUrl);
+            }
+            if auth.is_some() && !url.starts_with("https://") {
+                return Err(GitSourceError::TokenNeedsHttps);
+            }
         }
 
         let branch = if branch.is_empty() {
@@ -274,6 +549,7 @@ impl GitSource {
             url: url.to_string(),
             branch: branch.to_string(),
             auth,
+            ssh,
         })
     }
 
@@ -287,6 +563,11 @@ impl GitSource {
 
     pub fn auth(&self) -> Option<&GitAuth> {
         self.auth.as_ref()
+    }
+
+    /// Deploy key and allowlist for an `ssh://` source.
+    pub fn ssh(&self) -> Option<&SshKey> {
+        self.ssh.as_ref()
     }
 
     /// Host (with port, if any) of an `https://` URL, used to scope the
@@ -350,48 +631,7 @@ pub fn checkout(source: &GitSource, dest: &Path) -> Result<Checkout> {
         )));
     }
 
-    let mut clone = git_command(dest);
-    clone
-        .args(["-c", "protocol.allow=never"])
-        .args(["-c", "protocol.https.allow=always"])
-        .args(["-c", "protocol.file.allow=always"])
-        .args(["-c", "protocol.ext.allow=never"])
-        .args([
-            "clone",
-            "--quiet",
-            "--depth",
-            "1",
-            "--single-branch",
-            "--no-tags",
-            "--branch",
-            source.branch(),
-            "--",
-        ])
-        .arg(source.url())
-        .arg(dest);
-
-    // A private repository needs a credential. It goes into git's environment
-    // as a host-scoped header instead of the command line, where `ps` would
-    // show it to every local user. The URL scope is what keeps submodules on
-    // other hosts from receiving it.
-    if let Some(auth) = source.auth() {
-        let Some(host) = source.host() else {
-            return Err(SystemError::Other(
-                "an access token needs an https:// host".to_string(),
-            ));
-        };
-        clone
-            .env("GIT_CONFIG_COUNT", "1")
-            .env(
-                "GIT_CONFIG_KEY_0",
-                format!("http.https://{host}/.extraHeader"),
-            )
-            .env("GIT_CONFIG_VALUE_0", auth.header())
-            // curl keeps a custom header on a redirect; refusing redirects
-            // keeps the credential on the one host it was meant for.
-            .args(["-c", "http.followRedirects=false"]);
-    }
-
+    let clone = clone_command(source, dest)?;
     let output = run_with_timeout(clone, GIT_TIMEOUT)?;
     if !output.status.success() {
         return Err(SystemError::Other(format!(
@@ -519,11 +759,12 @@ fn valid_submodule_path(path: &str) -> bool {
 
 /// The same allowlist as the main repository: `https://`, `file://` — or a
 /// path relative to the superproject, which git resolves with the parent's
-/// scheme.
+/// scheme. `ssh://` is only accepted while the deploy itself uses a key, and
+/// only on a host from that key's allowlist.
 ///
 /// `github.com:owner/repo.git` (scp syntax) is *not* relative: it starts with
 /// neither `./` nor `../` and would select ssh, so it is refused.
-fn valid_submodule_url(url: &str) -> bool {
+fn valid_submodule_url(url: &str, ssh: Option<&SshKey>) -> bool {
     let graphic = !url.is_empty() && url.chars().all(|ch| ch.is_ascii_graphic());
     let relative = (url.starts_with("./") || url.starts_with("../")) && !url.contains('\\');
     if relative {
@@ -532,19 +773,29 @@ fn valid_submodule_url(url: &str) -> bool {
     if url.starts_with("file://") {
         return graphic;
     }
+    if url.starts_with("ssh://") {
+        let Some(key) = ssh else {
+            return false;
+        };
+        let Some((host, port)) = ssh_host_port(url) else {
+            return false;
+        };
+        let no_password = authority(url)
+            .rsplit_once('@')
+            .is_none_or(|(user, _)| !user.contains(':'));
+        return graphic && no_password && key.allows(host, port);
+    }
     url.starts_with("https://") && graphic && !authority(url).contains('@')
 }
-/// Check out the submodules of a fresh clone.
+/// Read `<dir>/.gitmodules`; an absent file means "no submodules".
 ///
-/// One level only: a submodule may not bring its own `.gitmodules`, because
-/// its `update` values would then be executed without ever being validated
-/// here. Repositories with nested submodules are refused with a clear message
-/// instead of being half-deployed.
-fn update_submodules(source: &GitSource, dest: &Path) -> Result<()> {
-    let file = dest.join(".gitmodules");
+/// Every level of a nested checkout is read the same way, so a hostile
+/// `.gitmodules` deep inside cannot skip the checks the top level gets.
+fn read_gitmodules(dir: &Path) -> Result<Vec<Submodule>> {
+    let file = dir.join(".gitmodules");
     let meta = match std::fs::symlink_metadata(&file) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(SystemError::io(&file, err)),
     };
     if !meta.is_file() {
@@ -562,76 +813,109 @@ fn update_submodules(source: &GitSource, dest: &Path) -> Result<()> {
     }
 
     let text = std::fs::read_to_string(&file).map_err(|err| SystemError::io(&file, err))?;
-    let submodules = parse_gitmodules(&text);
-    if submodules.is_empty() {
-        return Ok(());
-    }
+    Ok(parse_gitmodules(&text))
+}
 
-    for sub in &submodules {
-        if !valid_submodule_path(&sub.path) {
+/// Check out the submodules of a fresh clone, level by level.
+///
+/// `git submodule update --recursive` is deliberately not used: it would run
+/// the `update` values of nested `.gitmodules` files before this daemon has
+/// seen them, and a nested file may name `update = !command`. Instead each
+/// level is read, validated and updated on its own, with `update = checkout`
+/// pinned per declared submodule. [`MAX_SUBMODULE_DEPTH`] and
+/// [`MAX_SUBMODULES`] bound the work a repository can cause.
+fn update_submodules(source: &GitSource, dest: &Path) -> Result<()> {
+    let mut pending: Vec<(PathBuf, usize)> = vec![(dest.to_path_buf(), 0)];
+    let mut total = 0usize;
+
+    while let Some((dir, depth)) = pending.pop() {
+        let submodules = read_gitmodules(&dir)?;
+        if submodules.is_empty() {
+            continue;
+        }
+        if depth >= MAX_SUBMODULE_DEPTH {
             return Err(SystemError::Other(format!(
-                "submodule `{}` has an unusable path `{}`",
-                sub.name, sub.path
+                "submodules in `{}` are nested deeper than {} levels",
+                dir.display(),
+                MAX_SUBMODULE_DEPTH
             )));
         }
-        if !valid_submodule_url(&sub.url) {
+        total += submodules.len();
+        if total > MAX_SUBMODULES {
             return Err(SystemError::Other(format!(
-                "submodule `{}` points at `{}` — only https:// and file:// are allowed",
-                sub.name, sub.url
+                "repository has more than {MAX_SUBMODULES} submodules"
             )));
         }
-    }
 
-    let mut command = git_command(dest);
-    command
-        .args(["-c", "protocol.allow=never"])
-        .args(["-c", "protocol.https.allow=always"])
-        .args(["-c", "protocol.file.allow=always"])
-        .args(["-c", "protocol.ext.allow=never"]);
-    if let Some(auth) = source.auth() {
-        if let Some(host) = source.host() {
-            command
-                .env("GIT_CONFIG_COUNT", "1")
-                .env(
-                    "GIT_CONFIG_KEY_0",
-                    format!("http.https://{host}/.extraHeader"),
-                )
-                .env("GIT_CONFIG_VALUE_0", auth.header())
-                .args(["-c", "http.followRedirects=false"]);
-        }
-    }
-    // `.gitmodules` may set `update = !command`, and git runs that when it
-    // initialises a submodule. Pinning `checkout` per declared submodule is
-    // what keeps the repository from choosing a command.
-    for sub in &submodules {
-        command.args(["-c", &format!("submodule.{}.update=checkout", sub.name)]);
-    }
-    command
-        .arg("-C")
-        .arg(dest)
-        .args(["submodule", "update", "--init", "--quiet"]);
-
-    let output = run_with_timeout(command, GIT_TIMEOUT)?;
-    if !output.status.success() {
-        return Err(SystemError::Other(format!(
-            "git submodule update failed: {}",
-            command_detail(&output)
-        )));
-    }
-
-    // The update is one level; a nested `.gitmodules` would mean the files are
-    // incomplete anyway, so failing here is honest.
-    for sub in &submodules {
-        let nested = dest.join(&sub.path).join(".gitmodules");
-        match std::fs::symlink_metadata(&nested) {
-            Ok(_) => {
+        for sub in &submodules {
+            if !valid_submodule_path(&sub.path) {
                 return Err(SystemError::Other(format!(
-                "submodule `{}` contains its own submodules; nested submodules are not supported",
-                sub.name
-            )))
+                    "submodule `{}` has an unusable path `{}`",
+                    sub.name, sub.path
+                )));
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(SystemError::io(&nested, err)),
+            if !valid_submodule_url(&sub.url, source.ssh()) {
+                let allowed = if source.ssh().is_some() {
+                    "only https://, file:// and ssh:// on allowed hosts are allowed"
+                } else {
+                    "only https:// and file:// are allowed"
+                };
+                return Err(SystemError::Other(format!(
+                    "submodule `{}` points at `{}` — {allowed}",
+                    sub.name, sub.url
+                )));
+            }
+        }
+
+        let mut command = git_command(&dir);
+        command
+            .args(["-c", "protocol.allow=never"])
+            .args(["-c", "protocol.https.allow=always"])
+            .args(["-c", "protocol.file.allow=always"])
+            .args(["-c", "protocol.ext.allow=never"]);
+        if let Some(ssh) = source.ssh() {
+            command
+                .env("GIT_SSH_COMMAND", ssh.command())
+                .env("GIT_SSH_VARIANT", "ssh")
+                .env("GIT_ALLOW_PROTOCOL", "https:file:ssh")
+                .args(["-c", "protocol.ssh.allow=always"]);
+        }
+        if let Some(auth) = source.auth() {
+            if let Some(host) = source.host() {
+                command
+                    .env("GIT_CONFIG_COUNT", "1")
+                    .env(
+                        "GIT_CONFIG_KEY_0",
+                        format!("http.https://{host}/.extraHeader"),
+                    )
+                    .env("GIT_CONFIG_VALUE_0", auth.header())
+                    .args(["-c", "http.followRedirects=false"]);
+            }
+        }
+        // `.gitmodules` may set `update = !command`, and git runs that when it
+        // initialises a submodule. Pinning `checkout` per declared submodule is
+        // what keeps the repository from choosing a command.
+        for sub in &submodules {
+            command.args(["-c", &format!("submodule.{}.update=checkout", sub.name)]);
+        }
+        // No `--recursive`: the children are handled by the next pass, after
+        // their own `.gitmodules` went through the same checks.
+        command
+            .arg("-C")
+            .arg(&dir)
+            .args(["submodule", "update", "--init", "--quiet"]);
+
+        let output = run_with_timeout(command, GIT_TIMEOUT)?;
+        if !output.status.success() {
+            return Err(SystemError::Other(format!(
+                "git submodule update in `{}` failed: {}",
+                dir.display(),
+                command_detail(&output)
+            )));
+        }
+
+        for sub in &submodules {
+            pending.push((dir.join(&sub.path), depth + 1));
         }
     }
 
@@ -640,22 +924,24 @@ fn update_submodules(source: &GitSource, dest: &Path) -> Result<()> {
 
 /// Remove `.git` from a checkout; a leftover would end up in the docroot.
 ///
-/// `.gitmodules` and the metadata of every submodule go with it: the release
-/// serves files, not repository bookkeeping.
+/// `.gitmodules` and the metadata of every submodule, at every level, go with
+/// it: the release serves files, not repository bookkeeping.
 pub fn strip_git_metadata(dest: &Path) -> Result<()> {
-    strip_git_dir(dest)?;
+    strip_tree(dest, 0)
+}
 
-    let gitmodules = dest.join(".gitmodules");
-    let text = match std::fs::read_to_string(&gitmodules) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(SystemError::io(&gitmodules, err)),
-    };
-    for sub in parse_gitmodules(&text) {
-        if valid_submodule_path(&sub.path) {
-            strip_git_dir(&dest.join(&sub.path))?;
+/// Walk one level of submodules, then remove the metadata of `dir` itself.
+fn strip_tree(dir: &Path, depth: usize) -> Result<()> {
+    if depth < MAX_SUBMODULE_DEPTH {
+        for sub in read_gitmodules(dir)? {
+            if valid_submodule_path(&sub.path) {
+                strip_tree(&dir.join(&sub.path), depth + 1)?;
+            }
         }
     }
+    strip_git_dir(dir)?;
+
+    let gitmodules = dir.join(".gitmodules");
     match std::fs::remove_file(&gitmodules) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -679,6 +965,79 @@ fn strip_git_dir(dir: &Path) -> Result<()> {
         std::fs::remove_file(&git)
     };
     removed.map_err(|err| SystemError::io(&git, err))
+}
+
+/// Build the `git clone` invocation for `source`.
+///
+/// Every `-c` switch has to precede the subcommand: the arguments after the
+/// `--` that ends the options are positional, and git aborts with "too many
+/// arguments" as soon as a third one follows. Both switches below are
+/// conditional, which is why they are collected first instead of being added
+/// while the rest of the command is built.
+fn clone_command(source: &GitSource, dest: &Path) -> Result<Command> {
+    let mut switches: Vec<(&str, &str)> = vec![
+        ("protocol.allow", "never"),
+        ("protocol.https.allow", "always"),
+        ("protocol.file.allow", "always"),
+        ("protocol.ext.allow", "never"),
+    ];
+    // An `ssh://` deploy uses exactly one key against exactly the pinned hosts;
+    // `SshKey::command` explains why `-F /dev/null` is part of that.
+    if source.ssh().is_some() {
+        switches.push(("protocol.ssh.allow", "always"));
+    }
+    // curl keeps a custom header on a redirect; refusing redirects keeps the
+    // credential on the one host it was meant for.
+    if source.auth().is_some() {
+        switches.push(("http.followRedirects", "false"));
+    }
+
+    let mut clone = git_command(dest);
+    for (key, value) in switches {
+        clone.arg("-c").arg(format!("{key}={value}"));
+    }
+    clone
+        .args([
+            "clone",
+            "--quiet",
+            "--depth",
+            "1",
+            "--single-branch",
+            "--no-tags",
+            "--branch",
+            source.branch(),
+            "--",
+        ])
+        .arg(source.url())
+        .arg(dest);
+
+    if let Some(ssh) = source.ssh() {
+        clone
+            .env("GIT_SSH_COMMAND", ssh.command())
+            .env("GIT_SSH_VARIANT", "ssh")
+            .env("GIT_ALLOW_PROTOCOL", "https:file:ssh");
+    }
+
+    // A private repository needs a credential. It goes into git's environment
+    // as a host-scoped header instead of the command line, where `ps` would
+    // show it to every local user. The URL scope is what keeps submodules on
+    // other hosts from receiving it.
+    if let Some(auth) = source.auth() {
+        let Some(host) = source.host() else {
+            return Err(SystemError::Other(
+                "an access token needs an https:// host".to_string(),
+            ));
+        };
+        clone
+            .env("GIT_CONFIG_COUNT", "1")
+            .env(
+                "GIT_CONFIG_KEY_0",
+                format!("http.https://{host}/.extraHeader"),
+            )
+            .env("GIT_CONFIG_VALUE_0", auth.header());
+    }
+
+    Ok(clone)
 }
 
 /// A `git` invocation that cannot see the daemon's environment or config.
@@ -926,6 +1285,19 @@ mod tests {
     }
 
     #[test]
+    fn ssh_command_paths_are_shell_quoted() {
+        // `GIT_SSH_COMMAND` is parsed by a shell, so a space in the root
+        // (`Application Support` on macOS) must not split the argument.
+        assert_eq!(
+            shell_quote("/var/lib/paneld/git/known_hosts"),
+            "/var/lib/paneld/git/known_hosts"
+        );
+        assert_eq!(shell_quote("/tmp/mit leer"), "'/tmp/mit leer'");
+        // A quote closes the string, escapes itself and opens a new one.
+        assert_eq!(shell_quote("/tmp/a'b"), r"'/tmp/a'\''b'");
+    }
+
+    #[test]
     fn a_token_becomes_a_basic_auth_header_and_is_never_printed() {
         let auth = GitAuth::new("x-access-token", "ghp_s3cret").unwrap();
         assert_eq!(auth.user(), "x-access-token");
@@ -1064,7 +1436,7 @@ mod tests {
             "../docs.git",
             "./docs.git",
         ] {
-            assert!(valid_submodule_url(url), "{url}");
+            assert!(valid_submodule_url(url, None), "{url}");
         }
         for url in [
             "",
@@ -1076,8 +1448,239 @@ mod tests {
             "http://example.com/x.git",
             "https://example.com/x.git\n--upload-pack=sh",
         ] {
-            assert!(!valid_submodule_url(url), "{url} must be refused");
+            assert!(!valid_submodule_url(url, None), "{url} must be refused");
         }
+
+        // With a deploy key, ssh is allowed on the listed host only, and still
+        // without a password in the URL.
+        let (key, _dir) = ssh_fixture(&["example.com:2222"]);
+        assert!(valid_submodule_url(
+            "ssh://git@example.com:2222/x.git",
+            Some(&key)
+        ));
+        for url in [
+            "ssh://git@example.com/x.git",
+            "ssh://git@example.com:22/x.git",
+            "ssh://git@other.example:2222/x.git",
+            "ssh://git:pw@example.com:2222/x.git",
+        ] {
+            assert!(
+                !valid_submodule_url(url, Some(&key)),
+                "{url} must be refused"
+            );
+        }
+    }
+
+    /// Regression: the conditional `-c` switches used to be appended after the
+    /// two positional arguments, so every `ssh://` deploy died in
+    /// `git clone` with "fatal: Too many arguments".
+    #[test]
+    fn clone_puts_every_switch_in_front_of_the_positionals() {
+        let (key, _dir) = ssh_fixture(&["example.com"]);
+        let source = GitSource::with_credentials(
+            "ssh://git@example.com/owner/repo.git",
+            "main",
+            None,
+            Some(key),
+        )
+        .unwrap();
+        let dest = Path::new("/tmp/panel-clone-args/checkout");
+        let command = clone_command(&source, dest).unwrap();
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+
+        let separator = args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("`--` separates the options from the repository");
+        assert_eq!(
+            &args[separator + 1..],
+            [
+                "ssh://git@example.com/owner/repo.git",
+                "/tmp/panel-clone-args/checkout"
+            ],
+            "only the repository and the target may follow `--`: {args:?}"
+        );
+
+        let verb = args.iter().position(|arg| arg == "clone").expect("verb");
+        let ssh = args
+            .iter()
+            .position(|arg| arg == "protocol.ssh.allow=always")
+            .expect("the ssh protocol switch belongs to an `ssh://` source");
+        assert!(
+            ssh < verb,
+            "-c switches must precede the subcommand: {args:?}"
+        );
+        assert!(args.iter().any(|arg| arg == "--branch"), "{args:?}");
+    }
+
+    /// A key plus a `known_hosts`, with the mode `ssh` insists on.
+    fn ssh_fixture(hosts: &[&str]) -> (SshKey, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("deploy-key");
+        std::fs::write(&key, "-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let known_hosts = dir.path().join("known_hosts");
+        std::fs::write(&known_hosts, "example.com ssh-ed25519 AAAAC3NzaC1lZDI1\n").unwrap();
+        let hosts: Vec<String> = hosts.iter().map(|host| host.to_string()).collect();
+        (SshKey::new(&key, &known_hosts, &hosts).unwrap(), dir)
+    }
+
+    #[test]
+    fn ssh_keys_are_checked_before_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("key");
+        let known_hosts = dir.path().join("known_hosts");
+        std::fs::write(&key, "key").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // No allowlist means SSH is off, never "allow everything".
+        assert_eq!(
+            SshKey::new(&key, &known_hosts, &[]).unwrap_err(),
+            GitSourceError::SshNotEnabled
+        );
+        assert_eq!(
+            SshKey::new(&key, &known_hosts, &["https://example.com".into()]).unwrap_err(),
+            GitSourceError::SshAllowlistInvalid("https://example.com".into())
+        );
+
+        let hosts = vec!["example.com".to_string()];
+        // No pinned host key yet.
+        let err = SshKey::new(&key, &known_hosts, &hosts).unwrap_err();
+        assert_eq!(
+            err,
+            GitSourceError::SshKnownHostsMissing(known_hosts.display().to_string())
+        );
+        assert!(err.to_string().contains("panelctl git trust"), "{err}");
+
+        std::fs::write(&known_hosts, "example.com ssh-ed25519 AAAAC3NzaC1lZDI1\n").unwrap();
+        // A world-readable private key is refused with the fix in the message.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err = SshKey::new(&key, &known_hosts, &hosts).unwrap_err();
+            assert!(err.to_string().contains("chmod 600"), "{err}");
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let key_ok = SshKey::new(&key, &known_hosts, &hosts).unwrap();
+        assert!(key_ok.allows("EXAMPLE.com", None));
+        assert!(!key_ok.allows("example.org", None));
+        // `-F /dev/null` is what keeps root's `~/.ssh/config` out of the deploy.
+        let command = key_ok.command();
+        for part in [
+            "-F /dev/null",
+            "-o StrictHostKeyChecking=yes",
+            "-o GlobalKnownHostsFile=/dev/null",
+            "-o IdentitiesOnly=yes",
+            "-o BatchMode=yes",
+            "-i ",
+            "UserKnownHostsFile=",
+        ] {
+            assert!(command.contains(part), "{part} missing in {command}");
+        }
+
+        std::fs::remove_file(&key).unwrap();
+        assert_eq!(
+            SshKey::new(&key, &known_hosts, &hosts).unwrap_err(),
+            GitSourceError::SshKeyMissing(key.display().to_string())
+        );
+    }
+
+    #[test]
+    fn ssh_sources_need_a_key_on_an_allowed_host() {
+        let (key, _dir) = ssh_fixture(&["example.com"]);
+        let source = GitSource::with_credentials(
+            "ssh://git@example.com/owner/repo.git",
+            "main",
+            None,
+            Some(key.clone()),
+        )
+        .unwrap();
+        assert!(source.ssh().is_some());
+        assert!(source.auth().is_none());
+        // The key path is not a secret, and it is all the debug output shows.
+        assert!(!format!("{key:?}").contains("PRIVATE KEY"));
+
+        // Without a key the scheme stays closed, as it always was.
+        assert_eq!(
+            GitSource::with_credentials("ssh://git@example.com/r.git", "main", None, None)
+                .unwrap_err(),
+            GitSourceError::SshNotEnabled
+        );
+        assert_eq!(
+            GitSource::new("ssh://git@example.com/r.git", "main").unwrap_err(),
+            GitSourceError::SshNotEnabled
+        );
+        assert_eq!(
+            GitSource::with_credentials(
+                "ssh://git@example.org/r.git",
+                "main",
+                None,
+                Some(key.clone())
+            )
+            .unwrap_err(),
+            GitSourceError::SshHostNotAllowed("example.org".into())
+        );
+        assert_eq!(
+            GitSource::with_credentials(
+                "ssh://git:pw@example.com/r.git",
+                "main",
+                None,
+                Some(key.clone())
+            )
+            .unwrap_err(),
+            GitSourceError::SshUrlPassword
+        );
+        assert_eq!(
+            GitSource::with_credentials("ssh:///r.git", "main", None, Some(key.clone()))
+                .unwrap_err(),
+            GitSourceError::UrlHost
+        );
+        assert_eq!(
+            GitSource::with_credentials(
+                "ssh://git@example.com:0/r.git",
+                "main",
+                None,
+                Some(key.clone())
+            )
+            .unwrap_err(),
+            GitSourceError::UrlHost
+        );
+        // A token is an HTTPS credential; mixing it with a key is refused.
+        let auth = GitAuth::new("", "t").unwrap();
+        assert_eq!(
+            GitSource::with_credentials(
+                "ssh://git@example.com/r.git",
+                "main",
+                Some(auth),
+                Some(key.clone())
+            )
+            .unwrap_err(),
+            GitSourceError::SshNeedsSshUrl
+        );
+        // And a key is only for ssh, never for https or file.
+        assert_eq!(
+            GitSource::with_credentials(
+                "https://example.com/r.git",
+                "main",
+                None,
+                Some(key.clone())
+            )
+            .unwrap_err(),
+            GitSourceError::SshNeedsSshUrl
+        );
     }
 
     #[test]
@@ -1237,19 +1840,101 @@ mod tests {
     }
 
     #[test]
-    fn nested_submodules_are_refused() {
+    fn nested_submodules_are_checked_out_level_by_level() {
         let Some(base) = repo_tree(true, None) else {
             return;
         };
         let source = GitSource::new(&file_url(&base.path().join("site")), "main").unwrap();
 
         let staging = tempfile::tempdir().unwrap();
+        let dest = staging.path().join("checkout");
+        checkout(&source, &dest).unwrap();
+
+        assert!(dest.join("index.html").is_file());
+        assert_eq!(
+            std::fs::read_to_string(dest.join("vendor/theme/theme.css")).unwrap(),
+            "body{}"
+        );
+        // The submodule of the submodule is the point: it comes from the second
+        // pass, not from a `--recursive` run that never checked its URL.
+        assert_eq!(
+            std::fs::read_to_string(dest.join("vendor/theme/inner/inner.txt")).unwrap(),
+            "inner"
+        );
+
+        // No repository bookkeeping at any level, not just at the top.
+        for path in [
+            ".git",
+            ".gitmodules",
+            "vendor/theme/.git",
+            "vendor/theme/.gitmodules",
+            "vendor/theme/inner/.git",
+            "vendor/theme/inner/.gitmodules",
+        ] {
+            assert!(!dest.join(path).exists(), "`{path}` must be gone");
+        }
+    }
+
+    #[test]
+    fn a_foreign_url_in_a_nested_gitmodules_is_refused() {
+        if version().is_none() {
+            eprintln!("skipping: git is not installed");
+            return;
+        }
+        let base = tempfile::tempdir().unwrap();
+        let inner = base.path().join("inner");
+        let theme = base.path().join("theme");
+        let site = base.path().join("site");
+        for dir in [&inner, &theme, &site] {
+            std::fs::create_dir(dir).unwrap();
+            run_git(dir, &["init", "--quiet"]);
+        }
+        std::fs::write(inner.join("inner.txt"), "inner").unwrap();
+        run_git(&inner, &["add", "."]);
+        run_git(&inner, &["commit", "--quiet", "-m", "inner"]);
+
+        std::fs::write(theme.join("theme.css"), "body{}").unwrap();
+        run_git(&theme, &["add", "."]);
+        run_git(&theme, &["commit", "--quiet", "-m", "theme"]);
+        run_git(
+            &theme,
+            &["submodule", "add", "--quiet", &file_url(&inner), "inner"],
+        );
+        // A repository can rewrite `.gitmodules` after `submodule add`; the
+        // second level must be checked exactly like the first.
+        let gitmodules = theme.join(".gitmodules");
+        let text = std::fs::read_to_string(&gitmodules).unwrap();
+        std::fs::write(
+            &gitmodules,
+            text.replace(&file_url(&inner), "ext::sh -c id"),
+        )
+        .unwrap();
+        run_git(&theme, &["add", ".gitmodules"]);
+        run_git(&theme, &["commit", "--quiet", "-m", "evil url"]);
+
+        std::fs::write(site.join("index.html"), "<h1>evil</h1>").unwrap();
+        run_git(&site, &["add", "."]);
+        run_git(&site, &["commit", "--quiet", "-m", "site"]);
+        run_git(
+            &site,
+            &[
+                "submodule",
+                "add",
+                "--quiet",
+                &file_url(&theme),
+                "vendor/theme",
+            ],
+        );
+        run_git(&site, &["commit", "--quiet", "-m", "submodule"]);
+
+        let source = GitSource::new(&file_url(&site), "main").unwrap();
+        let staging = tempfile::tempdir().unwrap();
         let err = checkout(&source, &staging.path().join("checkout")).unwrap_err();
         assert!(
-            err.to_string()
-                .contains("nested submodules are not supported"),
+            err.to_string().contains("only https:// and file://"),
             "{err}"
         );
+        assert!(!staging.path().join("pwned").exists());
     }
 
     #[test]

@@ -4,7 +4,7 @@ Section: admin
 Priority: optional
 Architecture: @ARCH@
 Installed-Size: @SIZE@
-Depends: nginx, git, openssl, systemd, adduser
+Depends: nginx, git, openssh-client, openssl, systemd, adduser
 Recommends: ca-certificates, php-fpm
 Maintainer: Kodiman Himself <Kodiman1402@users.noreply.github.com>
 Description: self-hosted web hosting control panel

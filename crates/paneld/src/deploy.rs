@@ -19,7 +19,7 @@ use panel_ipc::{
     decode_upload_chunk, DeployReport, ReleaseListReport, Response, RpcError, MAX_UPLOAD_BYTES,
 };
 use panel_system::{
-    git, Deployer, GitAuth, GitSource, Layout, ReleaseManager, Removal, SystemError,
+    git, Deployer, GitAuth, GitSource, Layout, ReleaseManager, Removal, SshKey, SystemError,
 };
 
 /// Age after which an unfinished upload counts as abandoned.
@@ -260,8 +260,12 @@ fn unknown_upload() -> RpcError {
 /// `token`/`token_user` are the optional credentials for a private repository.
 /// They only reach `git` as a host-scoped environment header and are never
 /// logged; the audit trail the web layer writes knows the URL, not the token.
+/// `ssh` is the deploy key for an `ssh://` source; the caller builds it from
+/// the panel's allowlist and the site's key, so this function never guesses a
+/// credential.
 pub fn git_pull(
     deployer: &Deployer,
+    ssh: Option<&SshKey>,
     raw_slug: &str,
     url: &str,
     branch: &str,
@@ -290,7 +294,7 @@ pub fn git_pull(
         None => None,
     };
 
-    let source = match GitSource::with_auth(url, branch, auth) {
+    let source = match GitSource::with_credentials(url, branch, auth, ssh.cloned()) {
         Ok(source) => source,
         Err(err) => return Response::Error(RpcError::new("validation", err.to_string())),
     };
@@ -935,6 +939,7 @@ mod tests {
 
         let response = git_pull(
             &deployer,
+            None,
             "demo",
             &file_url(repo.path()),
             "main",
@@ -983,7 +988,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    git_pull(&deployer, slug_arg, url, "main", None, None),
+                    git_pull(&deployer, None, slug_arg, url, "main", None, None),
                     Response::Error(ref err) if err.code == "validation"
                 ),
                 "{slug_arg}/{url} must be refused"
@@ -992,6 +997,7 @@ mod tests {
         assert!(matches!(
             git_pull(
                 &deployer,
+                None,
                 "demo",
                 "https://example.com/repo.git",
                 "-main",
@@ -1005,6 +1011,7 @@ mod tests {
         assert!(matches!(
             git_pull(
                 &deployer,
+                None,
                 "fehlt",
                 "https://example.com/repo.git",
                 "main",
@@ -1029,6 +1036,7 @@ mod tests {
         // turn an untouched form field into a credential.
         let response = git_pull(
             &deployer,
+            None,
             "demo",
             &file_url(repo.path()),
             "main",
@@ -1045,6 +1053,7 @@ mod tests {
         assert!(matches!(
             git_pull(
                 &deployer,
+                None,
                 "demo",
                 &file_url(repo.path()),
                 "main",
@@ -1066,7 +1075,15 @@ mod tests {
         std::fs::create_dir_all(layout.site_root(&slug)).unwrap();
 
         let missing = repo.path().join("gibt-es-nicht");
-        let response = git_pull(&deployer, "demo", &file_url(&missing), "main", None, None);
+        let response = git_pull(
+            &deployer,
+            None,
+            "demo",
+            &file_url(&missing),
+            "main",
+            None,
+            None,
+        );
         assert!(
             matches!(response, Response::Error(ref err) if err.code == "git"),
             "unexpected: {response:?}"

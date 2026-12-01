@@ -36,6 +36,11 @@ pub struct Layout {
     /// user and nginx's log directory belongs to root:adm.
     pub cron_logs: PathBuf,
     pub db: PathBuf,
+    /// Deploy keys and the pinned `known_hosts` for `ssh://` sources
+    /// (`<root>/git`: `0711` so the UI can `stat` a key, keys themselves `0600`).
+    /// Kept apart from the database so that a backup of one is not a backup of
+    /// the other by accident.
+    pub git: PathBuf,
 }
 
 impl Layout {
@@ -93,6 +98,7 @@ impl Layout {
         Self {
             profile,
             db: root.join("panel.db"),
+            git: root.join("git"),
             repos: root.join("repos"),
             uploads: root.join("uploads"),
             logs,
@@ -129,6 +135,24 @@ impl Layout {
     /// `www/<slug>`
     pub fn site_root(&self, slug: &Slug) -> PathBuf {
         self.www.join(slug.as_str())
+    }
+
+    /// `<git>/keys/<slug>` — the site's private deploy key (`0600`).
+    ///
+    /// The public half is `known_hosts`-independent and lives next to it with
+    /// the `.pub` suffix.
+    pub fn git_key(&self, slug: &Slug) -> PathBuf {
+        self.git.join("keys").join(slug.as_str())
+    }
+
+    /// `<git>/keys/<slug>.pub` — what the admin pastes into the forge.
+    pub fn git_key_public(&self, slug: &Slug) -> PathBuf {
+        self.git.join("keys").join(format!("{}.pub", slug.as_str()))
+    }
+
+    /// `<git>/known_hosts` — the only host keys `ssh` is allowed to use.
+    pub fn git_known_hosts(&self) -> PathBuf {
+        self.git.join("known_hosts")
     }
 
     /// `www/<slug>/releases`

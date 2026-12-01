@@ -1,8 +1,9 @@
 # Release-Checkliste
 
-Stand: **v0.1.13 veröffentlicht** (1. Dezember 2026). Öffentlich wird ein
-Einzel-Commit des Stands 0.1.13 im Repository `Kodiman1402/kodimans-panel`,
-getaggt als `v0.1.13`; die Entwicklungshistorie und das Betriebstagebuch bleiben
+Stand: **0.1.14 veröffentlicht** (Tag `v0.1.14`, 1. Dezember 2026); davor
+`v0.1.13` (1. Dezember 2026). Öffentlich wird ein
+Einzel-Commit des jeweiligen Stands im Repository `Kodiman1402/kodimans-panel`,
+getaggt als `v0.1.14`; die Entwicklungshistorie und das Betriebstagebuch bleiben
 im internen Repository. Das `.deb` liegt im signierten APT-Repository
 (`https://kodiman1402.github.io/kodimans-panel-apt`, Fingerprint
 `84E59B6FC4ABC13A66E6877638D2F1971AF657DF`), das Quell-Tarball samt SHA-256 an
@@ -23,13 +24,14 @@ ein Release wird.
       `docs/SECURITY.md`).
 * [x] `docs/SECURITY.md`: Meldeweg eingetragen — GitHub Security Advisories als
       privater Weg, Issues für unkritische Befunde.
-* [ ] GitHub: *Settings → Code security → Private vulnerability reporting*
-      aktivieren — **im öffentlichen Repository**; im internen bringt die
-      Einstellung nichts. Nur im Web-UI möglich; der API-Aufruf
-      (`PUT /repos/…/private-vulnerability-reporting`) antwortet mit dem
-      hinterlegten Token `404`. Solange sie fehlt, bleiben Issues der einzige
-      Weg — für ausnutzbare Befunde der schlechteste.
-* [ ] `CHANGELOG.md`: Vergleichslinks ergänzen, sobald Tag und URL stehen.
+* [x] GitHub: *Settings → Code security → Private vulnerability reporting*
+      aktiviert (1.12.2026, im öffentlichen Repository). Der `PUT`-Aufruf
+      `PUT /repos/<owner>/<repo>/private-vulnerability-reporting` mit dem
+      hinterlegten Token funktionierte diesmal und antwortet mit `204`;
+      `GET` bestätigt `{"enabled": true}`. Der Weg über die Weboberfläche
+      bleibt gleichwertig.
+* [x] `CHANGELOG.md`: Vergleichslinks ergänzen, sobald Tag und URL stehen
+      (`[0.1.14]` zeigt auf `compare/v0.1.13...v0.1.14`, seit dem Tag gesetzt).
 * [x] `LICENSE-MIT` / `LICENSE-APACHE`: Copyright-Inhaber bleibt
       „Kodimans Server Panel contributors“ und passt zu `authors` in
       `Cargo.toml`.
@@ -87,8 +89,8 @@ verlangt, dass `/var/www` und `/etc/nginx` unangetastet sind, die Website weiter
 ausgeliefert wird und ein Reinstall die Site samt Historie wieder aufnimmt:
 
 ```bash
-VERSION=0.1.8 ./packaging/build-deb.sh
-sudo ./packaging/lifecycle-test.sh --upgrade dist/kodimans-panel_0.1.8_amd64.deb
+VERSION=0.1.14 ./packaging/build-deb.sh
+sudo ./packaging/lifecycle-test.sh --upgrade dist/kodimans-panel_0.1.14_amd64.deb
 ```
 
 Manuell zusätzlich: Setup-Wizard, Site anlegen, Site bearbeiten (Name ändern →
@@ -97,7 +99,10 @@ bei einer Site ohne Request), `panelctl account list`, `panelctl account
 password` gegen eine Wegwerf-DB (Anmeldung danach, alte Sitzung abgelehnt),
 ZIP-Deploy, Git-Deploy mit Webhook (202), ein privates Repository per Token
 (`panelctl deploy git … --token-file`, danach Feld leeren und erneut ziehen:
-das gespeicherte Token muss weiter greifen), ein Repo mit Submodul,
+das gespeicherte Token muss weiter greifen), ein Repo mit Submodul (zwei Ebenen:
+`panelctl git key <slug>` → Public Key bei der Forge, `panelctl git trust
+<host>`, dann `ssh://…` als Quelle — ohne beides muss das Formular den fehlenden
+Schritt nennen),
 Rollback, Release löschen, Token-Rotation (alter Webhook → 404),
 `systemd-analyze security paneld.service`.
 
@@ -267,7 +272,7 @@ Verzeichnisliste, die Wurzel der Pages-URL antwortet sonst mit `404`, während
 anlegen, dann Assets hochladen, dann `draft: false` — und `tag_name` in jedem
 `PATCH` mitsetzen, sonst verliert der Eintrag seine Tag-Bindung und heißt
 `untagged-…`. Nach einem Force-Push auf `gh-pages` den Release-Tag nachziehen
-(`git tag -f v0.1.8 <commit> && git push -f origin refs/tags/v0.1.8`).
+(`git tag -f v0.1.14 <commit> && git push -f origin refs/tags/v0.1.14`).
 
 ## 4. Tag und Veröffentlichung
 
@@ -282,8 +287,8 @@ cd ../kodimans-panel-public
 git config user.name "Kodiman Himself"
 git config user.email "Kodiman1402@users.noreply.github.com"
 git add -A
-git commit -m "Kodimans Server Panel 0.1.8"
-git tag -a v0.1.8 -m "Kodimans Server Panel 0.1.8"
+git commit -m "Kodimans Server Panel 0.1.14"
+git tag -a v0.1.14 -m "Kodimans Server Panel 0.1.14"
 git push origin main --tags
 ```
 
@@ -356,6 +361,8 @@ paketiert.
       Submodules in einer Ebene (0.1.7) sind erledigt; der eigene FPM-Pool je
       Site, der Restore aus dem Backup und das Dashboard-Monitoring samt
       Security-Headern sind es seit 0.1.8. `X-Hub-Signature-256` ist
-      seit 0.1.3 implementiert, EAB und das ACME-Backoff seit 0.1.13. Offen
-      bleiben `ssh://` mit Deploy-Keys und rekursive Submodules; der
+      seit 0.1.3 implementiert, EAB und das ACME-Backoff seit 0.1.13.
+      `ssh://` mit Deploy-Keys und rekursive Submodules sind in 0.1.14
+      implementiert (Host-Allowlist, gepinnte `known_hosts`, `panelctl git
+      key|trust|show`, Ebene-für-Ebene-Prüfung); der
       Tarball-Release-Workflow pro Tag ist der CI-Job `tarball`.

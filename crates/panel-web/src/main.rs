@@ -60,7 +60,7 @@ async fn prune_audit(db: &Db, keep_days: Option<u32>) {
     match db.audit_prune(cutoff).await {
         Ok(0) => {}
         Ok(removed) => {
-            let detail = format!("{removed} Einträge älter als {days} Tage");
+            let detail = prune_detail(removed, days);
             let entry = db
                 .audit("system", "audit_prune", None, Some(&detail), None)
                 .await;
@@ -71,6 +71,17 @@ async fn prune_audit(db: &Db, keep_days: Option<u32>) {
         }
         Err(err) => tracing::warn!(error = %err, "cannot prune the audit log"),
     }
+}
+
+/// `1 Eintrag älter als 1 Tag`, but `3 Einträge älter als 90 Tage`.
+///
+/// The entry is a sentence a person reads in the audit log, so both the count
+/// and the unit are inflected; `1 Einträge älter als 1 Tage` is what a plain
+/// `format!` produced.
+fn prune_detail(removed: u64, days: u32) -> String {
+    let entries = if removed == 1 { "Eintrag" } else { "Einträge" };
+    let unit = if days == 1 { "Tag" } else { "Tage" };
+    format!("{removed} {entries} älter als {days} {unit}")
 }
 
 #[derive(Debug, Parser)]

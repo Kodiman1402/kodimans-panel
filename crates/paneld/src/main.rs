@@ -314,14 +314,31 @@ fn handle(state: &DaemonState, request: Request) -> Response {
             token,
             token_user,
         } => {
-            let response = deploy::git_pull(
-                &state.deployer,
-                &slug,
-                &url,
-                &branch,
-                token.as_deref(),
-                token_user.as_deref(),
-            );
+            // An `ssh://` deploy needs the site's key and a pinned host. The
+            // key is built here, from the allowlist in `panel.toml`, so the
+            // web layer and this handler cannot disagree about what is allowed.
+            let ssh = match Slug::parse(&slug) {
+                Ok(parsed) if url.starts_with("ssh://") => {
+                    match state.config.git_ssh(&state.layout, &parsed) {
+                        Ok(key) => Ok(Some(key)),
+                        Err(err) => Err(RpcError::new("validation", err.to_string())),
+                    }
+                }
+                // An invalid slug is reported by `git_pull` itself.
+                _ => Ok(None),
+            };
+            let response = match ssh {
+                Ok(ssh) => deploy::git_pull(
+                    &state.deployer,
+                    ssh.as_ref(),
+                    &slug,
+                    &url,
+                    &branch,
+                    token.as_deref(),
+                    token_user.as_deref(),
+                ),
+                Err(err) => Response::Error(err),
+            };
             chown_after(state, &response);
             response
         }

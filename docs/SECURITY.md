@@ -14,9 +14,9 @@ Maintainer:
 
 * **GitHub Security Advisories** —
   <https://github.com/Kodiman1402/kodimans-panel/security/advisories/new>.
-  Der Entwurf ist privat und sichtbar nur für den Maintainer und für dich; im
-  Repo muss dafür *Settings → Code security → Private vulnerability reporting*
-  aktiv sein.
+  Der Entwurf ist privat und sichtbar nur für den Maintainer und für dich;
+  *Settings → Code security → Private vulnerability reporting* ist im
+  Repository aktiv, der Link oben nimmt Meldungen an.
 * **Ein Issue**, wenn der Befund unkritisch ist — Härtung, fehlende Kopfzeile,
   unklare Doku, nichts, was sich heute ausnutzen lässt.
 

@@ -4,6 +4,58 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionierung nach
 [SemVer](https://semver.org/lang/de/).
 
+## [0.1.14] - 2026-12-01
+
+### Hinzugefügt
+
+* **Git-Deploys über `ssh://` (Deploy-Keys).** Bisher waren nur `https://` mit
+  Token und `file://` erlaubt; wer einen Deploy-Key braucht (oder kein Token
+  hinterlegen will), stand außen vor. Jetzt gilt: `ssh://` ist nur offen, wenn
+  der Host in `git_ssh_allowed_hosts` steht, pro Site ein Key existiert und der
+  Host-Key gepinnt ist — sonst bleibt das Schema zu, mit einer Meldung, die den
+  fehlenden Schritt nennt. Deploys laufen mit
+  `StrictHostKeyChecking=yes`, `UserKnownHostsFile=<root>/git/known_hosts`,
+  `GlobalKnownHostsFile=/dev/null` und `-F /dev/null`: keine `~/.ssh/config`,
+  kein Agent, kein Host-Key aus `/etc/ssh`, kein TOFU. Der Key muss `0600` sein;
+  ein zu offener Key bricht den Deploy mit `chmod 600`-Hinweis ab.
+  `panelctl git key <slug>` erzeugt den ed25519-Schlüssel und zeigt den Public
+  Key, `panelctl git trust <host>` pinnt den Host-Key nach
+  Fingerprint-Bestätigung, `panelctl git show` zeigt Allowlist, gepinnte Hosts
+  und vorhandene Keys. In der UI erscheint ein `ssh://`-Fehler als
+  Formularmeldung, im Webhook als `409` mit Klartext.
+* **Rekursive Submodules.** `.gitmodules` wird jetzt auf jeder Ebene gelesen,
+  validiert (gleiche URL-Allowlist, `ssh://` nur auf erlaubten Hosts) und mit
+  gepinntem `update=checkout` ausgecheckt — statt `--recursive`, das die
+  `update`-Werte tieferer Ebenen ausgeführt hätte, bevor sie geprüft waren.
+  Tiefe (5) und Anzahl (64) sind begrenzt; `.git` und `.gitmodules` werden in
+  jeder Ebene entfernt.
+
+### Geändert
+
+* `packaging/debian/control.in` hängt jetzt von `openssh-client` ab
+  (`ssh-keygen`, `ssh`, `ssh-keyscan`).
+* `SshKey` und `GitSource::with_credentials` sind die neuen Einstiegspunkte;
+  `GitSource::new`/`with_auth` bleiben als Wrapper und lehnen `ssh://` weiter
+  ab, solange kein Key übergeben wird.
+
+### Behoben
+
+* `git clone` brach bei jedem `ssh://`-Deploy mit `fatal: Too many arguments`
+  ab: die `-c protocol.ssh.allow=always`-Schalter wurden erst nach
+  `-- <repo> <dir>` angehängt und waren damit ein drittes positionales
+  Argument. Alle `-c`-Schalter stehen jetzt vor dem Subcommand; der
+  Regressionstest `clone_puts_every_switch_in_front_of_the_positionals` hält
+  die Reihenfolge fest.
+* Der Eintrag, den die Audit-Retention über sich selbst schreibt, lautete
+  `1 Einträge älter als 1 Tage`; Zahl und Einheit werden jetzt gebeugt
+  (`1 Eintrag älter als 1 Tag`). `packaging/smoke-test.sh` erwartet das neue
+  Format und zählt beim Retention-Schritt nur die Zeilen des eigenen Laufs,
+  damit ein zweiter Lauf auf derselben VM nicht an Altlasten scheitert.
+* `.gitleaks.toml` erlaubt zwei Fehlalarme, die den History-Scan rot färbten:
+  die Passwort-Platzhalter in `crates/panel-web/src/tests.rs` und
+  `APT_GPG_KEY=…` als Beispiel in `docs/WORKLOG.md`. Beide Ausnahmen sind auf
+  Datei **und** Zeilenmuster eingegrenzt.
+
 ## [0.1.13] – 2026-11-30
 
 Vier Funktionen, die vorher SSH oder ein stilles Wegsehen erforderten:
@@ -848,6 +900,7 @@ Erster Stand, der als Paket auf Ubuntu 24.04 installierbar ist.
 <!-- Vergleichslinks: nur für Versionen, die im öffentlichen Repository einen
      Tag haben. 0.1.0/0.1.1 liegen als .deb im APT-Repository, aber ohne Tag;
      0.1.3 bis 0.1.7 und 0.1.10 bis 0.1.12 waren interne Stände. -->
+[0.1.14]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.1.13...v0.1.14
 [0.1.13]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.1.9...v0.1.13
 [0.1.9]: https://github.com/Kodiman1402/kodimans-panel/releases/tag/v0.1.9
 [0.1.8]: https://github.com/Kodiman1402/kodimans-panel/releases/tag/v0.1.8
