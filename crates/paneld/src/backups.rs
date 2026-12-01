@@ -66,7 +66,7 @@ pub fn restore_site(
     if !valid_backup_name(file) {
         return Response::Error(RpcError::new(
             "validation",
-            format!("`{file}` is not a backup file name; expected www-YYYY-MM-DD.tgz"),
+            format!("`{file}` is not a backup file name; expected www-YYYY-MM-DD[_HHMMSS].tgz"),
         ));
     }
 
@@ -157,8 +157,10 @@ impl Drop for StagingGuard {
     }
 }
 
-/// True for the names `panel-backup` writes: `www-YYYY-MM-DD.tgz`.
+/// True for the names `panel-backup` writes: `www-YYYY-MM-DD[_HHMMSS].tgz`.
 ///
+/// The `_HHMMSS` part only appears when a second run happens on the same day;
+/// both shapes are accepted, because both are files the helper produced.
 /// The only purpose is to keep every other path out of the backup directory;
 /// the pattern is tight because the caller is the UI.
 fn valid_backup_name(name: &str) -> bool {
@@ -216,6 +218,8 @@ mod tests {
     fn only_www_archives_are_accepted_as_backup_names() {
         assert!(valid_backup_name("www-2026-11-29.tgz"));
         assert!(valid_backup_name("www-2026-11-29_1.tgz"));
+        // The shape a second run on the same day writes.
+        assert!(valid_backup_name("www-2026-11-30_170020.tgz"));
 
         for bad in [
             "",

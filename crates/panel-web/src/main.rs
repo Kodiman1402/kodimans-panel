@@ -26,6 +26,7 @@ mod siteform;
 mod state;
 #[cfg(test)]
 mod tests;
+mod totp;
 mod view;
 
 use std::net::SocketAddr;
@@ -124,6 +125,8 @@ async fn main() -> Result<()> {
 
     // The daemon may legitimately start after the UI (e.g. during setup): the
     // UI runs without a token and simply reports the daemon as unreachable.
+    // This copy is only a fallback — `state::call` reads the file again on
+    // every request, because paneld writes a new token on each start.
     let token = match std::fs::read_to_string(layout.token_path()) {
         Ok(raw) if !raw.trim().is_empty() => Some(raw.trim().to_string()),
         Ok(_) => None,

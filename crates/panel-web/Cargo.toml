@@ -20,6 +20,9 @@ argon2 = "0.5"
 axum = { version = "0.8", features = ["form", "multipart"] }
 clap = { workspace = true }
 getrandom = "0.2"
+# HMAC-SHA256 for the pending-login cookie and HMAC-SHA1 for RFC 6238 TOTP.
+# Already in the tree through `panel-system`, so no new download.
+ring = "0.17"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"

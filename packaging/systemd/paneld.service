@@ -22,6 +22,14 @@ RuntimeDirectory=paneld
 RuntimeDirectoryMode=0750
 StateDirectory=paneld
 StateDirectoryMode=0755
+
+# ProtectSystem=strict leaves every directory read-only except the ones in
+# ReadWritePaths, /tmp included (PrivateTmp stays off). `ufw` persists a rule by
+# filling a `mkstemp` file from TMPDIR and copying it over /etc/ufw/user.rules;
+# without a writable TMPDIR it still prints "Rule added" - the kernel rules go
+# in - but never reaches the file, so the rule is gone after the next reload.
+# /run/paneld is created above and is the directory paneld may always write to.
+Environment=TMPDIR=/run/paneld
 UMask=0022
 LimitNOFILE=65536
 
@@ -53,9 +61,16 @@ RestrictNamespaces=yes
 LockPersonality=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL
-ReadWritePaths=/etc/nginx /etc/paneld /etc/php /var/www /var/lib/paneld /var/lib/nginx /var/log/nginx /run/paneld -/var/backups/kodimans-panel
+# AF_NETLINK is what `iptables`/`nft` speak; without it `ufw status` fails with
+# "ERROR: Couldn't determine iptables version" because ufw's own version probe
+# cannot open a netlink socket.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# CAP_NET_ADMIN lets ufw write the packet filter (`allow`, `delete`, `enable`);
+# without it iptables answers "Permission denied (you must be root)".
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL CAP_NET_ADMIN
+# /etc/ufw is where ufw persists user.rules/user6.rules/ufw.conf, /run/ufw.lock is
+# its own lock file; both are missing on a fresh host, hence the leading `-`.
+ReadWritePaths=/etc/nginx /etc/paneld /etc/php /var/www /var/lib/paneld /var/lib/nginx /var/log/nginx /run/paneld -/var/backups/kodimans-panel /etc/ufw -/run/ufw.lock -/run/mysqld
 
 [Install]
 WantedBy=multi-user.target

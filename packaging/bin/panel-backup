@@ -19,13 +19,24 @@ umask 077
 dest=${PANEL_BACKUP_DIR:-/var/backups/kodimans-panel}
 db=${PANEL_DB:-/var/lib/kodimans-panel-web/panel.db}
 keep_days=${PANEL_BACKUP_KEEP_DAYS:-14}
-stamp=$(date +%Y-%m-%d)
 
 [ -f "$db" ] || {
   echo "panel-backup: $db is missing — nothing to back up" >&2
   exit 1
 }
 install -d -m 0700 "$dest"
+
+# One copy per day is the rule, so the day is the name. A *second* run on the
+# same day — the timer at 03:15, then "Backup jetzt starten" in the UI at noon —
+# must not replace the night's copy under the same name: the overview would
+# look as if the run did nothing, and after a mistake the manual run would
+# destroy the last known-good state. In that case the time joins the name.
+# Retention works on mtime, whether a copy has the time suffix or not.
+day=$(date +%Y-%m-%d)
+stamp=$day
+if [ -e "$dest/panel-$day.db" ] || [ -e "$dest/www-$day.tgz" ]; then
+  stamp=$(date +%Y-%m-%d_%H%M%S)
+fi
 
 # A plain `cp` of a live SQLite file grabs a torn WAL; `.backup` takes a
 # consistent snapshot while panel-web keeps writing.

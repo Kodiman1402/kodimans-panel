@@ -86,6 +86,16 @@ cd kodimans-server-panel
 sudo dpkg -i "$(ls -t dist/kodimans-panel_*.deb | head -1)"
 ```
 
+Die Version in `rust-version` (hier 1.94) ist eine Untergrenze, keine
+Empfehlung: `Cargo.lock` steht auf Lockfile-Version 4, und das `cargo` 1.75 aus
+Ubuntu 24.04 bricht schon beim Lesen ab (`lock file version 4 requires
+-Znext-lockfile-bump`), bevor es kompiliert. Ein rustup-Toolchain in
+`~/.cargo/bin` genügt; `build-deb.sh` nimmt das `cargo`, das im `PATH` liegt:
+
+```bash
+PATH="$HOME/.cargo/bin:$PATH" ./packaging/build-deb.sh
+```
+
 Die spitzen Klammern im Kommentar sind Platzhalter — in einem kopierten Befehl
 liest die Shell `<` als Umleitung (`-bash: version: No such file or directory`).
 Deshalb holt der `dpkg`-Aufruf den Dateinamen per `ls -t … | head -1` (das
@@ -163,6 +173,12 @@ nginx_bin = "/usr/sbin/nginx"
 trust_proxy = true                                # Cookie wird Secure
 # acme_email = "admin@example.com"                # schaltet Let's Encrypt ein
 # audit_keep_days = 90                            # Audit-Log-Retention, sonst unbegrenzt
+# release_keep = 5                                # Releases pro Site (Rollback-Ziele)
+# notify_mail = "admin@example.com"               # Mail bei Störungen (braucht MTA)
+# notify_webhook = "https://hooks.example.com/x"  # JSON-POST je Ereignis
+notify_min_level = "warning"                      # info | warning | critical
+# database_bin = "/usr/bin/mysql"                 # MariaDB-Client
+# database_socket = "/run/mysqld/mysqld.sock"
 ```
 
 Wichtig:
@@ -198,6 +214,34 @@ Wichtig:
   danach täglich — und schreibt einen Eintrag `audit_prune` mit der Anzahl der
   entfernten Zeilen (Akteur `system`); die Seite `/audit` nennt die eingestellte
   Frist. Die Änderung greift nach `systemctl restart panel-web`.
+* **Benachrichtigungen** sind optional und standardmäßig aus. `notify_mail`
+  braucht einen lokalen MTA (`sendmail`-kompatibel, z. B. `msmtp` oder
+  `postfix`); `notify_webhook` schickt JSON per `curl`. Beide Wege werden
+  einmal pro *Thema* benutzt: eine Störung meldet sich beim Auftreten, danach
+  erst wieder als „erledigt“ (`{"event":"open"|"resolved"}` im Webhook). Geprüft
+  werden Backup-Alter, Zertifikatsablauf, freier Speicherplatz, eine inaktive
+  Firewall und fehlgeschlagene ACME-Erneuerungen. Der Knopf „Testnachricht
+  senden“ auf der Statusseite prüft die Konfiguration sofort; Änderungen an den
+  `notify_*`-Schlüsseln greifen nach `systemctl restart paneld`.
+* **Datenbanken** (optional): `sudo apt install mariadb-server mariadb-client`.
+  Der Daemon ruft `mysql` als root über den Unix-Socket auf; auf Debian
+  authentifiziert MariaDB `root@localhost` per `unix_socket`, es gibt also kein
+  Datenbank-Passwort in `panel.toml`. Die Unit braucht dafür
+  `ReadWritePaths=/run/mysqld` (im Paket enthalten). Pro Site entstehen
+  `site_<slug>` und der Benutzer `s_<slug>`; das Passwort erzeugt der Daemon
+  (24 Zeichen) und zeigt es auf `/databases` — es steht nur in der UI-Datenbank.
+  Ein zweites „Anlegen“ ist idempotent und setzt ein neues Passwort; „Löschen“
+  fragt vorher nach und entfernt Datenbank **und** Benutzer.
+* **Zwei-Faktor-Authentifizierung** wird pro Konto unter `/account/2fa`
+  eingerichtet (TOTP, SHA-1, 6 Stellen, 30 s — kompatibel mit Google
+  Authenticator, Aegis, 1Password, Bitwarden). Das Secret wird erst aktiv, wenn
+  ein Code daraus bestätigt wurde; acht Wiederherstellungscodes erscheinen
+  genau einmal. Abschalten verlangt Passwort **und** Code. Bei Aktivierung,
+  Deaktivierung und Passwortwechsel werden alle anderen Sitzungen des Kontos
+  beendet.
+* `release_keep` bestimmt, wie viele Releases pro Site nach einem Deploy
+  bleiben (Standard 5, inklusive des aktiven). `0` wird abgelehnt; ein höherer
+  Wert kostet Speicher, ein niedrigerer weniger Rollback-Ziele.
 * **PHP (optional):** `sudo apt install php8.3-fpm` (oder eine andere Version).
   Danach im Site-Formular unter „PHP“ die passende Version wählen; der Daemon
   schreibt `/etc/php/8.3/fpm/pool.d/<slug>.conf` und lädt `php8.3-fpm` neu.
@@ -546,6 +590,14 @@ die Portfreigabe aus 4.2).
 sudo ufw allow 'Nginx Full' && sudo ufw allow OpenSSH && sudo ufw enable
 ```
 
+Dieselben Regeln zeigt und ändert die Seite **Firewall** im Panel: `paneld`
+ruft `ufw status verbose` auf und schreibt Änderungen über `ufw allow|deny|limit`
+und `ufw delete`. Die Unit bringt dafür mit, was die Sandbox sonst verbietet:
+`AF_NETLINK` (Netlink, über den `iptables`/`nft` spricht), `CAP_NET_ADMIN`,
+Schreibrechte auf `/etc/ufw` und ein eigenes `TMPDIR=/run/paneld`, weil `ufw`
+seine Regeldateien über eine `mkstemp`-Datei schreibt. Die Seite liest live —
+nach einem `ufw`-Aufruf auf der Kommandozeile genügt „Erneut versuchen“.
+
 ### 4.3 FRITZ!Box 5690 Pro: die Freigabe Schritt für Schritt
 
 Die 5690 Pro läuft mit FRITZ!OS 8; die Menüs heißen dort wie hier beschrieben.
@@ -872,6 +924,14 @@ wäre torn), `/etc/paneld` (Zertifikate) zusammen mit `/etc/kodimans/panel.toml`
 Dateien, die älter als 14 Tage sind, löscht derselbe Lauf. `PANEL_BACKUP_DIR`,
 `PANEL_BACKUP_KEEP_DAYS` und `PANEL_DB` überschreiben die Vorgaben.
 
+Die Namen tragen den Tag (`www-2026-11-30.tgz`). Läuft der Helfer an einem Tag
+ein zweites Mal — der Timer um 03:15, dann „Backup jetzt starten“ mittags —,
+hängt er die Uhrzeit an (`www-2026-11-30_170020.tgz`), statt die Kopie der Nacht
+zu überschreiben. Auf der Seite steht die Uhrzeit zusätzlich in der Spalte
+„Geändert“; ein neuer Lauf ist damit sofort als neue Zeile erkennbar. Löscht man
+eine Kopie und startet danach einen Lauf, entsteht eine **neue** Datei unter
+neuem Namen — die gelöschte kommt nicht zurück.
+
 Nächtlich laufen lassen — der mitgelieferte Timer ist absichtlich **nicht**
 aktiviert, weil Ziel und Aufbewahrung Betriebsentscheidung sind:
 
@@ -952,10 +1012,23 @@ sich in der UI löschen (das aktive nicht).
 **Upgrade**:
 
 ```bash
-sudo dpkg -i kodimans-panel_<neu>.deb   # Units werden daemon-reloaded
-sudo systemctl restart paneld panel-web
+sudo dpkg --force-confold -i kodimans-panel_<neu>.deb   # Units daemon-reload, Dienste neu gestartet
 sudo panelctl doctor
 ```
+
+`--force-confold` gehört dazu, wenn du das Upgrade aus einem Skript oder über
+`ssh host 'sudo dpkg -i …'` fährst: ohne Terminal bleibt `dpkg` an der
+Conffile-Frage zu `/etc/kodimans/panel.toml` stehen und wartet auf eine Antwort
+auf stdin — der Prozess sieht dann aus, als würde er hängen. Die Option behält
+deine Datei, was hier richtig ist: sie enthält ACME- und Site-Einstellungen,
+und das Paket bringt nur neue Schlüssel (`release_keep`, `notify_*`,
+`database_*`) mit. Diese nach dem Upgrade von Hand aus
+`packaging/etc/panel.toml` übernehmen.
+
+Der Postinst startet `paneld` und `panel-web` nach einem Upgrade neu
+(`try-restart`) — ohne das lag das neue Binary auf der Platte, während der alte
+Prozess weiterlief, und jeder Fix sah aus, als wäre er nie angekommen. Ein
+Dienst, den du absichtlich gestoppt hast, bleibt gestoppt.
 
 **Rollback eines Upgrades**: altes Paket installieren; `panel.db` bleibt
 kompatibel, weil Migrationen additiv sind.
@@ -973,8 +1046,12 @@ sudo dpkg -P kodimans-panel     # zusätzlich DB, /var/lib/paneld, /etc/paneld
 
 Die Units sind gehärtet (`ProtectSystem=strict`, `NoNewPrivileges`,
 `CapabilityBoundingSet`, `SystemCallFilter=@system-service`) und geben `paneld`
-nur frei, was es braucht: `/etc/nginx`, `/etc/paneld`, `/var/www`,
-`/var/lib/paneld`, `/var/lib/nginx`, `/var/log/nginx`, `/run/paneld`.
+nur frei, was es braucht: `/etc/nginx`, `/etc/paneld`, `/etc/php`, `/var/www`,
+`/var/lib/paneld`, `/var/lib/nginx`, `/var/log/nginx`, `/run/paneld`, `/etc/ufw`
+(für die Firewall-Seite) und `-/var/backups/kodimans-panel`. Dazu kommen
+`CAP_NET_ADMIN`, `RestrictAddressFamilies=…AF_NETLINK` und
+`TMPDIR=/run/paneld` — ohne diese drei scheitert `ufw` in der Sandbox, und zwar
+so, dass es nicht nach einem Rechteproblem aussieht (siehe 4.2).
 
 Prüfen:
 

@@ -78,6 +78,8 @@ pub struct Deployer {
     layout: Layout,
     releases: ReleaseManager,
     limits: DeployLimits,
+    /// Releases kept after a deploy (the active one included).
+    keep: usize,
 }
 
 impl Deployer {
@@ -86,12 +88,24 @@ impl Deployer {
     }
 
     pub fn with_limits(layout: Layout, limits: DeployLimits) -> Self {
+        Self::with_keep(layout, limits, KEEP_RELEASES)
+    }
+
+    /// History length for one site; `keep` below 1 would delete the release it
+    /// is supposed to keep, so it is clamped.
+    pub fn with_keep(layout: Layout, limits: DeployLimits, keep: usize) -> Self {
         let releases = ReleaseManager::new(layout.clone());
         Self {
             layout,
             releases,
             limits,
+            keep: keep.max(1),
         }
+    }
+
+    /// Releases kept after a deploy.
+    pub fn keep(&self) -> usize {
+        self.keep
     }
 
     pub fn layout(&self) -> &Layout {
@@ -290,7 +304,7 @@ impl Deployer {
 
     /// Drop old releases; failures are logged, never propagated.
     fn prune(&self, slug: &Slug) {
-        match self.releases.prune(slug, KEEP_RELEASES) {
+        match self.releases.prune(slug, self.keep) {
             Ok(removed) if !removed.is_empty() => tracing::info!(
                 slug = slug.as_str(),
                 removed = removed.len(),

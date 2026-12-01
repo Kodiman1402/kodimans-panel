@@ -35,14 +35,14 @@ pub const UNIT: &str = "panel-backup.service";
 /// Which part of the panel a file holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupKind {
-    /// `panel-YYYY-MM-DD.db` — consistent SQLite snapshot.
+    /// `panel-YYYY-MM-DD[_HHMMSS].db` — consistent SQLite snapshot.
     Database,
-    /// `paneld-etc-YYYY-MM-DD.tgz` — `/etc/paneld` (certificates) and
+    /// `paneld-etc-YYYY-MM-DD[_HHMMSS].tgz` — `/etc/paneld` (certificates) and
     /// `/etc/kodimans` (the daemon configuration).
     PaneldEtc,
-    /// `nginx-sites-YYYY-MM-DD.tgz` — `/etc/nginx/sites-available`.
+    /// `nginx-sites-YYYY-MM-DD[_HHMMSS].tgz` — `/etc/nginx/sites-available`.
     NginxSites,
-    /// `www-YYYY-MM-DD.tgz` — `/var/www` including the releases.
+    /// `www-YYYY-MM-DD[_HHMMSS].tgz` — `/var/www` including the releases.
     Www,
     /// Anything else in the directory: an older layout, a manual copy.
     Other,
@@ -54,7 +54,9 @@ pub struct BackupFile {
     /// File name only; the directory is known from the report.
     pub name: String,
     pub kind: BackupKind,
-    /// `YYYY-MM-DD` when the name carries one.
+    /// The day (`YYYY-MM-DD`) from the file name, `None` for unknown files.
+    /// A name with the `_HHMMSS` suffix of a second run that day reports the
+    /// day as well; the exact time is [`BackupFile::modified`].
     pub date: Option<String>,
     pub bytes: u64,
     /// Modification time in Unix seconds.
@@ -211,10 +213,12 @@ fn valid_name(name: &str) -> bool {
         && !name.contains('\0')
 }
 
-/// Kind and embedded date of a file name.
+/// Kind and embedded day of a file name.
 ///
 /// The patterns are the ones the helper writes and nothing else: a name that
-/// merely starts similarly must not pass for a database copy.
+/// merely starts similarly must not pass for a database copy. Only the day is
+/// returned, not the time: the table shows it in one column, and the exact
+/// write time is the file's mtime anyway.
 fn classify(name: &str) -> (BackupKind, Option<String>) {
     const PATTERNS: [(&str, &str, BackupKind); 4] = [
         ("paneld-etc-", ".tgz", BackupKind::PaneldEtc),
@@ -228,13 +232,36 @@ fn classify(name: &str) -> (BackupKind, Option<String>) {
             .strip_prefix(prefix)
             .and_then(|rest| rest.strip_suffix(suffix))
         {
-            if is_date(rest) {
-                return (kind, Some(rest.to_string()));
+            if let Some(day) = day_of(rest) {
+                return (kind, Some(day.to_string()));
             }
         }
     }
 
     (BackupKind::Other, None)
+}
+
+/// The day of `YYYY-MM-DD` or `YYYY-MM-DD_HHMMSS`.
+///
+/// Both shapes occur: copies written before the helper learned the time suffix
+/// carry the day only, newer ones add `_HHMMSS` so that a second run on the
+/// same day cannot overwrite the first one — a manual run at noon must not
+/// replace the copy the nightly timer wrote.
+fn day_of(value: &str) -> Option<&str> {
+    let (day, time) = match value.split_once('_') {
+        Some((day, time)) => (day, Some(time)),
+        None => (value, None),
+    };
+
+    if !is_date(day) {
+        return None;
+    }
+
+    match time {
+        None => Some(day),
+        Some(time) if is_time(time) => Some(day),
+        Some(_) => None,
+    }
 }
 
 /// `true` for exactly `YYYY-MM-DD`.
@@ -247,6 +274,11 @@ fn is_date(value: &str) -> bool {
             .iter()
             .enumerate()
             .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit())
+}
+
+/// `true` for exactly `HHMMSS`, the suffix [`day_of`] accepts after `_`.
+fn is_time(value: &str) -> bool {
+    value.len() == 6 && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -283,6 +315,24 @@ mod tests {
                 "2026-11-29",
             ),
             ("www-2026-11-29.tgz", BackupKind::Www, "2026-11-29"),
+            // A second run on the same day carries the time; only the day is
+            // reported, the exact time is the file's mtime.
+            (
+                "panel-2026-11-29_170020.db",
+                BackupKind::Database,
+                "2026-11-29",
+            ),
+            (
+                "paneld-etc-2026-11-29_170020.tgz",
+                BackupKind::PaneldEtc,
+                "2026-11-29",
+            ),
+            (
+                "nginx-sites-2026-11-29_170020.tgz",
+                BackupKind::NginxSites,
+                "2026-11-29",
+            ),
+            ("www-2026-11-29_170020.tgz", BackupKind::Www, "2026-11-29"),
         ] {
             let (got, got_date) = classify(name);
             assert_eq!(got, kind, "{name}");
@@ -300,6 +350,14 @@ mod tests {
             "PANEL-2026-11-29.db",
             "panel-2026-11-29.tar.gz",
             "panel-20261129.db",
+            // A suffix that is not exactly `HHMMSS` is not a helper name.
+            "panel-2026-11-29_17.db",
+            "panel-2026-11-29_1700.db",
+            "panel-2026-11-29_1700200.db",
+            "panel-2026-11-29_17002a.db",
+            "panel-2026-11-29_17-00-20.db",
+            "panel-2026-11-29_.db",
+            "panel-2026-11-29_170020_1.db",
             "readme.txt",
         ] {
             let (kind, date) = classify(name);
@@ -372,6 +430,12 @@ mod tests {
             "20261129",
         ] {
             assert!(!is_date(bad), "{bad}");
+        }
+
+        assert!(is_time("170020"));
+        assert!(is_time("000000"));
+        for bad in ["1700200", "17002", "17:00:20", "17002a", ""] {
+            assert!(!is_time(bad), "{bad}");
         }
     }
 

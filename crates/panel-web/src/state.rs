@@ -19,8 +19,8 @@ use crate::hook::HookLimiter;
 pub struct AppState {
     pub config: Config,
     pub layout: Layout,
-    /// IPC token if it was already there at startup; `call` re-reads the file
-    /// when this is `None`, so the field is only a fast path.
+    /// IPC token as read at startup. Only a fallback: [`call`] prefers the file
+    /// on disk, because `paneld` writes a new token when it restarts.
     pub token: Option<String>,
     pub db: Db,
     /// Server secret for CSRF derivation, persisted in `settings`.
@@ -138,6 +138,19 @@ fn token_from_disk(path: &std::path::Path) -> Option<String> {
     }
 }
 
+/// The token to authenticate the next call with.
+///
+/// The file wins over the copy from startup: `paneld` generates a new token on
+/// every start, so a cached one turns every request into an authentication
+/// error after `systemctl restart paneld` — the UI would report the daemon as
+/// unreachable until `panel-web` restarted too. Reading it per call costs one
+/// `open(2)` on tmpfs, which is nothing next to the socket round trip. The
+/// startup value stays as the fallback for a token file that is not reachable
+/// from here (tests) or has disappeared.
+fn token_for_call(path: &std::path::Path, cached: Option<&str>) -> Option<String> {
+    token_from_disk(path).or_else(|| cached.map(str::to_string))
+}
+
 /// Send one request to `paneld` on a fresh connection.
 ///
 /// One connection per request keeps the web layer stateless; the daemon forks a
@@ -147,15 +160,13 @@ pub async fn call(
     request: &Request,
 ) -> std::result::Result<IpcResponse, DaemonError> {
     let socket = state.layout.socket_path();
-    let token = match state.token.as_deref() {
-        Some(token) => token.to_string(),
-        None => token_from_disk(&state.layout.token_path()).ok_or_else(|| {
+    let token =
+        token_for_call(&state.layout.token_path(), state.token.as_deref()).ok_or_else(|| {
             DaemonError::Unavailable(format!(
                 "Kein IPC-Token unter {} — paneld wurde noch nicht gestartet.",
                 state.layout.token_path().display()
             ))
-        })?,
-    };
+        })?;
 
     let mut client = Client::connect(&socket, &token).await.map_err(|err| {
         DaemonError::Unavailable(format!(
@@ -274,6 +285,22 @@ mod tests {
         assert_eq!(token_from_disk(&path), None);
         std::fs::write(&path, "   \n").unwrap();
         assert_eq!(token_from_disk(&path), None);
+    }
+
+    #[test]
+    fn the_token_file_wins_over_the_startup_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ipc.token");
+        // paneld restarted and wrote a new token: the stale copy must not win.
+        std::fs::write(&path, "neu\n").unwrap();
+        assert_eq!(token_for_call(&path, Some("alt")).as_deref(), Some("neu"));
+        // Nothing on disk: the startup value is still better than nothing.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(token_for_call(&path, Some("alt")).as_deref(), Some("alt"));
+        assert_eq!(token_for_call(&path, None), None);
+        // An empty file counts as absent, so the fallback applies again.
+        std::fs::write(&path, "\n").unwrap();
+        assert_eq!(token_for_call(&path, Some("alt")).as_deref(), Some("alt"));
     }
 
     #[test]

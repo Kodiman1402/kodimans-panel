@@ -50,7 +50,16 @@ case "$1" in
       systemctl --system enable paneld.service panel-web.service >/dev/null 2>&1 || true
     fi
     if command -v deb-systemd-invoke >/dev/null 2>&1; then
-      deb-systemd-invoke start paneld.service panel-web.service >/dev/null || true
+      # On an upgrade the old daemon is still running: `start` does nothing for
+      # a service that is already active, so the new binary would sit on disk
+      # unused and every fix would look like it never arrived. `try-restart`
+      # restarts only what runs — an admin who stopped the panel keeps it
+      # stopped. `$2` is the previously installed version, empty on install.
+      if [ -n "${2:-}" ]; then
+        deb-systemd-invoke try-restart paneld.service panel-web.service >/dev/null || true
+      else
+        deb-systemd-invoke start paneld.service panel-web.service >/dev/null || true
+      fi
     fi
     ;;
 

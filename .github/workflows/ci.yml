@@ -3,6 +3,8 @@ name: CI
 on:
   push:
     branches: [main]
+    # Release tags carry the source-tarball job; everything else runs on main.
+    tags: ["v*"]
   pull_request:
 
 env:
@@ -269,3 +271,38 @@ jobs:
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  # Source tarball per release tag. The public APT repository only carries the
+  # .deb; a packager, an offline host or a mirror needs the tree the tag points
+  # at. `git archive` writes exactly that, without `.git` and without the
+  # working-tree extras.
+  tarball:
+    name: source tarball
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The tag itself must be in the clone, not just the commit.
+          fetch-depth: 0
+      - name: build the tarball
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          name="kodimans-panel-${version}"
+          git archive --format=tar.gz --prefix="${name}/" -o "${name}.tar.gz" "${GITHUB_REF_NAME}"
+          sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256"
+          echo "TARBALL=${name}.tar.gz" >> "$GITHUB_ENV"
+      - name: attach to the release page
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # The page is opened as a draft first: notes are written by hand, and
+          # a published release without notes is worse than a link that 404s.
+          gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 \
+            || gh release create "${GITHUB_REF_NAME}" --draft --title "${GITHUB_REF_NAME}" \
+                 --notes "Release notes folgen; Assets kommen aus der CI."
+          gh release upload "${GITHUB_REF_NAME}" "${TARBALL}" "${TARBALL}.sha256" --clobber

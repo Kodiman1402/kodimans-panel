@@ -15,6 +15,12 @@ use sha2::{Digest, Sha256};
 pub const SESSION_COOKIE: &str = "rp_session";
 /// Name of the CSRF cookie used before a session exists (setup / login).
 pub const CSRF_COOKIE: &str = "rp_csrf";
+/// Name of the short-lived cookie that carries a password-verified login
+/// through the second factor.
+pub const PENDING_COOKIE: &str = "rp_pending";
+/// How long the second factor may take. Long enough to find a phone, short
+/// enough that a stolen cookie is worthless.
+pub const PENDING_TTL_SECS: i64 = 5 * 60;
 /// Absolute session lifetime in seconds (12 h).
 pub const SESSION_TTL_SECS: i64 = 12 * 60 * 60;
 /// Lifetime of the pre-auth CSRF cookie in seconds (15 min).
@@ -35,7 +41,8 @@ pub fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn random_bytes(len: usize) -> Vec<u8> {
+/// The OS CSPRNG; callers that need a raw secret (TOTP) use it directly.
+pub(crate) fn random_bytes(len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; len];
     if getrandom::getrandom(&mut buf).is_err() {
         // The OS CSPRNG is unavailable: refuse to continue with weak secrets.
@@ -112,6 +119,51 @@ pub fn session_cookie(token: &str, secure: bool) -> String {
 pub fn clear_session_cookie(secure: bool) -> String {
     let secure = if secure { "; Secure" } else { "" };
     format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}")
+}
+
+/// HMAC-SHA256 over the pending-login fields, keyed with the server secret.
+///
+/// The cookie is stateless on purpose: a table for five-minute rows would need
+/// cleanup and would not be safer — the value is useless without the code.
+fn pending_mac(secret: &str, user_id: i64, expires_at: i64) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+    let tag = ring::hmac::sign(&key, format!("pending|{user_id}|{expires_at}").as_bytes());
+    hex(tag.as_ref())
+}
+
+/// Cookie value proving that the password was correct: `<id>.<expiry>.<mac>`.
+pub fn pending_value(secret: &str, user_id: i64, expires_at: i64) -> String {
+    format!(
+        "{user_id}.{expires_at}.{}",
+        pending_mac(secret, user_id, expires_at)
+    )
+}
+
+/// Verify a pending cookie and return the user id while it is valid.
+pub fn pending_user(secret: &str, value: &str, now: i64) -> Option<i64> {
+    let mut parts = value.split('.');
+    let user_id: i64 = parts.next()?.parse().ok()?;
+    let expires_at: i64 = parts.next()?.parse().ok()?;
+    let mac = parts.next()?;
+    // A fourth field means somebody appended something; refuse instead of
+    // interpreting the prefix.
+    if parts.next().is_some() || expires_at <= now {
+        return None;
+    }
+    const_eq(&pending_mac(secret, user_id, expires_at), mac).then_some(user_id)
+}
+
+pub fn pending_cookie(value: &str, secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!(
+        "{PENDING_COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict; \
+         Max-Age={PENDING_TTL_SECS}{secure}"
+    )
+}
+
+pub fn clear_pending_cookie(secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!("{PENDING_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}")
 }
 
 pub fn csrf_cookie(token: &str, secure: bool) -> String {
@@ -337,6 +389,27 @@ mod tests {
         assert!(session_cookie("abc", true).ends_with("; Secure"));
         assert!(clear_session_cookie(true).ends_with("; Secure"));
         assert!(csrf_cookie("t", true).ends_with("; Secure"));
+    }
+
+    /// The password step hands out a signed five-minute proof, not a session.
+    #[test]
+    fn pending_values_are_signed_bound_and_expire() {
+        let value = pending_value("secret", 7, 1_000);
+        assert_eq!(pending_user("secret", &value, 999), Some(7));
+        assert_eq!(pending_user("secret", &value, 1_000), None, "expired");
+        assert_eq!(pending_user("other", &value, 999), None, "wrong key");
+        assert_eq!(pending_user("secret", "7.1000", 999), None, "no mac");
+
+        // Switching the user id invalidates the signature.
+        let tampered = value.replacen("7.", "8.", 1);
+        assert_eq!(pending_user("secret", &tampered, 999), None);
+
+        let cookie = pending_cookie(&value, false);
+        assert!(cookie.starts_with(&format!("{PENDING_COOKIE}={value}")));
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains(&format!("Max-Age={PENDING_TTL_SECS}")));
+        assert!(clear_pending_cookie(true).ends_with("; Secure"));
+        assert!(clear_pending_cookie(false).contains("Max-Age=0"));
     }
 
     #[test]

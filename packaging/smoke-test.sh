@@ -57,6 +57,26 @@ for unit in paneld panel-web; do
     || fail "$unit is not enabled — the panel would not come back after a reboot"
 done
 
+# The Firewall page talks to the packet filter through the daemon, so the
+# sandbox has to allow it: AF_NETLINK for `iptables`, CAP_NET_ADMIN to change
+# rules, /etc/ufw to persist them and a writable TMPDIR because ufw writes its
+# files through `mkstemp`. A missing piece is invisible to `is-active`: the page
+# shows "Couldn't determine iptables version" or a rule silently disappears on
+# the next `ufw reload`.
+step "firewall wiring"
+unit_file=$(systemctl show -p FragmentPath --value paneld.service)
+for needle in \
+  "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK" \
+  "CAP_NET_ADMIN" \
+  "Environment=TMPDIR=/run/paneld" \
+  "/etc/ufw" \
+  "/run/ufw.lock" \
+  "/run/mysqld"; do
+  grep -qF -- "$needle" "$unit_file" \
+    || fail "paneld.service is missing '$needle' — the firewall or database page cannot work"
+done
+printf '  netlink, CAP_NET_ADMIN, /etc/ufw, TMPDIR and /run/mysqld are wired\n'
+
 step "permissions"
 for path in /run/paneld/paneld.sock /run/paneld/ipc.token; do
   wait_for "$path" || fail "$path does not exist after 30s (paneld did not start)"

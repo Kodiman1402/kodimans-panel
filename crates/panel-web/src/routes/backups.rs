@@ -19,7 +19,7 @@ use crate::db::unix_now;
 use crate::http::{forbidden, html, internal_error, not_found, redirect};
 use crate::routes::page_for;
 use crate::state::{self, DaemonError, SharedState};
-use crate::view::{self, Flash};
+use crate::view::{self, Flash, Nav};
 
 use super::guard_write;
 use super::sites::CsrfOnly;
@@ -57,7 +57,8 @@ fn flash(query: &BackupQuery) -> Option<Flash<'static>> {
         (Some("started"), _) => Some(Flash {
             ok: true,
             text: "Backup gestartet. Der Helfer schreibt zuerst die Datenbank; lade die Seite in \
-                   ein paar Sekunden neu, um den neuen Stand zu sehen.",
+                   ein paar Sekunden neu, um den neuen Stand zu sehen. Liegt für heute schon \
+                   eine Kopie, trägt die neue die Uhrzeit im Namen.",
         }),
         (_, Some("start")) => Some(Flash {
             ok: false,
@@ -77,7 +78,7 @@ fn flash(query: &BackupQuery) -> Option<Flash<'static>> {
         (Some("deleted"), _) => Some(Flash {
             ok: true,
             text: "Backup gelöscht. Die Datei ist endgültig weg; der nächste Lauf schreibt eine \
-                   neue Kopie des aktuellen Stands.",
+                   neue Kopie des aktuellen Stands unter eigenem Namen.",
         }),
         (_, Some("delete")) => Some(Flash {
             ok: false,
@@ -98,7 +99,7 @@ pub async fn page(
     };
 
     let csrf = session.csrf(&state);
-    let page = page_for(&state, &session, &csrf, "Backups");
+    let page = page_for(&state, &session, &csrf, "Backups", Nav::Backups);
 
     // The restore form needs the sites to choose from; a viewer never sees it,
     // so there is no reason to read them.
@@ -229,7 +230,7 @@ pub async fn delete_confirm(
     };
 
     let csrf = session.csrf(&state);
-    let page = page_for(&state, &session, &csrf, "Backup löschen");
+    let page = page_for(&state, &session, &csrf, "Backup löschen", Nav::Backups);
     html(
         StatusCode::OK,
         view::backup_delete(&page, &entry, unix_now(), &csrf),

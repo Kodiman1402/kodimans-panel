@@ -1,12 +1,13 @@
 # Release-Checkliste
 
-Stand: Phase 5 abgeschlossen, **v0.1.8 getaggt** (Tag vom 30.11.2026). Das
-`.deb` ist in der Test-VM gebaut und geprüft, das APT-Repository lokal signiert
-und gegengeprüft; offen ist nur der Upload auf die feste Repo-Adresse.
-Öffentlich wird ein Einzel-Commit des Stands 0.1.8 im Repository
-`Kodiman1402/kodimans-panel`; die Entwicklungshistorie und das Betriebstagebuch
-bleiben im internen Repository. Diese Liste ist die Reihenfolge, in der aus
-dem Arbeitsstand ein Release wird.
+Stand: **v0.1.13 veröffentlicht** (1. Dezember 2026). Öffentlich wird ein
+Einzel-Commit des Stands 0.1.13 im Repository `Kodiman1402/kodimans-panel`,
+getaggt als `v0.1.13`; die Entwicklungshistorie und das Betriebstagebuch bleiben
+im internen Repository. Das `.deb` liegt im signierten APT-Repository
+(`https://kodiman1402.github.io/kodimans-panel-apt`, Fingerprint
+`84E59B6FC4ABC13A66E6877638D2F1971AF657DF`), das Quell-Tarball samt SHA-256 an
+der Release-Seite. Diese Liste ist die Reihenfolge, in der aus dem Arbeitsstand
+ein Release wird.
 
 ## 1. Vor der ersten Veröffentlichung
 
@@ -160,10 +161,11 @@ Passphrase) — das gehört an einen zweiten Ort, getrennt vom Rechner, auf dem
 signiert wird, und ohne die Passphrase ist es wertlos, also nicht daneben
 ablegen.
 
-Ein Vorläufer ohne Passphrase liegt unverändert unter
+Ein Vorläufer ohne Passphrase lag unter
 `~/.gnupg/kodimans-panel-archive.prepassphrase-20261130`. Er hat nie einen
-Client erreicht; löschen, sobald das Repository unter der festen Adresse
-steht. Ein Passphraseschutz lässt sich nachträglich setzen
+Client erreicht und ist gelöscht, seit das Repository unter der festen Adresse
+steht; das passphrasegeschützte Backup bleibt der einzige Zweitschlüssel.
+Ein Passphraseschutz lässt sich notfalls nachträglich setzen
 (`gpg --homedir … --passwd`), ohne den Fingerprint zu ändern — nach dem ersten
 Client ist ein *Schlüsselwechsel* dagegen Handarbeit auf jeder Maschine, weil
 dort `signed-by=` auf die importierte Datei zeigt und apt `NO_PUBKEY` meldet.
@@ -181,14 +183,18 @@ APT_GPG_PASSPHRASE_FILE=/root/.panel-archive.pass \
 ```
 
 `build-repo.sh` kopiert jedes übergebene `.deb` in `pool/main/<prefix>/<name>/`
-(`lib*` → vier Zeichen, sonst der erste Buchstabe, wie Debian), indexiert mit
-`--multiversion` — alte Versionen bleiben drin, damit ein Rollback per
-`=version` geht — und schreibt `dists/stable/Release` mit `SHA256`-Sektion,
-`Release.gpg` und `InRelease`. Direkt danach prüft es die eigene Signatur
-(`gpg --verify`) und bricht ab, wenn sie nicht stimmt; ein halb signiertes
-Repository wird so nie veröffentlicht. `Date:` ist die einzige Zeile, die sich
-bei gleichem Inhalt ändert — Reproduzierbarkeit ist hier kein Ziel, die Signatur
-soll den Stand zertifizieren.
+(`lib*` → vier Zeichen, sonst der erste Buchstabe, wie Debian), indiziert den
+**ganzen** Pool mit `--multiversion` — alte Versionen bleiben drin, damit ein
+Rollback per `=version` geht — und schreibt `dists/stable/Release` mit
+`SHA256`-Sektion, `Release.gpg` und `InRelease`. Direkt danach prüft es die
+eigene Signatur (`gpg --verify`) und bricht ab, wenn sie nicht stimmt; ein halb
+signiertes Repository wird so nie veröffentlicht. `Date:` ist die einzige Zeile,
+die sich bei gleichem Inhalt ändert — Reproduzierbarkeit ist hier kein Ziel, die
+Signatur soll den Stand zertifizieren.
+
+`selftest.sh --deb …` läuft **ohne** `sudo`: als root warnt apt über den
+unsandbaren Download (`_apt` darf das temporäre Verzeichnis nicht lesen), und
+der Test wertet jede Warnung als Fehler.
 
 Veröffentlichen heißt: den Inhalt von `dist/apt/` so ausliefern, dass
 `https://<domain>/dists/stable/InRelease` erreichbar ist (Webserver, Bucket/CDN,
@@ -309,6 +315,10 @@ Erst danach: Release-Notes aus `CHANGELOG.md`, `.deb` und Tarball anhängen.
 Anhänge nicht aus dem Arbeitsbaum, sondern aus einem sauberen Checkout des Tags
 bauen (`git archive` + `cargo build --release --locked`).
 
+Seit 0.1.13 hängt der CI-Job `tarball` bei jedem `v*`-Tag das Quell-Tarball
+samt `.sha256` an die Release-Seite und legt sie als Draft an, wenn sie noch
+fehlt. Das `.deb` kommt weiter aus dem Workflow-Artefakt `kodimans-panel-deb`.
+
 Seit 0.1.3 legt der `package`-Job das `.deb` samt `SHA256SUMS` als
 Workflow-Artefakt ab: Actions → Lauf des Commits → Artifacts →
 `kodimans-panel-deb`. Das ist der Anhang, der zum Tag gehört, und die Prüfsumme
@@ -346,5 +356,6 @@ paketiert.
       Submodules in einer Ebene (0.1.7) sind erledigt; der eigene FPM-Pool je
       Site, der Restore aus dem Backup und das Dashboard-Monitoring samt
       Security-Headern sind es seit 0.1.8. `X-Hub-Signature-256` ist
-      seit 0.1.3 implementiert. Offen bleiben `ssh://`/Deploy-Keys, rekursive
-      Submodules und ein Tarball-Release-Workflow pro Tag.
+      seit 0.1.3 implementiert, EAB und das ACME-Backoff seit 0.1.13. Offen
+      bleiben `ssh://` mit Deploy-Keys und rekursive Submodules; der
+      Tarball-Release-Workflow pro Tag ist der CI-Job `tarball`.

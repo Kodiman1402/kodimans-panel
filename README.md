@@ -224,6 +224,10 @@ Let's Encrypt (ACME http-01):
 # panel.toml
 acme_email = "admin@example.com"                 # schaltet ACME ein (Pflicht)
 # acme_directory = "https://acme-staging-v02.api.letsencrypt.org/directory"  # Staging
+# CAs mit External Account Binding (ZeroSSL, Google Trust Services): beide
+# Zeilen genau so, wie die CA sie ausgibt — oder keine von beiden.
+# acme_eab_kid = "kid-von-der-ca"
+# acme_eab_hmac = "base64url-schluessel-von-der-ca"
 ```
 
 ```bash
@@ -240,9 +244,11 @@ Panel-Konto unter `<root>/certs/acme-account.json` (`0600`).
 
 `paneld` prüft beim Start und danach alle sechs Stunden, ob ein Zertifikat in
 weniger als 30 Tagen abläuft, und erneuert es im Hintergrund. Erneuerung nutzt
-den laufenden Vhost und unterbricht die Site nicht. Zum Ausprobieren ohne
-Rate-Limit-Risiko `acme_directory` auf die Staging-URL setzen (Zertifikate sind
-dort nicht vertrauenswürdig). Ohne `acme_email` ist ACME aus; das Dashboard
+den laufenden Vhost und unterbricht die Site nicht. Ein Fehlversuch wird nicht
+im nächsten Takt wiederholt, sondern nach 12 h, 24 h, 48 h und dann alle 72 h —
+so läuft ein DNS- oder Port-80-Fehler nicht ins Rate-Limit des CA. Zum
+Ausprobieren ohne Rate-Limit-Risiko `acme_directory` auf die Staging-URL setzen
+(Zertifikate sind dort nicht vertrauenswürdig). Ohne `acme_email` ist ACME aus; das Dashboard
 zeigt dann eine Warnung und `tls = acme` wird mit `acme_not_configured`
 abgelehnt.
 

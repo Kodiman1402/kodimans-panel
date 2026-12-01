@@ -12,7 +12,7 @@ use panel_ipc::{Request, Response as IpcResponse};
 use crate::http::{html, internal_error, redirect};
 use crate::routes::page_for;
 use crate::state::{self, SharedState};
-use crate::view;
+use crate::view::{self, Nav};
 
 pub async fn page(State(state): State<SharedState>, headers: HeaderMap) -> Response {
     let Some(session) = state::session(&state, &headers).await else {
@@ -26,7 +26,7 @@ pub async fn page(State(state): State<SharedState>, headers: HeaderMap) -> Respo
     };
 
     let csrf = session.csrf(&state);
-    let page = page_for(&state, &session, &csrf, "Zertifikate");
+    let page = page_for(&state, &session, &csrf, "Zertifikate", Nav::Certificates);
 
     match state::call(&state, &Request::CertificateList).await {
         Ok(IpcResponse::Certificates(report)) => {

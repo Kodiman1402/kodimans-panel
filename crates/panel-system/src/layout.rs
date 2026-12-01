@@ -27,6 +27,14 @@ pub struct Layout {
     pub php_run: PathBuf,
     /// Staging directory for uploads (`root/uploads`, `0700`).
     pub uploads: PathBuf,
+    /// Directory for the per-site cron files. Production uses `/etc/cron.d`
+    /// (cron only reads that directory); a sandbox keeps them below `root` so
+    /// that tests never touch the host's cron table.
+    pub cron_dir: PathBuf,
+    /// Directory for the cron output of each site. Kept apart from nginx's logs
+    /// (`/var/log/kodimans` in production) because the jobs run as the site's
+    /// user and nginx's log directory belongs to root:adm.
+    pub cron_logs: PathBuf,
     pub db: PathBuf,
 }
 
@@ -70,6 +78,18 @@ impl Layout {
             ProfileKind::Dev | ProfileKind::LocalNginx => run.join("php"),
         };
 
+        // cron(8) only reads `/etc/cron.d`; a sandbox keeps its job files below
+        // `root` so that a test or a developer run cannot schedule anything.
+        let (cron_dir, cron_logs) = match profile {
+            ProfileKind::Production => (
+                PathBuf::from("/etc/cron.d"),
+                PathBuf::from("/var/log/kodimans"),
+            ),
+            ProfileKind::Dev | ProfileKind::LocalNginx => {
+                (root.join("cron.d"), nginx_prefix.join("logs"))
+            }
+        };
+
         Self {
             profile,
             db: root.join("panel.db"),
@@ -85,6 +105,8 @@ impl Layout {
             ssl,
             run,
             php_run,
+            cron_dir,
+            cron_logs,
             root,
         }
     }
@@ -162,6 +184,20 @@ impl Layout {
         self.logs.join(format!("{}.php-error.log", slug.as_str()))
     }
 
+    /// `<cron_dir>/kodimans-<slug>` — the file cron(8) reads.
+    ///
+    /// The `kodimans-` prefix keeps the panel's jobs apart from the
+    /// distribution's (`/etc/cron.d/e2scrub_all`, …) and lets a purge remove
+    /// exactly what the panel wrote.
+    pub fn cron_file(&self, slug: &Slug) -> PathBuf {
+        self.cron_dir.join(format!("kodimans-{}", slug.as_str()))
+    }
+
+    /// `<cron_logs>/<slug>.cron.log` — stdout/stderr of the site's jobs.
+    pub fn cron_log(&self, slug: &Slug) -> PathBuf {
+        self.cron_logs.join(format!("{}.cron.log", slug.as_str()))
+    }
+
     /// Create every directory the panel needs (idempotent).
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         self.ensure_dirs_for(None)
@@ -186,6 +222,12 @@ impl Layout {
             &self.uploads,
         ] {
             std::fs::create_dir_all(dir)?;
+        }
+
+        // A sandbox owns its cron directory; `/etc/cron.d` and `/var/log/kodimans`
+        // belong to the package, which creates them in `postinst`.
+        if self.profile != ProfileKind::Production {
+            std::fs::create_dir_all(&self.cron_dir)?;
         }
 
         for temp in ["client_body", "proxy", "fastcgi", "uwsgi", "scgi"] {
@@ -246,6 +288,12 @@ mod tests {
         );
         assert_eq!(layout.db, root.join("panel.db"));
         assert_eq!(layout.uploads, root.join("uploads"));
+        assert_eq!(layout.cron_dir, root.join("cron.d"));
+        assert_eq!(layout.cron_file(&slug()), root.join("cron.d/kodimans-demo"));
+        assert_eq!(
+            layout.cron_log(&slug()),
+            root.join("nginx/logs/demo.cron.log")
+        );
         assert!(layout.socket_path().starts_with(&layout.root));
     }
 
@@ -271,6 +319,15 @@ mod tests {
         assert_eq!(
             layout.php_socket(&slug()),
             PathBuf::from("/run/php/demo.sock")
+        );
+        assert_eq!(layout.cron_dir, PathBuf::from("/etc/cron.d"));
+        assert_eq!(
+            layout.cron_file(&slug()),
+            PathBuf::from("/etc/cron.d/kodimans-demo")
+        );
+        assert_eq!(
+            layout.cron_log(&slug()),
+            PathBuf::from("/var/log/kodimans/demo.cron.log")
         );
     }
 

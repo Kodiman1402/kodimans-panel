@@ -160,6 +160,33 @@ direkt in `panel.db`:
    (`create_if_missing(false)`), sonst hinterließe ein falscher `--config`-Pfad
    eine leere Datei, die die UI anschließend migriert.
 
+## Zwei-Faktor-Anmeldung
+
+TOTP nach RFC 6238, kompatibel mit den üblichen Apps: SHA-1, sechs Stellen,
+30 Sekunden, ein Schritt Toleranz in jede Richtung (`panel-web/src/totp.rs`).
+`ring` liefert den HMAC; Base32 und die dynamische Trunkierung sind die
+einzigen selbst geschriebenen Teile und gegen die RFC-Vektoren getestet.
+
+Der Zustand liegt auf `users`: `totp_secret` (Base32, 160 Bit) existiert seit
+Migration 0001, `totp_confirmed_at` und `totp_last_step` kommen mit 0006 dazu.
+**Ein Secret ist erst ein Faktor, wenn es bestätigt wurde** — ein abgebrochenes
+Setup kann niemanden aussperren. `totp_last_step` ist der Replay-Schutz: ein
+Code, der schon einmal akzeptiert wurde, gilt innerhalb seines Fensters nicht
+erneut.
+
+Der Login ist zweistufig, ohne die Sitzung vorzuziehen: `POST /login` prüft das
+Passwort und beantwortet Erfolg mit einem **signierten Fünf-Minuten-Cookie**
+(`rp_pending`, `<id>.<ablauf>.<hmac>` mit HMAC-SHA256 über das Server-Secret)
+statt mit einer Sitzung. `POST /login/2fa` prüft Code oder Wiederherstellungscode
+und erst dann entsteht die Sitzung; der Pending-Cookie wird gelöscht. Die
+Fehlversuchsbremse ist dieselbe wie beim Passwort (Konto+Client, Client).
+
+Acht Wiederherstellungscodes (`XXXXX-XXXXX`, 50 Bit, Alphabet ohne `0/O/1/I`)
+werden beim Bestätigen genau einmal angezeigt und als Argon2-Hash gespeichert;
+jeder Code gilt einmal. Abschalten verlangt Passwort **und** Code. Aktivierung,
+Deaktivierung und Passwortwechsel rufen `delete_other_sessions` — eine Sitzung,
+die den zweiten Faktor nie gesehen hat, überlebt die Änderung nicht.
+
 ## Audit-Log
 
 `audit_log` (Migration 0001) ist append-only: `panel-web` schreibt, es gibt kein
@@ -335,6 +362,50 @@ zu ersetzen.
 Panel. Die Anleitung dort (`docs/INSTALL-UBUNTU.md`, Abschnitt 4.4) zeigt die
 Bremse vor dem Login der UI; für Sites ist sie eine Host-Entscheidung.
 
+## Benachrichtigungen
+
+`panel_system::notify` ist die halbe Seite, die nicht die Oberfläche ist: Wer
+nicht hinsieht, erfährt von einem vollen Speicher nichts. `paneld` scannt alle
+zehn Minuten (`crates/paneld/src/alerts.rs`) Backup-Alter, Zertifikate,
+Speicherplatz, Firewall-Zustand und ACME-Fehler und vergleicht das Ergebnis mit
+dem Zustand in `<root>/notify.json`.
+
+Die Buchhaltung ist pro **Thema**, nicht pro Lauf: ein neues Thema wird einmal
+gemeldet (ab `notify_min_level`), ein verschwundenes einmal als erledigt. Ohne
+diesen Vergleich ergäbe ein voller Speicher 144 Mails am Tag und würde nach
+einer Woche gefiltert. Nach einer fehlgeschlagenen Zustellung wird das Thema
+*nicht* als gemeldet vermerkt — der nächste Lauf versucht es erneut.
+
+Zustellung ist ein Prozess, keine Bibliothek: `sendmail -t` (Header im Body)
+beziehungsweise `curl --data-binary @-`. Beide Pfade sind konfigurierbar und in
+Tests durch Stubs ersetzt; ein kaputter Kanal macht höchstens die Benachrichtigung
+kaputt, nie den Daemon. Die Weboberfläche liest `notify.json` direkt (der
+Daemon hält beim Senden keinen Lock, den die Statusseite braucht) und bietet
+einen auditierten Testknopf.
+
+## Besitzrechte
+
+Jeder Deploy-Pfad entpackt als root: ein Upload-ZIP, ein Git-Checkout, ein
+rückgesichertes Tarball. PHP-FPM läuft als `web_user` und kann in ein
+root-eigenes `wp-content/` nicht schreiben — der klassische „permission
+denied“-Fehler nach dem ersten Deploy. `paneld` ruft nach dem Commit deshalb
+`chown_tree` auf (`panel_system::ownership`): rekursiv, `lchown` für Symlinks,
+niemals einem Link folgend (ein Link auf `/etc/shadow` darf nicht dazu führen,
+dass root die Datei an `www-data` übergibt). Ein Fehler wird geloggt und die
+Site-Seite bietet „Berechtigungen reparieren“ (`Request::SiteChown`), das
+dasselbe für das aktive Release wiederholt; der Dateimodus bleibt unverändert.
+
+## Datenbanken
+
+`panel_system::database` baut SQL für den `mysql`-Client; Namen entstehen aus
+dem validierten Slug (`site_<slug>`, `s_<slug>`, bei langen Slugs mit
+FNV-1a-Suffix, damit das 32-Zeichen-Limit von MariaDB-Konten hält). Der Daemon
+prüft die Präfixe und führt `DROP`/`ALTER` nur über diese abgeleiteten Namen
+aus — ein Request kann keine fremde Datenbank benennen. Passwörter erzeugt der
+OS-CSPRNG (24 Zeichen, ohne `0/O/1/l/I`), die UI speichert sie, der Daemon nicht.
+`/run/mysqld` steht in `ReadWritePaths`; Debian authentifiziert `root` über den
+Socket, deshalb gibt es kein Datenbank-Passwort in `panel.toml`.
+
 ## TLS und ACME (Let's Encrypt)
 
 Beide Aussteller schreiben dasselbe Paar `<ssl>/<slug>/{fullchain,privkey}.pem`
@@ -364,12 +435,22 @@ selbstsignierten Weg ab, ACME liegt in `panel_system::acme`.
 * Ein Konto pro CA und Panel: `<ssl>/acme-account.json` (`0600`) mit den
   `AccountCredentials` von `instant-acme`; Kontakt ist `mailto:<acme_email>`,
   die ToS werden akzeptiert.
+* CAs mit External Account Binding bekommen `acme_eab_kid` und
+  `acme_eab_hmac` (beide oder keine) aus `panel.toml`. Der HMAC wird als
+  Base64url dekodiert (auch mit Padding oder umbrochen), Länge 16–64 Byte; die
+  Prüfung passiert beim Start, damit ein halb gesetzter Schlüssel nicht erst
+  beim ersten Zertifikat auffällt.
 * `AcmeIssuer::pending_renewals` liest `<ssl>/*/acme.json`. Selbstsignierte
   Zertifikate haben keine Metadaten und werden nie angefasst.
 * `paneld` startet beim Hochfahren und danach alle 6 Stunden einen
   `spawn_blocking`-Lauf. Erneuerung braucht **keinen** Bootstrap: jeder
   gerenderte TLS-Vhost beantwortet den Challenge-Pfad auf Port 80. Nach Erfolg
   ein `reload`, damit nginx die neuen Dateien liest.
+* Nach einem Fehlversuch gilt pro Site ein Backoff (`paneld::backoff`):
+  12 h, 24 h, 48 h, danach 72 h, in-memory und nur für diesen Prozess. Ein
+  Neustart probiert sofort wieder; ein DNS- oder Port-80-Fehler wird so nicht
+  im 6-Stunden-Takt gegen das Rate-Limit des CA gefahren. Ein Erfolg löscht
+  den Eintrag.
 * UI-Apply und Renewal teilen sich ein `Mutex`, damit nie zwei Orders für
   dieselbe Site parallel laufen. Rollen und Rechte spielen hier keine Rolle:
   das passiert im privilegierten Daemon, ohne Web-Request.
@@ -378,8 +459,6 @@ selbstsignierten Weg ab, ACME liegt in `panel_system::acme`.
 
 * Nur http-01: keine Wildcard-Zertifikate, kein DNS-01; der Host muss auf
   Port 80 erreichbar sein.
-* Kein EAB (ZeroSSL) und kein eigenes Rate-Limit-Backoff — Let's Encrypt
-  drosselt selbst, Fehlversuche landen als Warnung im Log.
 * Fehlt `acme_email`, ist ACME aus: Dashboard-Warnung, `acme` bleibt `null` im
   Diagnose-Report, `tls = acme` wird abgelehnt.
 
@@ -677,8 +756,11 @@ nicht größer als beim bestehenden Upload.
    darf sie nicht lesen. `paneld` listet das Verzeichnis mit
    `panel_system::backup::list` und schickt nur Fakten: Name, Teil, Datum,
    Größe und mtime. Inhalte verlassen den Daemon nicht.
-3. Der Teil ergibt sich aus dem Namen: `panel-<YYYY-MM-DD>.db`,
-   `paneld-etc-<datum>.tgz`, `nginx-sites-<datum>.tgz`, `www-<datum>.tgz`.
+3. Der Teil ergibt sich aus dem Namen: `panel-<YYYY-MM-DD>[_HHMMSS].db`,
+   `paneld-etc-<datum>[_HHMMSS].tgz`, `nginx-sites-<datum>[_HHMMSS].tgz`,
+   `www-<datum>[_HHMMSS].tgz`. Der Zeitstempel erscheint nur, wenn an einem Tag
+   schon eine Kopie liegt: der Timer läuft um 03:15, ein manueller Lauf am
+   Mittag schreibt `_HHMMSS` statt die Nachtkopie zu überschreiben.
    `paneld-etc` trägt zwei Verzeichnisse: `/etc/paneld` (die Zertifikate) und
    `/etc/kodimans` (`panel.toml` — Profil, Pfade, Ports, `acme_email`). Ohne
    die Konfiguration käme ein Restore mit Datenbank und Sites zurück, aber
@@ -792,7 +874,7 @@ Units, `sysusers.d`-Definition, Conffile `/etc/kodimans/panel.toml`, die Helfer
 
 | Baustein | Wert |
 | --- | --- |
-| `paneld.service` | `User=root`, `RuntimeDirectory=paneld`, `StateDirectory=paneld`, `ProtectSystem=strict`, `CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL`, `ReadWritePaths` nur `/etc/nginx`, `/etc/paneld`, `/etc/php`, `/var/www`, `/var/lib/paneld`, `/var/lib/nginx`, `/var/log/nginx`, `/run/paneld` und `-/var/backups/kodimans-panel` (Löschen im Panel; das `-` hält die Unit startfähig, solange es das Verzeichnis noch nicht gibt) |
+| `paneld.service` | `User=root`, `RuntimeDirectory=paneld`, `StateDirectory=paneld`, `Environment=TMPDIR=/run/paneld` (ufw schreibt seine Regeldateien über `mkstemp` und braucht ein schreibbares Temp-Verzeichnis), `ProtectSystem=strict`, `CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL CAP_NET_ADMIN`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK` (Netlink für `iptables`/`nft`), `ReadWritePaths` nur `/etc/nginx`, `/etc/paneld`, `/etc/php`, `/var/www`, `/var/lib/paneld`, `/var/lib/nginx`, `/var/log/nginx`, `/run/paneld`, `/etc/ufw` und `-/var/backups/kodimans-panel`, `-/run/ufw.lock` (die beiden `-` halten die Unit startfähig, solange es den Pfad noch nicht gibt) |
 | `panel-web.service` | `User=panelweb`, `Group=kodimans`, `StateDirectory=kodimans-panel-web`, `CapabilityBoundingSet=` (leer), `PrivateTmp=yes`, `ReadOnlyPaths=-/run/paneld -/var/lib/paneld` |
 | `panel-backup.service` / `.timer` | `Type=oneshot`, `ProtectSystem=strict` mit `ReadWritePaths=/var/backups`, `NoNewPrivileges`, `PrivateDevices`; Timer täglich 03:15, `Persistent=true`, `WakeSystem=false`, vom Paket **nicht** aktiviert |
 | `panel-cert-check.service` / `.timer` | `Type=oneshot`, Härtung wie `panel-backup` inklusive `CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH`, schreibt nichts und braucht kein Netz; Timer täglich 06:17, `Persistent=true`, vom Paket **nicht** aktiviert. Prüft das UI-Zertifikat mit `openssl x509 -checkend` (Pfad `PANEL_CERT_FILE`, Schwelle `PANEL_CERT_WARN_DAYS`, Vorgabe 30 Tage) und endet sonst mit Exit 1 — der einzige Wächter für die Erneuerung, die allein der Cron-Eintrag von `acme.sh` macht |
@@ -885,16 +967,24 @@ Sandbox-Profile bleiben unverändert.
 ## Offene Entscheidungen (Phase 1+)
 
 * **ACME**: http-01 über `instant-acme` (Feature `ring`, damit kein CMake nötig
-  ist) ist umgesetzt; offen sind DNS-01/Wildcards, EAB und ein eigenes
-  Rate-Limit-Backoff.
-* **Dateibesitz**: Sync von `www`-Dateien auf `web_user` (macOS `_www`,
-  Ubuntu `www-data`) — bewusst noch nicht automatisiert.
+  ist) ist umgesetzt, ebenso EAB (`acme_eab_kid`/`acme_eab_hmac`) und ein
+  Rate-Limit-Backoff nach Fehlversuchen. Offen sind DNS-01 und Wildcards, die
+  einen DNS-API-Zugang (siehe IONOS-Rotation im Betriebstagebuch) brauchen.
+* **Dateibesitz**: Jedes neue Release geht nach dem Deploy an `web_user`
+  (`chown_tree`, siehe „Besitzrechte“), Symlinks inklusive und ohne einem Link
+  zu folgen. Dateien, die außerhalb eines Releases liegen, bleiben Handarbeit
+  („Berechtigungen reparieren“ auf der Site-Seite).
 * **Paketierung**: Debian-Paket, Units, sysusers, `build-deb.sh` und
   `smoke-test.sh` sind umgesetzt, `Maintainer:` und `repository` sind
   gesetzt. Das signierte Repository steht in `packaging/apt/` (Bau, Schlüssel,
-  Selbsttest in CI); offen ist nur das Veröffentlichen unter einer festen
-  Host-Adresse und ein Tarball-Release-Workflow pro Tag (siehe
-  `docs/RELEASE.md`).
+  Selbsttest in CI), und der CI-Job `tarball` hängt bei jedem `v*`-Tag ein
+  Quell-Tarball samt SHA-256 an die Release-Seite. Offen ist nur das
+  Veröffentlichen unter einer festen Host-Adresse (siehe `docs/RELEASE.md`).
+* **Git-Deploy**: HTTPS mit Token und `file://` sind umgesetzt, Submodule werden
+  eine Ebene tief mit geprüften URLs ausgecheckt. Offen sind `ssh://` mit
+  Deploy-Keys (braucht eine verwaltete `known_hosts`; ohne Host-Key-Prüfung
+  wäre es ein MITM-Pfad) und rekursive Submodule (jede Ebene braucht dieselbe
+  URL-Prüfung wie die erste).
 * **PHP-FPM**: eigener Adapter, eigener Socket pro Site, Presets dann scharf.
 * **Sessions**: serverseitig in `sessions` (nur SHA-256 des Cookies), absolute
   TTL 12 h, Rollenwechsel wirkt sofort; Passwortwechsel und „alle anderen

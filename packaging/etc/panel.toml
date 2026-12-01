@@ -32,9 +32,34 @@ trust_proxy = true
 # `tls = "acme"` is refused with `acme_not_configured`.
 # acme_email = "admin@example.com"
 # acme_directory = "https://acme-staging-v02.api.letsencrypt.org/directory"
+#
+# CAs that require External Account Binding (ZeroSSL, Google Trust Services,
+# company CAs): key id and HMAC key exactly as the CA prints them. Both lines
+# together; Let's Encrypt ignores them.
+# acme_eab_kid = "kid-from-the-ca"
+# acme_eab_hmac = "base64url-key-from-the-ca"
 
 # Retention of the audit log, in days. Without this line the log is kept
 # forever, which is the default: it is the only record of who did what.
 # panel-web deletes older entries itself once a day (no root, no timer) and
 # writes one `audit_prune` entry with the number of removed rows.
 # audit_keep_days = 90
+
+# Releases kept per site after a deploy (the active one included). Raising this
+# keeps more rollback targets; lowering it frees disk on the next deploy.
+# release_keep = 5
+
+# Out-of-band notifications. Both channels are off until one is set; each topic
+# is announced once when it appears and once when it clears.
+# notify_mail = "admin@example.com"       # needs a sendmail-compatible MTA
+# notify_from = "panel@example.com"       # envelope sender; defaults to panel@<host>
+# notify_webhook = "https://hooks.example.com/services/…"
+# notify_min_level = "warning"            # info | warning | critical
+# notify_mail_bin = "/usr/sbin/sendmail"
+# notify_webhook_bin = "/usr/bin/curl"
+
+# MariaDB per site. Debian authenticates root@localhost over the unix socket,
+# so no credentials belong here; `mariadb-server` and `mariadb-client` provide
+# the socket and the client. The unit grants /run/mysqld.
+# database_bin = "/usr/bin/mysql"
+# database_socket = "/run/mysqld/mysqld.sock"

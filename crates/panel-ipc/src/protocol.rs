@@ -207,7 +207,7 @@ pub enum Request {
     BackupRemove {
         file: String,
     },
-    /// Restore one site from a `www-YYYY-MM-DD.tgz` backup.
+    /// Restore one site from a `www-YYYY-MM-DD[_HHMMSS].tgz` backup.
     ///
     /// `file` is a **name**, not a path: the daemon only accepts a plain file
     /// name from [`Request::BackupList`] (prefix `www-`, suffix `.tgz`, no
@@ -225,6 +225,104 @@ pub enum Request {
     /// is the delta to the previous call, so the first call after a daemon
     /// restart reports the average since boot (`cpu_percent: None`).
     SystemStats,
+    /// List the cron jobs of one site.
+    ///
+    /// Read-only: `<cron_dir>/kodimans-<slug>` is `0644 root`, the UI only reads
+    /// it through the daemon. A site without jobs answers with an empty list.
+    CronList {
+        slug: String,
+    },
+    /// Store one cron job of a site (add or replace by name).
+    ///
+    /// The daemon validates name, five-field schedule and command again, then
+    /// rewrites the whole file atomically. Jobs run as the site's user in
+    /// `current`, so a deploy is picked up without touching the job.
+    CronSave {
+        slug: String,
+        name: String,
+        schedule: String,
+        command: String,
+    },
+    /// Remove one cron job by name; an unknown name is not an error.
+    CronRemove {
+        slug: String,
+        name: String,
+    },
+    /// Live state of the host firewall (`ufw status verbose`).
+    ///
+    /// Read-only and never an error for a missing `ufw`: the report says
+    /// `available: false` and the page explains what to install. Rules the
+    /// panel cannot express (application profiles, port lists, forwards) come
+    /// back as `unmanaged` so that nothing the host does is invisible.
+    FirewallStatus,
+    /// Add one firewall rule.
+    ///
+    /// `action` is `allow`, `deny` or `limit`, `proto` is `tcp`, `udp` or
+    /// `any`, and `from` is `None` (Anywhere) or a literal address/CIDR block.
+    /// The daemon validates all three again; the web layer only pre-checks.
+    /// The answer is the fresh [`Response::Firewall`] report.
+    FirewallAdd {
+        action: String,
+        port: u16,
+        proto: String,
+        #[serde(default)]
+        from: Option<String>,
+    },
+    /// Delete one rule previously added through [`Request::FirewallAdd`].
+    ///
+    /// An unknown rule is an error, not a silent success: a stale page must
+    /// not claim it removed something. While the firewall is active the last
+    /// rule that opens the SSH port is protected.
+    FirewallRemove {
+        action: String,
+        port: u16,
+        proto: String,
+        #[serde(default)]
+        from: Option<String>,
+    },
+    /// Activate or deactivate the firewall.
+    ///
+    /// Activating is refused while no rule opens the SSH port, because the
+    /// request itself runs over that connection. Deactivating always works.
+    FirewallToggle {
+        enabled: bool,
+    },
+    /// Notification channels and the topics they currently hold open.
+    NotifyStatus,
+    /// Send a test message through every configured channel.
+    NotifyTest,
+    /// Give the active release of a site back to `web_user`.
+    ///
+    /// Uploads, git deploys and restores unpack as root; PHP-FPM runs as the
+    /// site user. The request is idempotent and refuses when `web_user` is
+    /// unset (`profile = "dev"` has no account to hand the files to).
+    SiteChown {
+        slug: String,
+    },
+    /// Is the MariaDB client available?
+    DatabaseStatus,
+    /// Create (or repair) the database and account of one site.
+    ///
+    /// Both names are derived from the slug inside the daemon, so a request
+    /// cannot name an arbitrary database; the password is generated there too.
+    DatabaseCreate {
+        site: String,
+    },
+    /// Give the site's database account a fresh password.
+    DatabaseRotate {
+        site: String,
+    },
+    /// Drop the site's database and account.
+    DatabaseDrop {
+        site: String,
+    },
+    /// List site directories below `<www>` that may be missing from the panel.
+    ///
+    /// Read-only. The daemon reads what it wrote itself (vhost, releases,
+    /// certificate pair) and reports it; the web layer decides which hits to
+    /// import into its inventory. Nothing is rendered or deployed, because a
+    /// hit is by definition a site that is already serving.
+    SiteScan,
 }
 
 /// Responses are tagged so that clients never have to guess.
@@ -264,6 +362,43 @@ pub enum Response {
     SiteRestored(SiteRestoredReport),
     /// Host metrics for the dashboard.
     SystemStats(SystemStatsReport),
+    /// The site's cron jobs, as stored in `<cron_dir>/kodimans-<slug>`.
+    CronJobs(CronListReport),
+    /// One job was added or replaced; the file was rewritten.
+    CronSaved {
+        slug: String,
+        name: String,
+    },
+    /// One job was removed (or did not exist).
+    CronRemoved {
+        slug: String,
+        name: String,
+    },
+    /// The firewall after a read or a mutation.
+    Firewall(FirewallReport),
+    /// Notification settings and the topics that are currently announced.
+    Notify(NotifyReport),
+    /// A test message was accepted by at least one channel.
+    NotifyTested {
+        /// Number of channels that accepted it.
+        delivered: u32,
+        /// One line per channel that failed; empty on full success.
+        failures: Vec<String>,
+    },
+    /// Ownership of a site's active release was repaired.
+    SiteChowned(OwnershipReport),
+    /// Availability of the MariaDB client.
+    Database(DatabaseStatusReport),
+    /// Directories below `<www>` that look like a site (see [`Request::SiteScan`]).
+    SiteScan(Vec<ScannedSite>),
+    /// A database and account were created (or repaired).
+    DatabaseCreated(DatabaseAccessReport),
+    /// The account has a new password.
+    DatabaseRotated(DatabaseAccessReport),
+    /// Database and account are gone (or never existed).
+    DatabaseDropped {
+        site: String,
+    },
     Error(RpcError),
 }
 
@@ -391,13 +526,13 @@ pub struct CertificateListReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackupKind {
-    /// `panel-YYYY-MM-DD.db`
+    /// `panel-YYYY-MM-DD[_HHMMSS].db`
     Database,
-    /// `paneld-etc-YYYY-MM-DD.tgz` — `/etc/paneld` and `/etc/kodimans`
+    /// `paneld-etc-YYYY-MM-DD[_HHMMSS].tgz` — `/etc/paneld` and `/etc/kodimans`
     PaneldEtc,
-    /// `nginx-sites-YYYY-MM-DD.tgz`
+    /// `nginx-sites-YYYY-MM-DD[_HHMMSS].tgz`
     NginxSites,
-    /// `www-YYYY-MM-DD.tgz`
+    /// `www-YYYY-MM-DD[_HHMMSS].tgz`
     Www,
     /// Not one of the patterns above.
     Other,
@@ -409,7 +544,7 @@ pub struct BackupEntry {
     /// File name only; `BackupListReport::dir` says where it lives.
     pub file: String,
     pub kind: BackupKind,
-    /// `YYYY-MM-DD` from the file name, `None` for unknown files.
+    /// The day (`YYYY-MM-DD`) from the file name, `None` for unknown files.
     pub date: Option<String>,
     pub bytes: u64,
     /// Modification time in Unix seconds.
@@ -545,6 +680,174 @@ pub struct PathCheck {
     pub writable: bool,
 }
 
+/// One cron job, as shown on the site's cron page.
+///
+/// Only the three fields the page needs: the user and the redirect are added
+/// by the daemon when it renders the file, never typed by a client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronJobReport {
+    pub name: String,
+    /// Normalised five-field expression, e.g. `0 3 * * *`.
+    pub schedule: String,
+    /// Shell command, run in the site's `current` directory.
+    pub command: String,
+}
+
+/// Result of `Request::CronList`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronListReport {
+    pub slug: String,
+    /// Absolute path of the crontab file (`/etc/cron.d/kodimans-<slug>`).
+    pub path: String,
+    /// Absolute path of the log the jobs' output goes to.
+    pub log: String,
+    /// Account the jobs run as (`www-data`).
+    pub user: String,
+    /// Jobs in file order.
+    pub jobs: Vec<CronJobReport>,
+}
+
+/// One rule the panel manages, as shown in the firewall table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallRuleReport {
+    /// `allow`, `deny` or `limit`.
+    pub action: String,
+    pub port: u16,
+    /// `tcp`, `udp` or `any`.
+    pub proto: String,
+    /// `None` is "Anywhere"; otherwise an address or CIDR block.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// The host also has the IPv6 counterpart of this rule.
+    pub ipv6: bool,
+}
+
+/// A rule the panel shows but does not manage (profile, port list, forward).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallUnmanagedReport {
+    /// The `To` column, verbatim.
+    pub target: String,
+    /// The `Action` column, verbatim.
+    pub action: String,
+    /// The `From` column, verbatim.
+    pub from: String,
+}
+
+/// Result of `Request::FirewallStatus` and of every firewall mutation.
+///
+/// `available: false` means `ufw` is not installed; all other fields are then
+/// empty and `enabled` is false. `ssh_port` is the guard the daemon applies:
+/// the page shows it, so the operator knows which port stays open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallReport {
+    pub available: bool,
+    pub enabled: bool,
+    /// `deny`, `allow` or `reject`; empty while the firewall is inactive.
+    pub default_incoming: String,
+    pub default_outgoing: String,
+    pub ssh_port: u16,
+    pub rules: Vec<FirewallRuleReport>,
+    pub unmanaged: Vec<FirewallUnmanagedReport>,
+}
+
+/// Result of `Request::NotifyStatus`.
+///
+/// `enabled: false` means neither `notify_mail` nor `notify_webhook` is set;
+/// the dashboard then explains how to switch it on. `open` is what the daemon
+/// has already announced: a topic stays listed until the condition clears or
+/// the next scan fails to deliver it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyReport {
+    pub enabled: bool,
+    /// Mail recipient, if configured.
+    pub mail: Option<String>,
+    /// Webhook host with the path replaced by `…`; the path is often a token.
+    pub webhook: Option<String>,
+    /// `info`, `warning` or `critical`: the lowest level that is sent.
+    pub min_level: String,
+    /// Open topics, most severe first.
+    pub open: Vec<NotifyTopicReport>,
+    /// Last delivery error, cleared by a scan without failures.
+    pub error: Option<String>,
+}
+
+/// One announced topic in [`NotifyReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyTopicReport {
+    /// `info`, `warning` or `critical`.
+    pub level: String,
+    /// Stable identity (`backup-stale`, `cert:<slug>`, `disk`).
+    pub topic: String,
+    pub text: String,
+}
+
+/// Result of `Request::SiteChown`.
+///
+/// `failures` lists at most five paths the daemon could not change; an empty
+/// list means the whole tree now belongs to `owner`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnershipReport {
+    pub slug: String,
+    /// Account the files belong to (`www-data`).
+    pub owner: String,
+    /// Files, directories and symlinks visited.
+    pub entries: u64,
+    pub failures: Vec<String>,
+}
+
+/// Result of `Request::DatabaseStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseStatusReport {
+    /// `true` when the `mysql` client is installed.
+    pub available: bool,
+    /// Client binary the daemon calls, for `panelctl doctor`.
+    pub client: String,
+}
+
+/// Result of `DatabaseCreate` and `DatabaseRotate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseAccessReport {
+    pub site: String,
+    /// Database name (`site_<slug>`).
+    pub name: String,
+    /// Account (`s_<slug>`).
+    pub user: String,
+    /// Generated password. Shown to the operator and stored by the UI; the
+    /// daemon keeps no copy.
+    pub password: String,
+}
+/// One site directory found by [`Request::SiteScan`].
+///
+/// Every field is derived from what `paneld` wrote when the site was applied:
+/// the vhost in `sites-available`, the release directories and the certificate
+/// directory. The web layer turns a hit into an inventory row, so the values
+/// are shaped like the columns of `sites` (`kind`, `tls`, `upstream`, `php`).
+///
+/// Two limits are deliberate: `preset` cannot be recovered (a vhost does not
+/// remember which rewrite preset produced it, so the import says `none`), and
+/// `name` is the slug — both are editable in the site form afterwards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScannedSite {
+    pub slug: String,
+    /// `server_name` entries of the first server block, primary first.
+    /// Empty when the vhost is missing or unreadable.
+    pub domains: Vec<String>,
+    /// `static` or `reverse_proxy` (a `proxy_pass` in the vhost decides).
+    pub kind: String,
+    /// `proxy_pass` target for a reverse proxy; `None` otherwise.
+    pub upstream: Option<String>,
+    /// `acme`, `self_signed` or `plain` — `self_signed` only when the
+    /// certificate on disk says so, `acme` as the fallback for a TLS vhost
+    /// (both panel issuers share the same file pair).
+    pub tls: String,
+    /// PHP version from the FPM socket in the vhost.
+    pub php: Option<String>,
+    /// Number of release directories.
+    pub releases: u32,
+    /// Name of the release `current` points at; `None` if the link is broken.
+    pub active: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,6 +880,269 @@ mod tests {
             json,
             serde_json::json!({ "status": "pong", "data": { "version": "0.1.0" } })
         );
+    }
+
+    #[test]
+    fn cron_requests_roundtrip_through_json() {
+        let list = Request::CronList {
+            slug: "demo".into(),
+        };
+        let json = serde_json::to_value(&list).unwrap();
+        assert_eq!(json["method"], "cron_list");
+        assert_eq!(json["params"]["slug"], "demo");
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), list);
+
+        let save = Request::CronSave {
+            slug: "demo".into(),
+            name: "nightly".into(),
+            schedule: "0 3 * * *".into(),
+            command: "php artisan schedule:run".into(),
+        };
+        let json = serde_json::to_value(&save).unwrap();
+        assert_eq!(json["method"], "cron_save");
+        assert_eq!(json["params"]["schedule"], "0 3 * * *");
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), save);
+
+        let remove = Request::CronRemove {
+            slug: "demo".into(),
+            name: "nightly".into(),
+        };
+        let json = serde_json::to_value(&remove).unwrap();
+        assert_eq!(json["method"], "cron_remove");
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), remove);
+    }
+
+    #[test]
+    fn cron_responses_roundtrip_through_json() {
+        let jobs = Response::CronJobs(CronListReport {
+            slug: "demo".into(),
+            path: "/etc/cron.d/kodimans-demo".into(),
+            log: "/var/log/kodimans/demo.cron.log".into(),
+            user: "www-data".into(),
+            jobs: vec![CronJobReport {
+                name: "nightly".into(),
+                schedule: "0 3 * * *".into(),
+                command: "php artisan schedule:run".into(),
+            }],
+        });
+        let json = serde_json::to_value(&jobs).unwrap();
+        assert_eq!(json["status"], "cron_jobs");
+        assert_eq!(json["data"]["jobs"][0]["name"], "nightly");
+        assert_eq!(serde_json::from_value::<Response>(json).unwrap(), jobs);
+
+        let saved = Response::CronSaved {
+            slug: "demo".into(),
+            name: "nightly".into(),
+        };
+        let json = serde_json::to_value(&saved).unwrap();
+        assert_eq!(json["status"], "cron_saved");
+        assert_eq!(serde_json::from_value::<Response>(json).unwrap(), saved);
+
+        let removed = Response::CronRemoved {
+            slug: "demo".into(),
+            name: "nightly".into(),
+        };
+        let json = serde_json::to_value(&removed).unwrap();
+        assert_eq!(json["status"], "cron_removed");
+        assert_eq!(serde_json::from_value::<Response>(json).unwrap(), removed);
+    }
+
+    #[test]
+    fn a_site_without_jobs_roundtrips_as_an_empty_list() {
+        let report = Response::CronJobs(CronListReport {
+            slug: "frisch".into(),
+            path: "/etc/cron.d/kodimans-frisch".into(),
+            log: "/var/log/kodimans/frisch.cron.log".into(),
+            user: "www-data".into(),
+            jobs: Vec::new(),
+        });
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["data"]["jobs"], serde_json::json!([]));
+        assert_eq!(serde_json::from_value::<Response>(json).unwrap(), report);
+    }
+
+    fn firewall_report() -> FirewallReport {
+        FirewallReport {
+            available: true,
+            enabled: true,
+            default_incoming: "deny".into(),
+            default_outgoing: "allow".into(),
+            ssh_port: 22,
+            rules: vec![FirewallRuleReport {
+                action: "allow".into(),
+                port: 22,
+                proto: "tcp".into(),
+                from: None,
+                ipv6: true,
+            }],
+            unmanaged: vec![FirewallUnmanagedReport {
+                target: "Apache Full".into(),
+                action: "ALLOW IN".into(),
+                from: "Anywhere".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn firewall_requests_roundtrip_through_json() {
+        let json = serde_json::to_value(Request::FirewallStatus).unwrap();
+        assert_eq!(json, serde_json::json!({ "method": "firewall_status" }));
+
+        let add = Request::FirewallAdd {
+            action: "limit".into(),
+            port: 3306,
+            proto: "tcp".into(),
+            from: Some("203.0.113.0/24".into()),
+        };
+        let json = serde_json::to_value(&add).unwrap();
+        assert_eq!(json["method"], "firewall_add");
+        assert_eq!(json["params"]["port"], 3306);
+        assert_eq!(json["params"]["from"], "203.0.113.0/24");
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), add);
+
+        // `from` is optional on the wire: an open rule omits it.
+        let open: Request = serde_json::from_value(serde_json::json!({
+            "method": "firewall_add",
+            "params": { "action": "allow", "port": 443, "proto": "tcp" }
+        }))
+        .unwrap();
+        assert_eq!(
+            open,
+            Request::FirewallAdd {
+                action: "allow".into(),
+                port: 443,
+                proto: "tcp".into(),
+                from: None,
+            }
+        );
+
+        let remove = Request::FirewallRemove {
+            action: "allow".into(),
+            port: 22,
+            proto: "tcp".into(),
+            from: None,
+        };
+        let json = serde_json::to_value(&remove).unwrap();
+        assert_eq!(json["method"], "firewall_remove");
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), remove);
+
+        let toggle = Request::FirewallToggle { enabled: false };
+        let json = serde_json::to_value(&toggle).unwrap();
+        assert_eq!(json["method"], "firewall_toggle");
+        assert_eq!(json["params"]["enabled"], false);
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), toggle);
+    }
+
+    #[test]
+    fn database_requests_round_trip_by_site_only() {
+        for (request, method) in [
+            (Request::DatabaseStatus, "database_status"),
+            (
+                Request::DatabaseCreate {
+                    site: "demo".into(),
+                },
+                "database_create",
+            ),
+            (
+                Request::DatabaseRotate {
+                    site: "demo".into(),
+                },
+                "database_rotate",
+            ),
+            (
+                Request::DatabaseDrop {
+                    site: "demo".into(),
+                },
+                "database_drop",
+            ),
+        ] {
+            let json = serde_json::to_value(&request).unwrap();
+            assert_eq!(json["method"], method);
+            assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
+        }
+
+        let report = DatabaseAccessReport {
+            site: "demo".into(),
+            name: "site_demo".into(),
+            user: "s_demo".into(),
+            password: "geheim".into(),
+        };
+        let json = serde_json::to_value(Response::DatabaseCreated(report.clone())).unwrap();
+        assert_eq!(json["status"], "database_created");
+        assert_eq!(
+            serde_json::from_value::<Response>(json).unwrap(),
+            Response::DatabaseCreated(report)
+        );
+    }
+
+    #[test]
+    fn notification_requests_round_trip_and_carry_no_arguments() {
+        for (request, method) in [
+            (Request::NotifyStatus, "notify_status"),
+            (Request::NotifyTest, "notify_test"),
+        ] {
+            let json = serde_json::to_value(&request).unwrap();
+            assert_eq!(json["method"], method);
+            assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
+        }
+
+        let report = NotifyReport {
+            enabled: true,
+            mail: Some("admin@example.com".into()),
+            webhook: Some("https://hooks.example.com/…".into()),
+            min_level: "warning".into(),
+            open: vec![NotifyTopicReport {
+                level: "critical".into(),
+                topic: "disk".into(),
+                text: "Nur 2 GiB frei.".into(),
+            }],
+            error: None,
+        };
+        let json = serde_json::to_value(Response::Notify(report.clone())).unwrap();
+        assert_eq!(json["status"], "notify");
+        assert_eq!(json["data"]["open"][0]["topic"], "disk");
+        assert_eq!(
+            serde_json::from_value::<Response>(json).unwrap(),
+            Response::Notify(report)
+        );
+
+        let tested = Response::NotifyTested {
+            delivered: 1,
+            failures: vec!["webhook: curl: (7) refused".into()],
+        };
+        let json = serde_json::to_value(&tested).unwrap();
+        assert_eq!(serde_json::from_value::<Response>(json).unwrap(), tested);
+    }
+
+    #[test]
+    fn the_firewall_report_roundtrips_through_json() {
+        let report = Response::Firewall(firewall_report());
+        let json = serde_json::to_value(&report).unwrap();
+
+        assert_eq!(json["status"], "firewall");
+        assert_eq!(json["data"]["ssh_port"], 22);
+        assert_eq!(json["data"]["rules"][0]["port"], 22);
+        assert_eq!(json["data"]["rules"][0]["from"], serde_json::Value::Null);
+        assert_eq!(json["data"]["unmanaged"][0]["target"], "Apache Full");
+        assert_eq!(serde_json::from_value::<Response>(json).unwrap(), report);
+    }
+
+    #[test]
+    fn a_host_without_ufw_reports_an_empty_firewall() {
+        let report = Response::Firewall(FirewallReport {
+            available: false,
+            enabled: false,
+            default_incoming: String::new(),
+            default_outgoing: String::new(),
+            ssh_port: 22,
+            rules: Vec::new(),
+            unmanaged: Vec::new(),
+        });
+        let json = serde_json::to_value(&report).unwrap();
+
+        assert_eq!(json["data"]["available"], false);
+        assert_eq!(json["data"]["rules"], serde_json::json!([]));
+        assert_eq!(serde_json::from_value::<Response>(json).unwrap(), report);
     }
 
     #[test]

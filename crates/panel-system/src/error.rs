@@ -28,6 +28,12 @@ pub enum SystemError {
     #[error("validation failed: {0}")]
     Validation(#[from] panel_core::ValidationError),
 
+    /// A user-supplied value that is not acceptable, with a message meant for
+    /// the person who typed it (German, actionable). Mapped to the `validation`
+    /// error code, like [`SystemError::Validation`].
+    #[error("{0}")]
+    Invalid(String),
+
     #[error("{0}")]
     Other(String),
 }

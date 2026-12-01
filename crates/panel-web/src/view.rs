@@ -5,12 +5,62 @@
 
 use panel_ipc::{
     BackupEntry, BackupKind, BackupListReport, CertState, CertificateListReport, CertificateReport,
-    DiagnoseReport, LogKind, SiteLogsReport, SystemStatsReport, MAX_UPLOAD_BYTES,
+    CronListReport, DatabaseStatusReport, DiagnoseReport, FirewallReport, LogKind, NotifyReport,
+    ScannedSite, SiteLogsReport, SystemStatsReport, MAX_UPLOAD_BYTES,
 };
 use panel_system::local_stamp;
 
-use crate::db::{AuditRow, DeployRow, SessionRow, Site, User, UserRow, AUDIT_EXPORT_MAX};
+use crate::db::{
+    AuditRow, DeployRow, SessionRow, Site, SiteDatabase, User, UserRow, AUDIT_EXPORT_MAX,
+};
 use crate::siteform::SiteDraft;
+
+/// Entry of the main navigation a page belongs to.
+///
+/// The bar is rendered from `Nav::ENTRIES`, so a page cannot forget its link —
+/// and the same variant decides which entry is highlighted, instead of the view
+/// guessing from a title or a path prefix.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Nav {
+    Status,
+    Sites,
+    Certificates,
+    Firewall,
+    Backups,
+    Databases,
+    Audit,
+    Users,
+    Account,
+    /// Login, setup and error pages: no entry is current.
+    None,
+}
+
+impl Nav {
+    /// Visible entries in display order: variant, href, label.
+    const ENTRIES: [(Nav, &'static str, &'static str); 9] = [
+        (Nav::Status, "/", "Status"),
+        (Nav::Sites, "/sites", "Sites"),
+        (Nav::Certificates, "/certificates", "Zertifikate"),
+        (Nav::Firewall, "/firewall", "Firewall"),
+        (Nav::Backups, "/backups", "Backups"),
+        (Nav::Databases, "/databases", "Datenbanken"),
+        (Nav::Audit, "/audit", "Audit"),
+        (Nav::Users, "/users", "Benutzer"),
+        (Nav::Account, "/account", "Konto"),
+    ];
+
+    /// Whether `role` may see the entry: the database page shows generated
+    /// passwords and the audit log is a security record, so both are for
+    /// writers; account management is for admins.
+    fn visible_to(self, role: Option<&str>) -> bool {
+        match self {
+            Nav::Databases | Nav::Audit => matches!(role, Some("admin" | "operator")),
+            Nav::Users => role == Some("admin"),
+            Nav::None => false,
+            _ => true,
+        }
+    }
+}
 
 /// Shared page chrome: which page, who is logged in, which CSRF token to use.
 pub struct Page<'a> {
@@ -20,32 +70,41 @@ pub struct Page<'a> {
     /// Role of `user`; decides whether the account-management link is shown.
     pub role: Option<&'a str>,
     pub csrf: Option<&'a str>,
+    /// The entry of the menu bar that is coloured as current.
+    pub nav: Nav,
 }
 
 impl Page<'_> {
     fn nav(&self) -> String {
         match (self.user, self.csrf) {
-            (Some(user), Some(csrf)) => format!(
-                r#"<nav class="links"><a href="/">Status</a><a href="/sites">Sites</a><a href="/certificates">Zertifikate</a><a href="/backups">Backups</a>{audit}{users}<a href="/account">Konto</a></nav>
+            (Some(user), Some(csrf)) => {
+                let mut links = String::new();
+                for (entry, href, label) in Nav::ENTRIES {
+                    if !entry.visible_to(self.role) {
+                        continue;
+                    }
+                    if entry == self.nav {
+                        // The class colours the entry, `aria-current` is what a
+                        // screen reader announces.
+                        links.push_str(&format!(
+                            r#"<a class="active" aria-current="page" href="{href}">{label}</a>"#
+                        ));
+                    } else {
+                        links.push_str(&format!(r#"<a href="{href}">{label}</a>"#));
+                    }
+                }
+
+                format!(
+                    r#"<nav class="links">{links}</nav>
 <nav class="who"><span>{user}</span>
 <form method="post" action="/logout">
 <input type="hidden" name="csrf" value="{csrf}">
 <button class="link" type="submit">Abmelden</button>
 </form></nav>"#,
-                user = esc(user),
-                csrf = esc(csrf),
-                // The audit log is a security record: admins and operators only.
-                audit = if matches!(self.role, Some("admin" | "operator")) {
-                    r#"<a href="/audit">Audit</a>"#
-                } else {
-                    ""
-                },
-                users = if self.role == Some("admin") {
-                    r#"<a href="/users">Benutzer</a>"#
-                } else {
-                    ""
-                },
-            ),
+                    user = esc(user),
+                    csrf = esc(csrf),
+                )
+            }
             _ => String::new(),
         }
     }
@@ -64,9 +123,13 @@ const CSS: &str = r#"
   .who { margin-left: auto; display: flex; align-items: baseline; gap: .75rem;
          font-size: .85rem; color: #8b949e; }
   .who form { margin: 0; }
-  nav.links { display: flex; gap: .9rem; font-size: .85rem; }
+  nav.links { display: flex; gap: .9rem; font-size: .85rem; flex-wrap: wrap; }
   nav.links a { color: #8b949e; text-decoration: none; }
   nav.links a:hover { color: #e6e8eb; }
+  /* The current page: a filled chip in the accent colour, so it is visible
+     without hovering. Padding keeps the text baseline aligned with the h1. */
+  nav.links a.active { color: #fff; font-weight: 600; background: #1f6feb;
+    border-radius: .3rem; padding: .12rem .45rem; }
   .grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
           margin: 1.5rem 0; }
   .card { background: #171a21; border: 1px solid #242832; border-radius: .6rem; padding: 1rem; }
@@ -207,6 +270,87 @@ fn warnings_block(report: &DiagnoseReport, extra: &[String]) -> String {
     list
 }
 
+/// The notification card: configured channels, open topics, test button.
+///
+/// `None` means the daemon did not answer, so the card is left out. A disabled
+/// notifier explains the two config keys instead of looking broken: "off" is a
+/// legitimate state.
+fn notifications_block(report: Option<&NotifyReport>, page: &Page<'_>) -> String {
+    let Some(report) = report else {
+        return String::new();
+    };
+
+    if !report.enabled {
+        return r#"<section class="card" style="margin-top:1rem"><h2>Benachrichtigungen</h2>
+<p class="muted">Aus. Setze <code>notify_mail</code> (Adresse) oder <code>notify_webhook</code> (URL) in <code>panel.toml</code> und starte <code>paneld</code> neu — dann melden sich ablaufende Zertifikate, fehlende Backups, voller Speicherplatz und fehlgeschlagene Erneuerungen einmalig selbst.</p></section>"#
+            .to_string();
+    }
+
+    let mut channels = Vec::new();
+    if let Some(mail) = &report.mail {
+        channels.push(format!("Mail an <code>{}</code>", esc(mail)));
+    }
+    if let Some(webhook) = &report.webhook {
+        channels.push(format!("Webhook <code>{}</code>", esc(webhook)));
+    }
+    let channels = if channels.is_empty() {
+        "kein Kanal".to_string()
+    } else {
+        channels.join(" · ")
+    };
+
+    let error = match &report.error {
+        Some(error) => format!(
+            "<p class=\"flash bad\">Letzte Zustellung fehlgeschlagen: {}</p>",
+            esc(error)
+        ),
+        None => String::new(),
+    };
+
+    let mut open = String::new();
+    for topic in &report.open {
+        open.push_str(&format!(
+            "<li><strong>{}</strong> <code>{}</code> — {}</li>",
+            notify_level_label(&topic.level),
+            esc(&topic.topic),
+            esc(&topic.text)
+        ));
+    }
+    let open = if open.is_empty() {
+        "<p class=\"muted\">Keine offenen Themen — alles ruhig.</p>".to_string()
+    } else {
+        format!("<ul class=\"warnings\">{open}</ul>")
+    };
+
+    // A test message leaves the host; only an admin configures the channels and
+    // only an admin may trigger the test.
+    let test = match (page.role, page.csrf) {
+        (Some("admin"), Some(csrf)) => format!(
+            r#"<form method="post" action="/notify/test">
+<input type="hidden" name="csrf" value="{csrf}">
+<button type="submit">Testnachricht senden</button>
+</form>"#,
+            csrf = esc(csrf)
+        ),
+        _ => String::new(),
+    };
+
+    format!(
+        r#"<section class="card" style="margin-top:1rem"><h2>Benachrichtigungen</h2>
+<p class="muted">{channels} · ab Stufe <code>{min_level}</code></p>
+{error}{open}{test}</section>"#,
+        min_level = esc(&report.min_level),
+    )
+}
+
+fn notify_level_label(level: &str) -> &'static str {
+    match level {
+        "critical" => "Störung",
+        "info" => "Hinweis",
+        _ => "Warnung",
+    }
+}
+
 /// Load, CPU, memory and disk as a row of cards.
 ///
 /// Every value is optional: a host without `/proc` (macOS) shows "—" and the
@@ -342,6 +486,11 @@ pub struct DashboardExtra<'a> {
     pub stats: Option<&'a SystemStatsReport>,
     /// One-line warnings from other reports (certificate expiry, stale backup).
     pub warnings: Vec<String>,
+    /// Channels and open topics from `Request::NotifyStatus`; `None` when the
+    /// daemon did not answer, in which case the card is left out.
+    pub notify: Option<&'a NotifyReport>,
+    /// Feedback after a redirect (`?ok=notify_sent`).
+    pub flash: Option<Flash<'static>>,
 }
 
 pub fn dashboard(
@@ -364,7 +513,7 @@ pub fn dashboard(
     };
 
     let body = format!(
-        r#"<p class="muted">Statusansicht — UI auf <code>{listen}</code>, Audit-Einträge: {audit_entries}{audit_link}</p>
+        r#"{flash}<p class="muted">Statusansicht — UI auf <code>{listen}</code>, Audit-Einträge: {audit_entries}{audit_link}</p>
 
 {resources}
 
@@ -381,8 +530,11 @@ pub fn dashboard(
 
 <section class="card"><h2>Warnungen</h2>{warnings}</section>
 
+{notifications}
+
 <section class="card" style="margin-top:1rem"><h2>Pfade</h2>{paths}</section>
 "#,
+        flash = flash_block(extra.flash.as_ref()),
         listen = esc(listen),
         audit_entries = audit_entries,
         audit_link = audit_link,
@@ -394,6 +546,7 @@ pub fn dashboard(
         acme = acme_block(report),
         sites = sites,
         warnings = warnings_block(report, &extra.warnings),
+        notifications = notifications_block(extra.notify, page),
         resources = resources_block(extra.stats),
         paths = paths_block(report),
     );
@@ -449,7 +602,35 @@ das Konto kurzzeitig gesperrt.</p>
     shell(page, &body)
 }
 
-/// First-run wizard: create the initial administrator account.
+/// Second login step: the six-digit code (or a recovery code).
+pub fn login_2fa(page: &Page<'_>, csrf: &str, error: Option<&str>) -> String {
+    let alert = match error {
+        Some(message) => format!("<div class=\"alert\"><p>{}</p></div>", esc(message)),
+        None => String::new(),
+    };
+
+    let body = format!(
+        r#"<h2 style="margin-top:1.5rem;font-size:1.1rem">Bestätigung</h2>
+{alert}
+<form class="stacked" method="post" action="/login/2fa">
+  <input type="hidden" name="csrf" value="{csrf}">
+  <label>Code aus der Authenticator-App
+    <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code"
+           pattern="[0-9 ]*" spellcheck="false" required autofocus
+           placeholder="123456">
+  </label>
+  <button type="submit">Anmelden</button>
+</form>
+<p class="hint">Das Passwort war korrekt. Gib jetzt den sechsstelligen Code aus der
+App ein. Kein Telefon zur Hand? Ein Wiederherstellungscode aus der Einrichtung
+funktioniert im selben Feld.</p>
+"#,
+        alert = alert,
+        csrf = esc(csrf),
+    );
+
+    shell(page, &body)
+}
 pub fn setup(page: &Page<'_>, csrf: &str, username: &str, error: Option<&str>) -> String {
     let alert = match error {
         Some(message) => format!("<div class=\"alert\"><p>{}</p></div>", esc(message)),
@@ -500,6 +681,7 @@ pub fn notice(
         user: None,
         role: None,
         csrf: None,
+        nav: Nav::None,
     };
 
     let body = format!(
@@ -517,6 +699,7 @@ pub fn notice(
 }
 
 /// Feedback after a redirect (`?ok=created`, `?err=remove`).
+#[derive(Debug)]
 pub struct Flash<'a> {
     pub ok: bool,
     pub text: &'a str,
@@ -644,6 +827,10 @@ pub fn sites(
                 "<a class=\"plain\" href=\"/sites/{}/certificate\">Zertifikat</a>",
                 esc(&site.slug)
             ));
+            links.push(format!(
+                "<a class=\"plain\" href=\"/sites/{}/cron\">Cron</a>",
+                esc(&site.slug)
+            ));
             if can_write {
                 links.push(format!(
                     "<a class=\"plain\" href=\"/sites/{}\">Bearbeiten</a>",
@@ -682,19 +869,27 @@ pub fn sites(
         ));
     }
 
+    let heading = if can_write {
+        r#"<h2 style="margin-top:1.5rem;font-size:1.1rem">Sites
+  <a class="plain" href="/sites/new" style="font-size:.85rem;font-weight:400">+ neue Site</a> ·
+  <a class="plain" href="/sites/import" style="font-size:.85rem;font-weight:400">Sites übernehmen</a></h2>"#
+    } else {
+        r#"<h2 style="margin-top:1.5rem;font-size:1.1rem">Sites</h2>"#
+    };
+
     let body = if sites.is_empty() {
         format!(
-            r#"<h2 style="margin-top:1.5rem;font-size:1.1rem">Sites</h2>
+            r#"{heading}
 {flash}
 <p class="muted">Noch keine Sites angelegt. <a class="plain" href="/sites/new">Erste Site anlegen</a>.</p>
 <p class="hint">Sites werden vom Daemon als nginx-Vhost eingerichtet; die Dateien liegen im Docroot der Site.</p>
 "#,
+            heading = heading,
             flash = flash_block(flash),
         )
     } else {
         format!(
-            r#"<h2 style="margin-top:1.5rem;font-size:1.1rem">Sites
-  <a class="plain" href="/sites/new" style="font-size:.85rem;font-weight:400">+ neue Site</a></h2>
+            r#"{heading}
 {flash}
 <table>
 <thead><tr><th>Name</th><th>Domains</th><th>Typ</th><th>TLS</th><th>Status</th><th>nginx</th><th>Docroot</th><th></th></tr></thead>
@@ -704,7 +899,102 @@ pub fn sites(
 <b>Bearbeiten</b> schreibt dieselbe Site neu — Slug, Docroot, Deploys und Webhook
 bleiben erhalten. Ein erneutes Anlegen mit demselben Namen wirkt genauso.</p>
 "#,
+            heading = heading,
             flash = flash_block(flash),
+            rows = rows,
+        )
+    };
+
+    shell(page, &body)
+}
+/// `GET /sites/import`: what the daemon found on disk but the inventory lacks.
+///
+/// Every hit is pre-selected: the usual reason to open the page is a server
+/// whose sites predate the panel. The text is explicit that importing writes a
+/// database row and nothing else — no vhost is rendered, no file is touched.
+pub fn sites_import(
+    page: &Page<'_>,
+    hits: &[ScannedSite],
+    error: Option<&str>,
+    csrf: &str,
+    flash: Option<&Flash<'_>>,
+) -> String {
+    let complain = match error {
+        Some(text) => format!("<div class=\"flash bad\"><p>{}</p></div>", esc(text)),
+        None => String::new(),
+    };
+    let explanation = "<p class=\"hint\">Der Daemon liest <code>&lt;web-root&gt;/&lt;slug&gt;/releases</code>, \
+den Vhost in <code>sites-available</code> und das Zertifikatsverzeichnis. „Übernehmen“ legt nur die \
+Zeile in der Übersicht an: nginx, Dateien, Releases und Zertifikate bleiben unangetastet, weil die \
+Site bereits läuft. Rewrite-Preset und Anzeigename setzt danach das Bearbeiten-Formular.</p>";
+
+    let body = if hits.is_empty() {
+        format!(
+            r#"<h2 style="margin-top:1.5rem;font-size:1.1rem">Sites übernehmen</h2>
+{flash}{complain}
+<p class="muted">Nichts zu übernehmen: jedes Site-Verzeichnis unter dem Web-Root steht bereits in der Übersicht.</p>
+{explanation}
+"#,
+            flash = flash_block(flash),
+            complain = complain,
+            explanation = explanation,
+        )
+    } else {
+        let mut rows = String::new();
+        for hit in hits {
+            let upstream = match hit.upstream.as_deref() {
+                Some(target) => format!(" <code>{}</code>", esc(target)),
+                None => String::new(),
+            };
+            let kind = match hit.php.as_deref() {
+                Some(version) => format!(
+                    "{} <span class=\"hint\">PHP {}</span>",
+                    esc(kind_label(&hit.kind)),
+                    esc(version)
+                ),
+                None => esc(kind_label(&hit.kind)),
+            };
+            let active = match hit.active.as_deref() {
+                Some(release) => format!("<code>{}</code>", esc(release)),
+                None => "<span class=\"warn\">kein Release</span>".to_string(),
+            };
+            // A directory without a vhost has no domains; importing it would
+            // create a row that cannot serve anything until the form is saved.
+            let domains = if hit.domains.is_empty() {
+                "<span class=\"warn\">kein Vhost</span>".to_string()
+            } else {
+                domains_cell(&hit.domains)
+            };
+            rows.push_str(&format!(
+                "<tr><td><input type=\"checkbox\" name=\"slug\" value=\"{slug}\" checked></td>\
+                 <td><strong>{slug}</strong>{upstream}</td><td>{domains}</td><td>{kind}</td>\
+                 <td>{tls}</td><td>{releases}</td><td>{active}</td></tr>",
+                slug = esc(&hit.slug),
+                upstream = upstream,
+                domains = domains,
+                kind = kind,
+                tls = esc(tls_label(&hit.tls)),
+                releases = hit.releases,
+                active = active,
+            ));
+        }
+        format!(
+            r#"<h2 style="margin-top:1.5rem;font-size:1.1rem">Sites übernehmen</h2>
+{flash}{complain}
+{explanation}
+<form method="post" action="/sites/import">
+<input type="hidden" name="csrf" value="{csrf}">
+<table>
+<thead><tr><th></th><th>Slug</th><th>Domains</th><th>Typ</th><th>TLS</th><th>Releases</th><th>aktiv</th></tr></thead>
+<tbody>{rows}</tbody>
+</table>
+<p><button type="submit">Auswahl übernehmen</button></p>
+</form>
+"#,
+            flash = flash_block(flash),
+            complain = complain,
+            explanation = explanation,
+            csrf = esc(csrf),
             rows = rows,
         )
     };
@@ -720,6 +1010,7 @@ pub fn site_form(
     target: Option<&str>,
     draft: &SiteDraft,
     error: Option<&str>,
+    flash: Option<&Flash<'_>>,
 ) -> String {
     let alert = match error {
         Some(message) => format!("<div class=\"alert\"><p>{}</p></div>", esc(message)),
@@ -794,8 +1085,27 @@ pub fn site_form(
         ),
     };
 
+    // A second form, outside the main one: repairing ownership is a separate
+    // action with its own CSRF token, and nested forms are invalid HTML.
+    let ownership = match target {
+        Some(slug) => format!(
+            r#"<section class="card" style="margin-top:1rem"><h2>Besitzrechte</h2>
+<p class="muted">Uploads, Git-Deploys und Rücksicherungen entpacken als <code>root</code>;
+PHP läuft als <code>www-data</code> und kann dann nicht in Verzeichnisse wie
+<code>wp-content</code> schreiben. Dieser Knopf gibt das aktive Release rekursiv an
+den Site-Benutzer. Die Rechte (Dateimodus) bleiben unverändert.</p>
+<form method="post" action="/sites/{}/fix-ownership">
+<input type="hidden" name="csrf" value="{csrf}">
+<button type="submit">Berechtigungen reparieren</button>
+</form></section>"#,
+            esc(slug),
+            csrf = esc(csrf)
+        ),
+        None => String::new(),
+    };
+
     let body = format!(
-        r#"<h2 style="margin-top:1.5rem;font-size:1.1rem">{heading}</h2>
+        r#"{flash}<h2 style="margin-top:1.5rem;font-size:1.1rem">{heading}</h2>
 <p class="muted">Der Daemon rendert den Vhost, prüft ihn mit <code>nginx -t</code> und lädt nginx neu.
 Schlägt ein Schritt fehl, bleibt die vorherige Konfiguration aktiv.</p>
 {alert}
@@ -837,10 +1147,13 @@ Schlägt ein Schritt fehl, bleibt die vorherige Konfiguration aktiv.</p>
   muss auf dem Server installiert sein.</p>
   <button type="submit">{submit}</button>
 </form>
+{ownership}
 <p><a class="plain" href="/sites">Abbrechen</a>{logs}</p>
 "#,
+        flash = flash_block(flash),
         heading = heading,
         alert = alert,
+        ownership = ownership,
         slug_hint = slug_hint,
         action = action,
         csrf = esc(csrf),
@@ -856,7 +1169,9 @@ Schlägt ein Schritt fehl, bleibt die vorherige Konfiguration aktiv.</p>
         logs = match target {
             Some(slug) => format!(
                 " · <a class=\"plain\" href=\"/sites/{}/logs\">Logs ansehen</a> \
-                  · <a class=\"plain\" href=\"/sites/{}/certificate\">Zertifikat ansehen</a>",
+                  · <a class=\"plain\" href=\"/sites/{}/certificate\">Zertifikat ansehen</a> \
+                  · <a class=\"plain\" href=\"/sites/{}/cron\">Cron-Jobs</a>",
+                esc(slug),
                 esc(slug),
                 esc(slug)
             ),
@@ -1019,6 +1334,440 @@ pub fn site_logs_failed(
         slug = esc(&site.slug),
         which = which.as_str(),
         requested = requested,
+    );
+
+    shell(page, &body)
+}
+
+/// Form values of the cron form, echoed back after a rejected save.
+#[derive(Debug, Default, Clone)]
+pub struct CronDraft {
+    pub name: String,
+    pub schedule: String,
+    pub command: String,
+}
+
+/// One row of the job table; the remove control is a POST, never a link.
+fn cron_row(job: &panel_ipc::CronJobReport, slug: &str, csrf: &str, can_write: bool) -> String {
+    let action = if can_write {
+        format!(
+            r#"<form method="post" action="/sites/{slug}/cron/remove">
+<input type="hidden" name="csrf" value="{csrf}">
+<input type="hidden" name="name" value="{name}">
+<button class="link" type="submit">Entfernen</button>
+</form>"#,
+            slug = esc(slug),
+            csrf = csrf,
+            name = esc(&job.name),
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        "<tr><td><code>{name}</code></td><td><code>{schedule}</code></td>\
+         <td><code>{command}</code></td><td class=\"row-actions\">{action}</td></tr>",
+        name = esc(&job.name),
+        schedule = esc(&job.schedule),
+        command = esc(&job.command),
+        action = action,
+    )
+}
+
+/// Cron jobs of one site.
+///
+/// The whole list is rendered from the daemon's answer, not from the panel
+/// database: `/etc/cron.d` is the truth, and a job added on the shell must show
+/// up here. `draft` and `error` carry a rejected save back into the form.
+pub fn site_cron(
+    page: &Page<'_>,
+    site: &Site,
+    report: &CronListReport,
+    can_write: bool,
+    draft: &CronDraft,
+    flash: Option<&Flash<'_>>,
+    error: Option<&str>,
+) -> String {
+    let slug = esc(&site.slug);
+    let csrf = esc(page.csrf.unwrap_or_default());
+
+    let alert = match error {
+        Some(message) => format!("<div class=\"alert\"><p>{}</p></div>", esc(message)),
+        None => String::new(),
+    };
+
+    let mut rows = String::new();
+    for job in &report.jobs {
+        rows.push_str(&cron_row(job, &site.slug, &csrf, can_write));
+    }
+    let table = if report.jobs.is_empty() {
+        "<p class=\"hint\">Diese Site hat noch keine Cron-Jobs.</p>".to_string()
+    } else {
+        format!(
+            "<table>\n<thead><tr><th>Name</th><th>Zeitplan</th><th>Befehl</th><th></th></tr></thead>\n\
+             <tbody>{rows}</tbody>\n</table>"
+        )
+    };
+
+    // The form stays visible after a rejected save; on success the list above
+    // already shows the new job.
+    let form = if can_write {
+        format!(
+            r#"<h3 style="font-size:1rem">Job hinzufügen oder ersetzen</h3>
+<form class="stacked" method="post" action="/sites/{slug}/cron">
+  <input type="hidden" name="csrf" value="{csrf}">
+  <label>Name
+    <input type="text" name="name" value="{name}" required placeholder="nightly"
+           autocapitalize="none" spellcheck="false">
+  </label>
+  <label>Zeitplan (Minute Stunde Tag Monat Wochentag)
+    <input type="text" name="schedule" value="{schedule}" required placeholder="0 3 * * *"
+           autocapitalize="none" spellcheck="false">
+  </label>
+  <label>Befehl
+    <input type="text" name="command" value="{command}" required
+           placeholder="php artisan schedule:run" spellcheck="false">
+  </label>
+  <button type="submit">Job speichern</button>
+</form>
+<p class="hint">Der Befehl läuft als <code>{user}</code> im Verzeichnis <code>current</code> der
+Site. Ein vorhandener Name wird ersetzt. Ausgaben landen im Log <code>{log}</code>.
+Prozentzeichen, Zeilenumbrüche, <code>@daily</code> und Namen wie <code>mon</code> werden
+abgelehnt — die Datei ist eine <code>cron.d</code>-Datei, kein Crontab-Eintrag.</p>"#,
+            slug = slug,
+            csrf = csrf,
+            name = esc(draft.name.trim()),
+            schedule = esc(draft.schedule.trim()),
+            command = esc(draft.command.trim()),
+            user = esc(&report.user),
+            log = esc(&report.log),
+        )
+    } else {
+        "<p class=\"hint\">Cron-Jobs ändern nur Admin und Operator.</p>".to_string()
+    };
+
+    let body = format!(
+        r#"<h2 style="margin-top:1.5rem;font-size:1.1rem">Cron — {name}</h2>
+<p class="muted"><code>{slug}</code> ·
+ <a class="plain" href="/sites/{slug}">bearbeiten</a> ·
+ <a class="plain" href="/sites/{slug}/deploy">deployen</a> ·
+ <a class="plain" href="/sites/{slug}/logs">Logs</a> ·
+ <a class="plain" href="/sites/{slug}/certificate">Zertifikat</a></p>
+{flash}
+{alert}
+<p class="muted">Datei <code>{path}</code> · Benutzer <code>{user}</code> · Log <code>{log}</code></p>
+{table}
+{form}
+<p><a class="plain" href="/sites">Zurück zur Liste</a></p>
+"#,
+        name = esc(&site.name),
+        flash = flash_block(flash),
+        alert = alert,
+        path = esc(&report.path),
+        user = esc(&report.user),
+        log = esc(&report.log),
+        table = table,
+        form = form,
+    );
+
+    shell(page, &body)
+}
+
+/// The cron page when the daemon refused to report the jobs.
+pub fn site_cron_failed(page: &Page<'_>, site: &Site, message: &str) -> String {
+    let slug = esc(&site.slug);
+    let body = format!(
+        r#"<h2 style="margin-top:1.5rem;font-size:1.1rem">Cron — {name}</h2>
+<div class="alert"><p>Der Daemon konnte die Cron-Jobs nicht lesen: {message}</p></div>
+<p><a class="plain" href="/sites/{slug}/cron">Erneut versuchen</a> ·
+ <a class="plain" href="/sites">Zurück zur Liste</a></p>
+"#,
+        name = esc(&site.name),
+        message = esc(message),
+    );
+
+    shell(page, &body)
+}
+
+/// What the add form keeps after a rejected save.
+#[derive(Debug, Default, Clone)]
+pub struct FirewallDraft {
+    pub action: String,
+    pub port: String,
+    pub proto: String,
+    /// Empty means "Anywhere".
+    pub from: String,
+}
+
+fn firewall_action_label(code: &str) -> &'static str {
+    match code {
+        "allow" => "erlauben",
+        "deny" => "blockieren",
+        "limit" => "limitieren",
+        _ => "?",
+    }
+}
+
+fn firewall_target_text(port: u16, proto: &str) -> String {
+    if proto == "any" {
+        port.to_string()
+    } else {
+        format!("{port}/{proto}")
+    }
+}
+
+/// One row of the managed table; the remove control is a POST, never a link.
+fn firewall_rule_row(rule: &panel_ipc::FirewallRuleReport, csrf: &str, can_write: bool) -> String {
+    let action = if can_write {
+        format!(
+            r#"<form method="post" action="/firewall/remove">
+<input type="hidden" name="csrf" value="{csrf}">
+<input type="hidden" name="action" value="{rule_action}">
+<input type="hidden" name="port" value="{port}">
+<input type="hidden" name="proto" value="{proto}">
+<input type="hidden" name="from" value="{from}">
+<button class="link" type="submit">Entfernen</button>
+</form>"#,
+            csrf = csrf,
+            rule_action = esc(&rule.action),
+            port = rule.port,
+            proto = esc(&rule.proto),
+            from = esc(rule.from.as_deref().unwrap_or_default()),
+        )
+    } else {
+        String::new()
+    };
+
+    let source = match &rule.from {
+        Some(address) => format!("<code>{}</code>", esc(address)),
+        None => "Anywhere".to_string(),
+    };
+    let ipv6 = if rule.ipv6 {
+        r#" <span class="muted">(v6)</span>"#
+    } else {
+        ""
+    };
+
+    format!(
+        "<tr><td><code>{target}</code>{ipv6}</td><td>{action}</td><td>{source}</td>\n\
+         <td class=\"row-actions\">{control}</td></tr>",
+        target = esc(&firewall_target_text(rule.port, &rule.proto)),
+        action = firewall_action_label(&rule.action),
+        source = source,
+        ipv6 = ipv6,
+        control = action,
+    )
+}
+
+fn firewall_unmanaged_row(rule: &panel_ipc::FirewallUnmanagedReport) -> String {
+    format!(
+        "<tr><td><code>{target}</code></td><td>{action}</td><td><code>{from}</code></td></tr>",
+        target = esc(&rule.target),
+        action = esc(&rule.action),
+        from = esc(&rule.from),
+    )
+}
+
+/// The host firewall: live state, the managed rules and the add form.
+///
+/// Everything is rendered from the daemon's report, never from a cached copy:
+/// a rule added on the shell must show up here, and a rule the panel added must
+/// be gone after `ufw delete` on the console.
+pub fn firewall(
+    page: &Page<'_>,
+    can_write: bool,
+    report: &FirewallReport,
+    draft: &FirewallDraft,
+    flash: Option<&Flash<'_>>,
+    error: Option<&str>,
+) -> String {
+    let csrf = esc(page.csrf.unwrap_or_default());
+
+    let alert = match error {
+        Some(message) => format!("<div class=\"alert\"><p>{}</p></div>", esc(message)),
+        None => String::new(),
+    };
+
+    let state_text = if !report.available {
+        "<p class=\"muted\"><code>ufw</code> ist auf diesem Server nicht installiert. Nach \
+         <code>apt install ufw</code> und einem Neustart von <code>paneld</code> erscheinen \
+         Status und Regeln hier.</p>"
+            .to_string()
+    } else if report.enabled {
+        "<p><strong>aktiv</strong> — eingehende Verbindungen sind ohne Regel blockiert.</p>"
+            .to_string()
+    } else {
+        "<p><strong>inaktiv</strong> — der Server filtert nichts, solange die Firewall aus ist.</p>"
+            .to_string()
+    };
+
+    let defaults = if report.available {
+        format!(
+            "<p class=\"muted\">Standard: eingehend <code>{incoming}</code>, \
+             ausgehend <code>{outgoing}</code> · SSH-Port <code>{ssh}</code></p>",
+            incoming = esc(&report.default_incoming),
+            outgoing = esc(&report.default_outgoing),
+            ssh = report.ssh_port,
+        )
+    } else {
+        String::new()
+    };
+
+    let toggle = if can_write && report.available {
+        let (target, label) = if report.enabled {
+            ("disable", "Firewall deaktivieren")
+        } else {
+            ("enable", "Firewall aktivieren")
+        };
+        format!(
+            r#"<form class="inline" method="post" action="/firewall/toggle">
+<input type="hidden" name="csrf" value="{csrf}">
+<input type="hidden" name="target" value="{target}">
+<button type="submit">{label}</button>
+</form>"#,
+            csrf = csrf,
+            target = target,
+            label = label,
+        )
+    } else {
+        String::new()
+    };
+
+    let mut rows = String::new();
+    for rule in &report.rules {
+        rows.push_str(&firewall_rule_row(rule, &csrf, can_write));
+    }
+    let table = if report.rules.is_empty() {
+        "<p class=\"hint\">Keine Regel, die das Panel verwaltet.</p>".to_string()
+    } else {
+        format!(
+            "<table>\n<thead><tr><th>Ziel</th><th>Aktion</th><th>Quelle</th><th></th></tr></thead>\n\
+             <tbody>{rows}</tbody>\n</table>"
+        )
+    };
+
+    let unmanaged = if report.unmanaged.is_empty() {
+        String::new()
+    } else {
+        let mut rows = String::new();
+        for rule in &report.unmanaged {
+            rows.push_str(&firewall_unmanaged_row(rule));
+        }
+        format!(
+            r#"<h3 style="font-size:1rem">Nicht verwaltete Regeln</h3>
+<p class="hint">Anwendungsprofile, Portlisten und Weiterleitungen werden hier nur gezeigt.
+Sie lassen sich nur mit <code>ufw</code> auf der Konsole ändern.</p>
+<table>
+<thead><tr><th>Ziel</th><th>Aktion</th><th>Quelle</th></tr></thead>
+<tbody>{rows}</tbody>
+</table>"#
+        )
+    };
+
+    let form = if can_write && report.available {
+        let actions = [
+            option("allow", "erlauben", draft_action(draft)),
+            option("deny", "blockieren", draft_action(draft)),
+            option(
+                "limit",
+                "limitieren (Brute-Force-Bremse)",
+                draft_action(draft),
+            ),
+        ]
+        .concat();
+        let protos = [
+            option("tcp", "TCP", draft_proto(draft)),
+            option("udp", "UDP", draft_proto(draft)),
+            option("any", "beide", draft_proto(draft)),
+        ]
+        .concat();
+
+        format!(
+            r#"<h3 style="font-size:1rem">Regel hinzufügen</h3>
+<form class="stacked" method="post" action="/firewall/add">
+  <input type="hidden" name="csrf" value="{csrf}">
+  <label>Aktion
+    <select name="action">{actions}</select>
+  </label>
+  <label>Port
+    <input type="text" name="port" value="{port}" required placeholder="443"
+           inputmode="numeric" autocomplete="off">
+  </label>
+  <label>Protokoll
+    <select name="proto">{protos}</select>
+  </label>
+  <label>Quelle (leer = überall)
+    <input type="text" name="from" value="{from}" placeholder="203.0.113.0/24"
+           autocapitalize="none" spellcheck="false" autocomplete="off">
+  </label>
+  <button type="submit">Regel hinzufügen</button>
+</form>
+<p class="hint">Der Daemon prüft Port und Quelle erneut und ruft <code>ufw</code> auf.
+Eine IPv6-Regel legt <code>ufw</code> selbst an; sie erscheint als <code>(v6)</code>.
+Die Firewall lässt sich nur aktivieren, solange eine Regel SSH-Port
+<code>{ssh}</code> von überall erlaubt — sonst wäre der Server nach dem Klick
+nicht mehr erreichbar.</p>"#,
+            csrf = csrf,
+            actions = actions,
+            protos = protos,
+            port = esc(draft.port.trim()),
+            from = esc(draft.from.trim()),
+            ssh = report.ssh_port,
+        )
+    } else {
+        "<p class=\"hint\">Firewall-Regeln ändern nur Admins.</p>".to_string()
+    };
+
+    let body = format!(
+        r#"<h2 style="margin-top:1.5rem;font-size:1.1rem">Firewall</h2>
+{flash}
+{alert}
+<section class="card" style="margin-top:1rem">
+<h2>Status</h2>
+{state_text}
+{defaults}
+{toggle}
+</section>
+<h3 style="font-size:1rem">Vom Panel verwaltete Regeln</h3>
+{table}
+{unmanaged}
+{form}
+"#,
+        flash = flash_block(flash),
+        alert = alert,
+        state_text = state_text,
+        defaults = defaults,
+        toggle = toggle,
+        table = table,
+        unmanaged = unmanaged,
+        form = form,
+    );
+
+    shell(page, &body)
+}
+
+fn draft_action(draft: &FirewallDraft) -> &str {
+    match draft.action.trim() {
+        "" => "allow",
+        other => other,
+    }
+}
+
+fn draft_proto(draft: &FirewallDraft) -> &str {
+    match draft.proto.trim() {
+        "" => "tcp",
+        other => other,
+    }
+}
+
+/// The firewall page when the daemon could not read `ufw`.
+pub fn firewall_failed(page: &Page<'_>, message: &str) -> String {
+    let body = format!(
+        r#"<h2 style="margin-top:1.5rem;font-size:1.1rem">Firewall</h2>
+<div class="alert"><p>Der Daemon konnte die Firewall nicht lesen: {message}</p></div>
+<p><a class="plain" href="/firewall">Erneut versuchen</a></p>
+"#,
+        message = esc(message),
     );
 
     shell(page, &body)
@@ -1396,7 +2145,9 @@ pub fn backups(
         };
 
         // Two clocks for the same instant: the host's own zone — what the admin
-        // compares against — and UTC, which the logs and the file names use.
+        // compares against, and the zone the backup helper writes into the file
+        // name (`date +%Y-%m-%d` follows /etc/localtime too) — and UTC, which the
+        // daemon log, the audit log and the CSV export use.
         let local = local_stamp(entry.modified);
         let modified = match &local {
             Some(stamp) => esc(stamp),
@@ -1445,7 +2196,8 @@ pub fn backups(
 </form>
 <p class="hint">Startet <code>panel-backup.service</code> — dieselbe Unit, die auch der Timer
 nutzt, mit derselben Sandbox. Der Lauf schreibt zuerst die Datenbank, danach die drei Archive;
-diese Seite zeigt den neuen Stand, sobald er fertig ist.</p>"#,
+diese Seite zeigt den neuen Stand, sobald er fertig ist. Liegt für heute schon eine Kopie, trägt
+die neue die Uhrzeit im Namen — die Kopie der Nacht bleibt unangetastet.</p>"#,
             csrf = esc(page.csrf.unwrap_or_default()),
         )
     } else {
@@ -1612,16 +2364,166 @@ fn user_agent_cell(agent: Option<&str>) -> String {
     }
 }
 
-/// Own account: password change plus the list of live sessions.
-pub fn account(
-    page: &Page<'_>,
-    csrf: &str,
-    user: &User,
-    sessions: &[SessionRow],
-    current_id: &str,
-    flash: Option<&Flash<'_>>,
-    error: Option<&str>,
-) -> String {
+/// State of the account's second factor, for the card on `/account`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AccountTwoFactor {
+    pub enabled: bool,
+    pub pending: bool,
+    pub recovery_left: i64,
+}
+
+/// `/account/2fa`: set up, confirm or disable the second factor.
+pub struct TwoFactorView<'a> {
+    pub enabled: bool,
+    pub pending: bool,
+    pub recovery_left: i64,
+    /// Secret and `otpauth://` URI while a setup waits for its first code.
+    pub secret: Option<&'a str>,
+    pub uri: Option<&'a str>,
+    pub error: Option<&'a str>,
+    pub flash: Option<&'a Flash<'a>>,
+}
+
+pub fn two_factor(page: &Page<'_>, csrf: &str, view: &TwoFactorView<'_>) -> String {
+    let alert = match view.error {
+        Some(message) => format!("<div class=\"alert\"><p>{}</p></div>", esc(message)),
+        None => String::new(),
+    };
+    let flash = flash_block(view.flash);
+
+    let body = if let (Some(secret), Some(uri)) = (view.secret, view.uri) {
+        format!(
+            r#"<h2 style="margin-top:1.5rem;font-size:1.1rem">Zwei-Faktor-Authentifizierung einrichten</h2>
+{alert}
+<section class="card" style="margin-top:1rem"><h2>1. Secret in die App übernehmen</h2>
+<p class="muted">Authenticator-App öffnen und entweder den Link importieren oder das
+Secret von Hand eintragen. Die App muss TOTP mit SHA-1, 6 Stellen und 30 Sekunden
+verwenden — das ist bei Google Authenticator, Aegis, 1Password und Bitwarden die
+Voreinstellung.</p>
+<p>Secret: <code>{secret}</code></p>
+<p class="muted">Link: <code style="word-break:break-all">{uri}</code></p></section>
+
+<section class="card" style="margin-top:1rem"><h2>2. Code bestätigen</h2>
+<p class="muted">Erst wenn ein Code aus der App stimmt, wird die Anmeldung
+tatsächlich geschützt. Bricht dieser Schritt ab, bleibt 2FA aus.</p>
+<form class="stacked" method="post" action="/account/2fa/confirm">
+  <input type="hidden" name="csrf" value="{csrf}">
+  <label>Code aus der App
+    <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code"
+           spellcheck="false" required autofocus placeholder="123456">
+  </label>
+  <button type="submit">Aktivieren</button>
+</form>
+<p class="hint"><a class="plain" href="/account/2fa">Abbrechen</a> — das unbestätigte
+Secret wird erst ersetzt, wenn ein neues erzeugt wird.</p></section>
+"#,
+            alert = alert,
+            csrf = esc(csrf),
+            secret = esc(&crate::totp::group(secret)),
+            uri = esc(uri),
+        )
+    } else if view.enabled {
+        format!(
+            r#"<h2 style="margin-top:1.5rem;font-size:1.1rem">Zwei-Faktor-Authentifizierung</h2>
+{flash}{alert}
+<section class="card" style="margin-top:1rem"><h2>Aktiv</h2>
+<p>Die Anmeldung verlangt nach dem Passwort einen Code aus der Authenticator-App.</p>
+<p class="muted">Noch {recovery_left} von 8 Wiederherstellungscodes übrig. Sie ersetzen
+den Code, wenn das Telefon fehlt; jeder Code gilt genau einmal.</p></section>
+
+<section class="card" style="margin-top:1rem"><h2>Deaktivieren</h2>
+<p class="muted">Zum Abschalten sind Passwort <em>und</em> ein gültiger Code nötig.
+Eine gestohlene Sitzung allein kann 2FA also nicht entfernen.</p>
+<form class="stacked" method="post" action="/account/2fa/disable">
+  <input type="hidden" name="csrf" value="{csrf}">
+  <label>Passwort
+    <input type="password" name="password" autocomplete="current-password" required>
+  </label>
+  <label>Code aus der App (oder ein Wiederherstellungscode)
+    <input type="text" name="code" autocomplete="one-time-code" spellcheck="false" required>
+  </label>
+  <button type="submit">Zwei-Faktor-Authentifizierung deaktivieren</button>
+</form></section>
+"#,
+            flash = flash,
+            alert = alert,
+            csrf = esc(csrf),
+            recovery_left = view.recovery_left,
+        )
+    } else {
+        let pending = if view.pending {
+            "<p class=\"hint\">Eine Einrichtung wurde begonnen, aber nie bestätigt. Ein neues Secret ersetzt sie.</p>"
+        } else {
+            ""
+        };
+        format!(
+            r#"<h2 style="margin-top:1.5rem;font-size:1.1rem">Zwei-Faktor-Authentifizierung</h2>
+{flash}{alert}
+<section class="card" style="margin-top:1rem"><h2>Aus</h2>
+<p>Ein zweiter Faktor schützt die Anmeldung, wenn das Passwort bekannt wird: Nach
+dem Passwort fragt das Panel nach einem sechsstelligen Code aus einer
+Authenticator-App.</p>
+{pending}
+<form method="post" action="/account/2fa/start">
+  <input type="hidden" name="csrf" value="{csrf}">
+  <button type="submit">Einrichten</button>
+</form>
+<p class="hint">Das Secret wird erst aktiv, wenn ein Code daraus bestätigt wurde.
+Wiederherstellungscodes bekommst du im selben Schritt.</p></section>
+"#,
+            flash = flash,
+            alert = alert,
+            csrf = esc(csrf),
+            pending = pending,
+        )
+    };
+
+    shell(page, &body)
+}
+
+/// One-time display of the recovery codes after the first valid code.
+pub fn recovery_codes(page: &Page<'_>, codes: &[String]) -> String {
+    let mut list = String::new();
+    for code in codes {
+        list.push_str(&format!("<li><code>{}</code></li>", esc(code)));
+    }
+
+    let body = format!(
+        r#"<h2 style="margin-top:1.5rem;font-size:1.1rem">Zwei-Faktor-Authentifizierung aktiv</h2>
+<section class="card" style="margin-top:1rem"><h2>Wiederherstellungscodes</h2>
+<p><strong>Jetzt notieren oder ausdrucken.</strong> Diese Codes werden nur dieses
+eine Mal angezeigt; gespeichert wird nur ihr Hash.</p>
+<ul class="codes">{list}</ul>
+<p class="muted">Jeder Code gilt genau einmal und ersetzt den sechsstelligen Code,
+wenn das Telefon fehlt. Wer einen Code benutzt, sollte danach die
+Zwei-Faktor-Authentifizierung neu einrichten, damit wieder acht Codes existieren.</p>
+<p><a class="plain" href="/account">Weiter zum Konto</a></p></section>
+"#,
+        list = list,
+    );
+
+    shell(page, &body)
+}
+
+/// Own account: password change, the second factor and the live sessions.
+pub struct AccountView<'a> {
+    pub user: &'a User,
+    pub sessions: &'a [SessionRow],
+    pub current_id: &'a str,
+    pub flash: Option<&'a Flash<'a>>,
+    pub error: Option<&'a str>,
+    pub two_factor: &'a AccountTwoFactor,
+}
+
+pub fn account(page: &Page<'_>, csrf: &str, view: &AccountView<'_>) -> String {
+    let AccountView {
+        user,
+        sessions,
+        current_id,
+        flash,
+        error,
+        two_factor,
+    } = *view;
     let alert = match error {
         Some(message) => format!("<div class=\"alert\"><p>{}</p></div>", esc(message)),
         None => String::new(),
@@ -1680,6 +2582,30 @@ pub fn account(
         String::new()
     };
 
+    let (factor_status, factor_link) = if two_factor.enabled {
+        (
+            format!(
+                "Aktiv — noch {} von 8 Wiederherstellungscodes.",
+                two_factor.recovery_left
+            ),
+            "Verwalten",
+        )
+    } else if two_factor.pending {
+        (
+            "Einrichtung begonnen, aber nicht bestätigt — 2FA ist noch aus.".to_string(),
+            "Fortsetzen",
+        )
+    } else {
+        ("Aus.".to_string(), "Einrichten")
+    };
+    let factor_card = format!(
+        r#"<section class="card" style="margin-top:1rem"><h2>Zwei-Faktor-Authentifizierung</h2>
+<p class="muted">{status}</p>
+<p><a class="plain" href="/account/2fa">{link} →</a></p></section>"#,
+        status = esc(&factor_status),
+        link = factor_link,
+    );
+
     let body = format!(
         r#"<h2 style="margin-top:1.5rem;font-size:1.1rem">Konto</h2>
 <p class="muted">Angemeldet als <strong>{username}</strong> — Rolle: {role}.</p>
@@ -1703,6 +2629,8 @@ pub fn account(
 <p class="hint">Mindestens 12 Zeichen, kein Benutzername im Passwort. Nach dem Ändern
 werden alle anderen Sitzungen dieses Kontos abgemeldet.</p></section>
 
+{factor_card}
+
 <section class="card" style="margin-top:1rem"><h2>Sitzungen</h2>
 <table>
 <thead><tr><th>ID</th><th>Angelegt</th><th>Läuft ab</th><th>IP</th><th>Gerät</th><th></th></tr></thead>
@@ -1719,6 +2647,7 @@ sich nicht zur Anmeldung verwenden. Sitzungen laufen nach 12 Stunden ab.</p></se
         csrf = esc(csrf),
         rows = rows,
         revoke_all = revoke_all,
+        factor_card = factor_card,
     );
 
     shell(page, &body)
@@ -2477,6 +3406,148 @@ bleiben im Log sichtbar, damit Vorfälle auch später nachvollziehbar sind.
     shell(page, &body)
 }
 
+/// `/databases`: one MariaDB database per site, with credentials.
+pub fn databases(
+    page: &Page<'_>,
+    csrf: &str,
+    status: Option<&DatabaseStatusReport>,
+    databases: &[SiteDatabase],
+    sites: &[Site],
+    flash: Option<&Flash<'_>>,
+    error: Option<&str>,
+) -> String {
+    let alert = match error {
+        Some(message) => format!("<div class=\"alert\"><p>{}</p></div>", esc(message)),
+        None => String::new(),
+    };
+    let (availability, disabled) = match status {
+        Some(report) if report.available => (String::new(), ""),
+        Some(report) => (
+            format!(
+                "<div class=\"alert\"><p>Der MariaDB-Client <code>{}</code> ist nicht \
+                 verfügbar. Installiere <code>mariadb-client</code> und starte \
+                 <code>paneld</code> neu.</p></div>",
+                esc(&report.client)
+            ),
+            " disabled",
+        ),
+        None => (
+            "<div class=\"alert\"><p>Der Daemon antwortet nicht — Datenbanken lassen \
+             sich gerade nicht verwalten.</p></div>"
+                .to_string(),
+            " disabled",
+        ),
+    };
+
+    let options: String = sites
+        .iter()
+        .map(|site| {
+            format!(
+                "<option value=\"{slug}\">{label}</option>",
+                slug = esc(&site.slug),
+                label = esc(&format!("{} ({})", site.name, site.slug)),
+            )
+        })
+        .collect();
+
+    let mut rows = String::new();
+    for database in databases {
+        rows.push_str(&format!(
+            r#"<tr>
+<td><a class="plain" href="/sites/{slug}">{site}</a><div class="hint"><code>{slug}</code></div></td>
+<td><code>{name}</code></td>
+<td><code>{user}</code></td>
+<td><code>{password}</code></td>
+<td>{created}</td>
+<td class="row-actions">
+<form class="inline" method="post" action="/databases/rotate">
+<input type="hidden" name="csrf" value="{csrf}">
+<input type="hidden" name="site" value="{slug}">
+<button class="link" type="submit">Neues Passwort</button>
+</form>
+<a class="danger" href="/databases/delete?site={slug}">Löschen</a>
+</td></tr>"#,
+            site = esc(&database.site_name),
+            slug = esc(&database.site_slug),
+            name = esc(&database.name),
+            user = esc(&database.db_user),
+            password = esc(&database.password),
+            created = stamp_or_dash(Some(database.created_at)),
+            csrf = esc(csrf),
+        ));
+    }
+    let table = if rows.is_empty() {
+        "<p class=\"muted\">Noch keine Datenbank angelegt.</p>".to_string()
+    } else {
+        format!(
+            "<table><thead><tr><th>Site</th><th>Datenbank</th><th>Benutzer</th>\
+             <th>Passwort</th><th>Angelegt</th><th></th></tr></thead>\
+             <tbody>{rows}</tbody></table>"
+        )
+    };
+
+    let body = format!(
+        r#"<h2 style="margin-top:1.5rem;font-size:1.1rem">Datenbanken</h2>
+<p class="muted">Eine MariaDB-Datenbank und ein eigener Benutzer pro Site. Name und
+Benutzer werden aus dem Slug abgeleitet, das Passwort erzeugt der Daemon und
+zeigt es hier — es steht nirgends sonst.</p>
+{flash}{alert}{availability}
+<section class="card" style="margin-top:1rem"><h2>Datenbank anlegen</h2>
+<form class="inline" method="post" action="/databases/create">
+  <input type="hidden" name="csrf" value="{csrf}">
+  <select name="site" required>{options}</select>
+  <button type="submit"{disabled}>Anlegen</button>
+</form>
+<p class="hint">Ein zweiter Aufruf repariert dieselbe Datenbank (idempotent) und
+setzt ein neues Passwort. Verbindung: <code>mysql -u &lt;Benutzer&gt; -p &lt;Datenbank&gt;</code>
+auf <code>localhost</code>.</p></section>
+
+<section class="card" style="margin-top:1rem"><h2>Angelegte Datenbanken</h2>
+{table}</section>
+"#,
+        flash = flash_block(flash),
+        alert = alert,
+        availability = availability,
+        csrf = esc(csrf),
+        options = options,
+        disabled = disabled,
+        table = table,
+    );
+
+    shell(page, &body)
+}
+
+/// Confirmation before a `DROP DATABASE`.
+pub fn database_delete(
+    page: &Page<'_>,
+    csrf: &str,
+    site: &Site,
+    database: &SiteDatabase,
+) -> String {
+    let body = format!(
+        r#"<h2 style="margin-top:1.5rem;font-size:1.1rem">Datenbank löschen</h2>
+<section class="card" style="margin-top:1rem"><h2>{name}</h2>
+<p>Die Datenbank <code>{name}</code> und der Benutzer <code>{user}</code> werden
+gelöscht — mit allen Daten der Site <strong>{site}</strong>. Das lässt sich nicht
+rückgängig machen.</p>
+<p class="muted">Vorher ein Backup anlegen: <a class="plain" href="/backups">Backups</a>.</p>
+<form class="stacked" method="post" action="/databases/drop">
+  <input type="hidden" name="csrf" value="{csrf}">
+  <input type="hidden" name="site" value="{slug}">
+  <button type="submit">Endgültig löschen</button>
+</form>
+<p><a class="plain" href="/databases">Abbrechen</a></p></section>
+"#,
+        name = esc(&database.name),
+        user = esc(&database.db_user),
+        site = esc(&site.name),
+        csrf = esc(csrf),
+        slug = esc(&site.slug),
+    );
+
+    shell(page, &body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2489,6 +3560,7 @@ mod tests {
             user: Some("admin"),
             role: Some("admin"),
             csrf: Some("csrf-token"),
+            nav: Nav::Status,
         }
     }
 
@@ -2786,6 +3858,7 @@ mod tests {
         let extra = DashboardExtra {
             stats: Some(&stats),
             warnings: vec!["Zertifikat für `demo` läuft in 5 Tagen ab.".into()],
+            ..DashboardExtra::default()
         };
 
         let html = dashboard(
@@ -2815,6 +3888,7 @@ mod tests {
         let extra = DashboardExtra {
             stats: Some(&stats),
             warnings: Vec::new(),
+            ..DashboardExtra::default()
         };
 
         let html = dashboard(
@@ -2848,6 +3922,7 @@ mod tests {
             user: None,
             role: None,
             csrf: None,
+            nav: Nav::None,
         };
 
         let html = view_login(&anonymous, "tok", "admin", Some("Passwort falsch"));
@@ -2866,6 +3941,7 @@ mod tests {
             user: None,
             role: None,
             csrf: None,
+            nav: Nav::None,
         };
 
         let html = view_setup(&anonymous, "tok", "", None);
@@ -2972,7 +4048,7 @@ mod tests {
 
     #[test]
     fn site_form_carries_csrf_and_offers_acme() {
-        let html = site_form(&page(), "tok", None, &SiteDraft::default(), None);
+        let html = site_form(&page(), "tok", None, &SiteDraft::default(), None, None);
         assert!(html.contains("action=\"/sites\""));
         assert!(html.contains("name=\"csrf\" value=\"tok\""));
         assert!(html.contains("name=\"primary_domain\""));
@@ -2993,7 +4069,14 @@ mod tests {
             ..SiteDraft::default()
         };
 
-        let html = site_form(&page(), "tok", Some("demo"), &draft, Some("Domain fehlt"));
+        let html = site_form(
+            &page(),
+            "tok",
+            Some("demo"),
+            &draft,
+            Some("Domain fehlt"),
+            None,
+        );
         assert!(html.contains("action=\"/sites/demo\""));
         assert!(html.contains("Site bearbeiten"));
         assert!(html.contains("Der Slug <code>demo</code>"));
@@ -3015,7 +4098,7 @@ mod tests {
             php: "8.3".into(),
         };
 
-        let html = site_form(&page(), "tok", None, &draft, Some("Upstream fehlt"));
+        let html = site_form(&page(), "tok", None, &draft, Some("Upstream fehlt"), None);
         assert!(html.contains("value=\"&lt;b&gt;Shop&lt;/b&gt;\""));
         assert!(html.contains("<option value=\"reverse_proxy\" selected>"));
         assert!(html.contains("<option value=\"spa\" selected>"));
@@ -3033,7 +4116,7 @@ mod tests {
         };
         draft.php = "7.4".into();
 
-        let html = site_form(&page(), "tok", None, &draft, None);
+        let html = site_form(&page(), "tok", None, &draft, None, None);
         assert!(html.contains("<option value=\"none\" selected>"), "{html}");
         assert!(html.contains("<option value=\"8.3\""));
         // An older version that is already stored stays selectable instead of
@@ -3144,6 +4227,9 @@ mod tests {
             username: "admin".into(),
             role: "admin".into(),
             password_hash: "$argon2id$hash".into(),
+            totp_secret: None,
+            totp_confirmed_at: None,
+            totp_last_step: None,
         }
     }
 
@@ -3152,17 +4238,20 @@ mod tests {
         let html = account(
             &page(),
             "tok",
-            &account_user(),
-            &[
-                session("a".repeat(64).as_str()),
-                session("b".repeat(64).as_str()),
-            ],
-            &"a".repeat(64),
-            Some(&Flash {
-                ok: true,
-                text: "Passwort geändert.",
-            }),
-            None,
+            &AccountView {
+                user: &account_user(),
+                sessions: &[
+                    session("a".repeat(64).as_str()),
+                    session("b".repeat(64).as_str()),
+                ],
+                current_id: &"a".repeat(64),
+                flash: Some(&Flash {
+                    ok: true,
+                    text: "Passwort geändert.",
+                }),
+                error: None,
+                two_factor: &AccountTwoFactor::default(),
+            },
         );
 
         assert!(html.contains("action=\"/account/password\""));
@@ -3185,11 +4274,14 @@ mod tests {
         let html = account(
             &page(),
             "tok",
-            &account_user(),
-            &[session(&"a".repeat(64))],
-            &"a".repeat(64),
-            None,
-            Some("Das aktuelle Passwort ist falsch."),
+            &AccountView {
+                user: &account_user(),
+                sessions: &[session(&"a".repeat(64))],
+                current_id: &"a".repeat(64),
+                flash: None,
+                error: Some("Das aktuelle Passwort ist falsch."),
+                two_factor: &AccountTwoFactor::default(),
+            },
         );
 
         assert!(html.contains("Das aktuelle Passwort ist falsch."));
@@ -3249,6 +4341,7 @@ mod tests {
             user: Some("ops"),
             role: Some("operator"),
             csrf: Some("tok"),
+            nav: Nav::Status,
         };
         assert!(!operator.nav().contains("href=\"/users\""));
         assert!(operator.nav().contains("href=\"/audit\""));
@@ -3260,8 +4353,62 @@ mod tests {
             user: Some("leser"),
             role: Some("viewer"),
             csrf: Some("tok"),
+            nav: Nav::Status,
         };
         assert!(!viewer.nav().contains("href=\"/audit\""));
+    }
+
+    #[test]
+    fn exactly_one_menu_entry_is_current() {
+        for (entry, href, label) in Nav::ENTRIES {
+            let page = Page {
+                nav: entry,
+                ..page()
+            };
+            let bar = page.nav();
+            assert_eq!(
+                bar.matches("class=\"active\"").count(),
+                1,
+                "{label} must be the only current entry: {bar}"
+            );
+            assert!(
+                bar.contains(&format!(
+                    r#"<a class="active" aria-current="page" href="{href}">{label}</a>"#
+                )),
+                "{label} is not marked current: {bar}"
+            );
+        }
+    }
+
+    #[test]
+    fn pages_without_an_entry_and_hidden_entries_stay_uncoloured() {
+        // The daemon error page replaces whatever the user asked for.
+        let error = Page {
+            title: "Daemon nicht erreichbar",
+            nav: Nav::None,
+            ..page()
+        };
+        assert!(!error.nav().contains("class=\"active\""));
+
+        // A viewer never sees the audit link, so it cannot be current either.
+        let viewer = Page {
+            user: Some("leser"),
+            role: Some("viewer"),
+            nav: Nav::Audit,
+            ..page()
+        };
+        assert!(!viewer.nav().contains("href=\"/audit\""));
+        assert!(!viewer.nav().contains("class=\"active\""));
+
+        let anonymous = Page {
+            title: "Anmelden",
+            profile: "local-nginx",
+            user: None,
+            role: None,
+            csrf: None,
+            nav: Nav::None,
+        };
+        assert!(anonymous.nav().is_empty());
     }
 
     #[test]
@@ -3559,5 +4706,164 @@ mod tests {
         );
         assert!(html.contains(r#"name="csrf" value="csrf-token""#), "{html}");
         assert!(html.contains("Endgültig löschen"), "{html}");
+    }
+
+    #[test]
+    fn dashboard_shows_channels_open_topics_and_the_test_button() {
+        let notify = NotifyReport {
+            enabled: true,
+            mail: Some("admin@example.com".into()),
+            webhook: Some("https://hooks.example.com/…".into()),
+            min_level: "warning".into(),
+            open: vec![panel_ipc::NotifyTopicReport {
+                level: "critical".into(),
+                topic: "disk".into(),
+                text: "Nur 2 GiB frei.".into(),
+            }],
+            error: Some("webhook: curl: (7) refused".into()),
+        };
+        let extra = DashboardExtra {
+            notify: Some(&notify),
+            ..DashboardExtra::default()
+        };
+
+        let html = dashboard(
+            &report(Vec::new(), Vec::new()),
+            &page(),
+            "127.0.0.1:8444",
+            0,
+            &extra,
+        );
+
+        assert!(html.contains("<h2>Benachrichtigungen</h2>"), "{html}");
+        assert!(
+            html.contains("Mail an <code>admin@example.com</code>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("Webhook <code>https://hooks.example.com/…</code>"),
+            "{html}"
+        );
+        assert!(html.contains("ab Stufe <code>warning</code>"), "{html}");
+        assert!(
+            html.contains("<strong>Störung</strong> <code>disk</code> — Nur 2 GiB frei."),
+            "{html}"
+        );
+        assert!(html.contains("Letzte Zustellung fehlgeschlagen"), "{html}");
+        assert!(html.contains("action=\"/notify/test\""), "{html}");
+    }
+
+    /// "Off" is a legitimate state: the card explains the keys instead of the
+    /// page looking broken, and a viewer gets no test button.
+    #[test]
+    fn dashboard_explains_disabled_notifications_without_a_button() {
+        let notify = NotifyReport {
+            enabled: false,
+            mail: None,
+            webhook: None,
+            min_level: "warning".into(),
+            open: Vec::new(),
+            error: None,
+        };
+        let extra = DashboardExtra {
+            notify: Some(&notify),
+            ..DashboardExtra::default()
+        };
+        let viewer = Page {
+            title: "Status",
+            profile: "local-nginx",
+            user: Some("viewer"),
+            role: Some("viewer"),
+            csrf: Some("csrf-token"),
+            nav: Nav::Status,
+        };
+
+        let html = dashboard(
+            &report(Vec::new(), Vec::new()),
+            &viewer,
+            "127.0.0.1:8444",
+            0,
+            &extra,
+        );
+
+        assert!(html.contains("notify_mail"), "{html}");
+        assert!(html.contains("notify_webhook"), "{html}");
+        assert!(!html.contains("/notify/test"), "{html}");
+        // Nothing configured at all: the card is left out entirely.
+        let empty = DashboardExtra::default();
+        let html = dashboard(
+            &report(Vec::new(), Vec::new()),
+            &page(),
+            "127.0.0.1:8444",
+            0,
+            &empty,
+        );
+        assert!(!html.contains("<h2>Benachrichtigungen</h2>"), "{html}");
+    }
+
+    #[test]
+    fn dashboard_renders_a_redirect_flash() {
+        let extra = DashboardExtra {
+            flash: Some(Flash {
+                ok: true,
+                text: "Testnachricht an alle konfigurierten Kanäle übergeben.",
+            }),
+            ..DashboardExtra::default()
+        };
+
+        let html = dashboard(
+            &report(Vec::new(), Vec::new()),
+            &page(),
+            "127.0.0.1:8444",
+            0,
+            &extra,
+        );
+        assert!(
+            html.contains("Testnachricht an alle konfigurierten Kanäle übergeben."),
+            "{html}"
+        );
+        assert!(html.contains("flash ok"), "{html}");
+    }
+
+    #[test]
+    fn the_edit_form_offers_the_ownership_repair() {
+        let html = site_form(
+            &page(),
+            "tok",
+            Some("demo"),
+            &SiteDraft::default(),
+            None,
+            None,
+        );
+        assert!(
+            html.contains("action=\"/sites/demo/fix-ownership\""),
+            "{html}"
+        );
+        assert!(html.contains("Berechtigungen reparieren"), "{html}");
+        assert!(html.contains("Besitzrechte"), "{html}");
+
+        // A new site has no release yet, so there is nothing to repair.
+        let html = site_form(&page(), "tok", None, &SiteDraft::default(), None, None);
+        assert!(!html.contains("fix-ownership"), "{html}");
+    }
+
+    #[test]
+    fn the_edit_form_renders_a_chown_flash() {
+        let flash = Flash {
+            ok: true,
+            text: "Besitz des aktiven Releases an den Site-Benutzer übergeben.",
+        };
+        let html = site_form(
+            &page(),
+            "tok",
+            Some("demo"),
+            &SiteDraft::default(),
+            None,
+            Some(&flash),
+        );
+        assert!(
+            html.contains("Besitz des aktiven Releases an den Site-Benutzer übergeben."),
+            "{html}"
+        );
     }
 }

@@ -25,7 +25,7 @@ use crate::http::{csrf_failure, forbidden, html, internal_error, not_found, redi
 use crate::routes::sites::{CsrfOnly, FlashQuery};
 use crate::routes::{audit, daemon_down, page_for};
 use crate::state::{self, AppState, DaemonError, SharedState};
-use crate::view::{self, Flash};
+use crate::view::{self, Flash, Nav};
 
 /// Multipart overhead (boundaries, part headers, the CSRF field) on top of the
 /// archive itself.
@@ -85,7 +85,7 @@ pub async fn page(
     };
 
     let csrf = session.csrf(&state);
-    let chrome = page_for(&state, &session, &csrf, "Deploy");
+    let chrome = page_for(&state, &session, &csrf, "Deploy", Nav::Sites);
     html(
         StatusCode::OK,
         view::deploy(
@@ -277,7 +277,7 @@ pub async fn remove_confirm(
     };
 
     let csrf = session.csrf(&state);
-    let chrome = page_for(&state, &session, &csrf, "Release löschen");
+    let chrome = page_for(&state, &session, &csrf, "Release löschen", Nav::Sites);
     html(
         StatusCode::OK,
         view::release_delete(&chrome, &site, &release, row.as_ref(), &csrf),
@@ -579,7 +579,7 @@ async fn failure_page(
         .await
         .unwrap_or_default();
     let csrf = session.csrf(state);
-    let chrome = page_for(state, session, &csrf, "Deploy");
+    let chrome = page_for(state, session, &csrf, "Deploy", Nav::Sites);
     let flash = Flash {
         ok: false,
         text: &message,

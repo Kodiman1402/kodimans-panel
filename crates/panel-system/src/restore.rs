@@ -1,4 +1,4 @@
-//! Restoring one site from a `www-YYYY-MM-DD.tgz` backup.
+//! Restoring one site from a `www-YYYY-MM-DD[_HHMMSS].tgz` backup.
 //!
 //! `panel-backup` archives `/var/www` with `tar -C /var/www -czf … .`, so an
 //! entry looks like `./<slug>/releases/<release>/index.html` and

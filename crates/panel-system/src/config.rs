@@ -2,9 +2,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::acme::{AcmeConfig, LETS_ENCRYPT_PRODUCTION};
+use crate::acme::{AcmeConfig, EabKey, LETS_ENCRYPT_PRODUCTION};
 use crate::error::{Result, SystemError};
 use crate::layout::Layout;
+use crate::notify::Level;
 
 /// The three supported deployment profiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +72,11 @@ pub struct Config {
     pub acme_email: Option<String>,
     /// ACME directory URL; `None` means Let's Encrypt production.
     pub acme_directory: Option<String>,
+    /// External Account Binding (EAB): key id and base64url HMAC key, both as
+    /// the CA prints them. Either both are set or neither; CAs that do not
+    /// require EAB ignore them.
+    pub acme_eab_kid: Option<String>,
+    pub acme_eab_hmac: Option<String>,
     /// Group that may read the IPC socket and token. `None` keeps both
     /// root-only (`0600`), which is fine as long as the UI runs as root too.
     /// A packaged install sets this to the group of the `panel-web` user.
@@ -91,6 +97,32 @@ pub struct Config {
     /// prunes itself (no root, no timer), writes one `audit_prune` entry with
     /// the number of removed rows and needs a restart to pick up a change.
     pub audit_keep_days: Option<u32>,
+    /// Binary the firewall adapter calls. A path (or a name on `PATH`) so that
+    /// the sandbox can point at a stub and the VM at `/usr/sbin/ufw`.
+    pub firewall_bin: PathBuf,
+    /// Port the firewall refuses to lock out; must match the SSH port of the
+    /// host, otherwise enabling the firewall cuts the connection.
+    pub ssh_port: u16,
+    /// Recipient of the mail channel; `None` disables mail notifications.
+    pub notify_mail: Option<String>,
+    /// Envelope sender. `None` means `panel@<hostname>`.
+    pub notify_from: Option<String>,
+    /// Webhook URL, POSTed as JSON by `curl`; `None` disables the webhook.
+    pub notify_webhook: Option<String>,
+    /// Lowest level that leaves the host. `info` sends everything, `critical`
+    /// only outages. The dashboard always shows all open topics.
+    pub notify_min_level: Level,
+    /// `sendmail`-compatible binary and the `curl` used for the webhook. Paths
+    /// so a test can point them at stubs, like `firewall_bin`.
+    pub notify_mail_bin: PathBuf,
+    pub notify_webhook_bin: PathBuf,
+    /// `mysql` client the daemon calls for per-site databases.
+    pub database_bin: PathBuf,
+    /// MariaDB unix socket; `None` leaves the client's compiled-in default.
+    pub database_socket: Option<PathBuf>,
+    /// Releases kept per site after a deploy, active one included. Raising it
+    /// keeps more rollback targets; lowering it frees disk on the next deploy.
+    pub release_keep: usize,
 }
 
 /// On-disk representation. Every field is optional so that a minimal
@@ -109,10 +141,23 @@ struct FileConfig {
     listen: Option<String>,
     acme_email: Option<String>,
     acme_directory: Option<String>,
+    acme_eab_kid: Option<String>,
+    acme_eab_hmac: Option<String>,
     group: Option<String>,
     db: Option<PathBuf>,
     trust_proxy: Option<bool>,
     audit_keep_days: Option<u32>,
+    firewall_bin: Option<PathBuf>,
+    ssh_port: Option<u16>,
+    notify_mail: Option<String>,
+    notify_from: Option<String>,
+    notify_webhook: Option<String>,
+    notify_min_level: Option<Level>,
+    notify_mail_bin: Option<PathBuf>,
+    notify_webhook_bin: Option<PathBuf>,
+    database_bin: Option<PathBuf>,
+    database_socket: Option<PathBuf>,
+    release_keep: Option<usize>,
 }
 
 impl Config {
@@ -164,10 +209,42 @@ impl Config {
             // ACME stays off until an admin configures a contact address.
             acme_email: None,
             acme_directory: None,
+            acme_eab_kid: None,
+            acme_eab_hmac: None,
             group: None,
             db: None,
             trust_proxy: false,
             audit_keep_days: None,
+            firewall_bin: match profile {
+                ProfileKind::Production => PathBuf::from("/usr/sbin/ufw"),
+                _ => PathBuf::from("ufw"),
+            },
+            ssh_port: crate::firewall::DEFAULT_SSH_PORT,
+            // Notifications stay off until an address or a webhook is set:
+            // there is no sensible default recipient.
+            notify_mail: None,
+            notify_from: None,
+            notify_webhook: None,
+            notify_min_level: Level::Warning,
+            notify_mail_bin: match profile {
+                ProfileKind::Production => PathBuf::from("/usr/sbin/sendmail"),
+                _ => PathBuf::from("sendmail"),
+            },
+            notify_webhook_bin: match profile {
+                ProfileKind::Production => PathBuf::from("/usr/bin/curl"),
+                _ => PathBuf::from("curl"),
+            },
+            database_bin: match profile {
+                ProfileKind::Production => PathBuf::from("/usr/bin/mysql"),
+                _ => PathBuf::from("mysql"),
+            },
+            // Debian's MariaDB listens here; the socket is the only credential
+            // the client needs as root.
+            database_socket: match profile {
+                ProfileKind::Production => Some(PathBuf::from("/run/mysqld/mysqld.sock")),
+                _ => None,
+            },
+            release_keep: crate::deploy::KEEP_RELEASES,
         })
     }
 
@@ -214,6 +291,12 @@ impl Config {
         if let Some(directory) = file.acme_directory {
             config.acme_directory = non_empty(directory);
         }
+        if let Some(kid) = file.acme_eab_kid {
+            config.acme_eab_kid = non_empty(kid);
+        }
+        if let Some(hmac) = file.acme_eab_hmac {
+            config.acme_eab_hmac = non_empty(hmac);
+        }
         if let Some(group) = file.group {
             config.group = non_empty(group);
         }
@@ -225,6 +308,39 @@ impl Config {
         }
         if let Some(days) = file.audit_keep_days {
             config.audit_keep_days = Some(days);
+        }
+        if let Some(bin) = file.firewall_bin {
+            config.firewall_bin = bin;
+        }
+        if let Some(port) = file.ssh_port {
+            config.ssh_port = port;
+        }
+        if let Some(mail) = file.notify_mail {
+            config.notify_mail = non_empty(mail);
+        }
+        if let Some(from) = file.notify_from {
+            config.notify_from = non_empty(from);
+        }
+        if let Some(webhook) = file.notify_webhook {
+            config.notify_webhook = non_empty(webhook);
+        }
+        if let Some(level) = file.notify_min_level {
+            config.notify_min_level = level;
+        }
+        if let Some(bin) = file.notify_mail_bin {
+            config.notify_mail_bin = bin;
+        }
+        if let Some(bin) = file.notify_webhook_bin {
+            config.notify_webhook_bin = bin;
+        }
+        if let Some(bin) = file.database_bin {
+            config.database_bin = bin;
+        }
+        if let Some(socket) = file.database_socket {
+            config.database_socket = non_empty_path(socket);
+        }
+        if let Some(keep) = file.release_keep {
+            config.release_keep = keep;
         }
 
         config.validate()?;
@@ -294,11 +410,7 @@ impl Config {
             )));
         }
         if let Some(email) = &self.acme_email {
-            let ok = email.contains('@')
-                && !email.starts_with('@')
-                && !email.ends_with('@')
-                && !email.chars().any(|c| c.is_whitespace() || c.is_control());
-            if !ok {
+            if !valid_mail_address(email) {
                 return Err(SystemError::Config(format!(
                     "acme_email `{email}` is not a valid mail address"
                 )));
@@ -318,6 +430,16 @@ impl Config {
                 )));
             }
         }
+        // EAB is a pair; half of it fails only when an order is placed, i.e.
+        // long after the config was written.
+        match (&self.acme_eab_kid, &self.acme_eab_hmac) {
+            (Some(_), Some(_)) | (None, None) => {}
+            _ => {
+                return Err(SystemError::Config(
+                    "acme_eab_kid and acme_eab_hmac must be set together".into(),
+                ))
+            }
+        }
         if let Some(db) = &self.db {
             if !db.is_absolute() {
                 return Err(SystemError::Config(format!(
@@ -331,6 +453,61 @@ impl Config {
         if self.audit_keep_days == Some(0) {
             return Err(SystemError::Config(
                 "audit_keep_days must be at least 1; omit it to keep the log forever".into(),
+            ));
+        }
+        if self.firewall_bin.as_os_str().is_empty() {
+            return Err(SystemError::Config(
+                "firewall_bin must not be empty; use `ufw` to look it up on PATH".into(),
+            ));
+        }
+        if self.ssh_port == 0 {
+            // A zero here would disable the lockout guard without saying so.
+            return Err(SystemError::Config(
+                "ssh_port must not be 0; the firewall needs it to keep SSH reachable".into(),
+            ));
+        }
+        if let Some(mail) = &self.notify_mail {
+            if !valid_mail_address(mail) {
+                return Err(SystemError::Config(format!(
+                    "notify_mail `{mail}` is not a valid mail address"
+                )));
+            }
+        }
+        if let Some(from) = &self.notify_from {
+            // A newline in a header would let a config file inject a `Bcc:`.
+            if !valid_mail_address(from) {
+                return Err(SystemError::Config(format!(
+                    "notify_from `{from}` is not a valid mail address"
+                )));
+            }
+        }
+        if let Some(url) = &self.notify_webhook {
+            if !valid_webhook_url(url) {
+                return Err(SystemError::Config(format!(
+                    "notify_webhook `{url}` is not an http(s):// URL"
+                )));
+            }
+        }
+        if self.notify_mail_bin.as_os_str().is_empty() {
+            return Err(SystemError::Config(
+                "notify_mail_bin must not be empty; use `sendmail` to look it up on PATH".into(),
+            ));
+        }
+        if self.notify_webhook_bin.as_os_str().is_empty() {
+            return Err(SystemError::Config(
+                "notify_webhook_bin must not be empty; use `curl` to look it up on PATH".into(),
+            ));
+        }
+        if self.database_bin.as_os_str().is_empty() {
+            return Err(SystemError::Config(
+                "database_bin must not be empty; use `mysql` to look it up on PATH".into(),
+            ));
+        }
+        // Zero would delete the release that is being deployed; one is the
+        // smallest history that still allows the active release to exist.
+        if self.release_keep == 0 {
+            return Err(SystemError::Config(
+                "release_keep must be at least 1 (the active release is always kept)".into(),
             ));
         }
         Ok(())
@@ -348,12 +525,17 @@ impl Config {
     /// ACME settings, or `None` when no contact address is configured.
     pub fn acme(&self) -> Option<AcmeConfig> {
         self.acme_email.as_ref().map(|email| {
+            let eab = match (&self.acme_eab_kid, &self.acme_eab_hmac) {
+                (Some(kid), Some(hmac)) => Some(EabKey::new(kid.clone(), hmac.clone())),
+                _ => None,
+            };
             AcmeConfig::new(
                 self.acme_directory
                     .clone()
                     .unwrap_or_else(|| LETS_ENCRYPT_PRODUCTION.to_string()),
                 Some(email.clone()),
             )
+            .with_eab(eab)
         })
     }
 }
@@ -365,6 +547,33 @@ fn non_empty(value: String) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+/// An empty path in `panel.toml` means "not set", like an empty string.
+fn non_empty_path(value: PathBuf) -> Option<PathBuf> {
+    (!value.as_os_str().is_empty()).then_some(value)
+}
+
+/// A single address without whitespace or control characters. Not RFC 5322 —
+/// just enough to catch `admin`, `admin@` and a header injection through a
+/// newline.
+fn valid_mail_address(value: &str) -> bool {
+    value.contains('@')
+        && !value.starts_with('@')
+        && !value.ends_with('@')
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// `http://` or `https://` with a host; the webhook is called by `curl`, so a
+/// scheme it does not speak would only fail at delivery time.
+fn valid_webhook_url(value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    matches!(scheme, "http" | "https")
+        && !rest.is_empty()
+        && !rest.starts_with('/')
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// Config file a Debian install ships; both units set `PANEL_CONFIG` to it.
@@ -578,6 +787,29 @@ mod tests {
     }
 
     #[test]
+    fn acme_eab_comes_as_a_pair_from_the_file() {
+        let (_dir, path) = write_config(
+            "profile = \"dev\"\nacme_email = \"ops@example.com\"\n\
+             acme_eab_kid = \" kid-42 \"\n\
+             acme_eab_hmac = \"c2VjcmV0LXNlY3JldC0xMjM0NTY3OA\"\n",
+        );
+        let config = Config::load(&path).unwrap();
+        let acme = config.acme().unwrap();
+        let eab = acme.eab.as_ref().expect("EAB reached the issuer");
+        assert_eq!(eab.kid, "kid-42");
+        assert_eq!(eab.decoded().unwrap().len(), 22);
+        acme.validate().unwrap();
+
+        // Half of a pair is a configuration error, not a silent no-op: the CA
+        // would reject the registration long after the file was written.
+        let (_dir, path) = write_config(
+            "profile = \"dev\"\nacme_email = \"ops@example.com\"\nacme_eab_kid = \"kid-42\"\n",
+        );
+        let err = Config::load(&path).unwrap_err();
+        assert!(err.to_string().contains("together"), "got: {err}");
+    }
+
+    #[test]
     fn group_and_db_come_from_the_file() {
         let (_dir, path) = write_config(
             "profile = \"production\"\nroot = \"/tmp/rp\"\n\
@@ -658,5 +890,66 @@ mod tests {
         let (_dir, path) = write_config("profile = \"production\"\naudit_keep_days = 0\n");
         let err = Config::load(&path).unwrap_err();
         assert!(err.to_string().contains("audit_keep_days"), "got: {err}");
+    }
+
+    #[test]
+    fn notifications_are_opt_in_and_parse_their_level() {
+        let dev = Config::for_profile(ProfileKind::Dev).unwrap();
+        assert_eq!(dev.notify_mail, None);
+        assert_eq!(dev.notify_webhook, None);
+        assert_eq!(dev.notify_min_level, Level::Warning);
+
+        let (_dir, path) = write_config(
+            "profile = \"production\"\n\
+             notify_mail = \"admin@example.com\"\n\
+             notify_webhook = \"https://hooks.example.com/services/abc\"\n\
+             notify_min_level = \"critical\"\n",
+        );
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.notify_mail.as_deref(), Some("admin@example.com"));
+        assert_eq!(config.notify_min_level, Level::Critical);
+        assert_eq!(
+            config.notify_webhook.as_deref(),
+            Some("https://hooks.example.com/services/abc")
+        );
+
+        // An empty value means "off", not "send to nowhere".
+        let (_dir, path) = write_config("profile = \"dev\"\nnotify_mail = \"\"\n");
+        assert_eq!(Config::load(&path).unwrap().notify_mail, None);
+    }
+
+    #[test]
+    fn release_keep_is_configurable_but_never_zero() {
+        let dev = Config::for_profile(ProfileKind::Dev).unwrap();
+        assert_eq!(dev.release_keep, crate::deploy::KEEP_RELEASES);
+
+        let (_dir, path) = write_config("profile = \"dev\"\nrelease_keep = 2\n");
+        assert_eq!(Config::load(&path).unwrap().release_keep, 2);
+
+        let (_dir, path) = write_config("profile = \"dev\"\nrelease_keep = 0\n");
+        let err = Config::load(&path).unwrap_err();
+        assert!(err.to_string().contains("release_keep"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_a_broken_notification_target() {
+        let (_dir, path) = write_config("profile = \"dev\"\nnotify_mail = \"admin\"\n");
+        let err = Config::load(&path).unwrap_err();
+        assert!(err.to_string().contains("notify_mail"), "got: {err}");
+
+        let (_dir, path) = write_config("profile = \"dev\"\nnotify_from = \"a@b\\nc@d\"\n");
+        let err = Config::load(&path).unwrap_err();
+        assert!(err.to_string().contains("notify_from"), "got: {err}");
+
+        for url in ["hooks.example.com/x", "ftp://example.com", "https:///x"] {
+            let (_dir, path) =
+                write_config(&format!("profile = \"dev\"\nnotify_webhook = \"{url}\"\n"));
+            let err = Config::load(&path).unwrap_err();
+            assert!(err.to_string().contains("notify_webhook"), "{url}: {err}");
+        }
+
+        let (_dir, path) = write_config("profile = \"dev\"\nnotify_mail_bin = \"\"\n");
+        let err = Config::load(&path).unwrap_err();
+        assert!(err.to_string().contains("notify_mail_bin"), "got: {err}");
     }
 }

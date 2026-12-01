@@ -8,7 +8,10 @@ pub mod account;
 pub mod audit;
 pub mod backups;
 pub mod certificates;
+pub mod cron;
+pub mod databases;
 pub mod deploy;
+pub mod firewall;
 pub mod git;
 pub mod sites;
 pub mod status;
@@ -27,7 +30,7 @@ use crate::auth;
 use crate::hook;
 use crate::http::{csrf_failure, forbidden, html, redirect};
 use crate::state::{self, AppState, DaemonError};
-use crate::view::{self, Page};
+use crate::view::{self, Nav, Page};
 
 /// How much a request must prove before the handler runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,12 +105,14 @@ pub(crate) async fn guard_admin(
     guard_with(state, headers, peer, csrf, Need::Admin).await
 }
 
-/// Page chrome for a logged-in request.
+/// Page chrome for a logged-in request. `nav` is the entry of the menu bar that
+/// belongs to the page and gets the "current" colour.
 pub(crate) fn page_for<'a>(
     state: &'a AppState,
     session: &'a state::Session,
     csrf: &'a str,
     title: &'a str,
+    nav: Nav,
 ) -> Page<'a> {
     Page {
         title,
@@ -115,6 +120,7 @@ pub(crate) fn page_for<'a>(
         user: Some(session.user.username.as_str()),
         role: Some(session.user.role.as_str()),
         csrf: Some(csrf),
+        nav,
     }
 }
 
@@ -136,14 +142,15 @@ pub(crate) async fn audit(
     }
 }
 
-/// Standard page when the daemon socket or token is missing.
+/// Standard page when the daemon socket or token is missing. It replaces the
+/// page the user asked for, so no menu entry is marked current.
 pub(crate) fn daemon_down(
     state: &AppState,
     session: &state::Session,
     error: &DaemonError,
 ) -> Response {
     let csrf = session.csrf(state);
-    let page = page_for(state, session, &csrf, "Daemon nicht erreichbar");
+    let page = page_for(state, session, &csrf, "Daemon nicht erreichbar", Nav::None);
     html(
         StatusCode::SERVICE_UNAVAILABLE,
         view::daemon_down(
@@ -161,6 +168,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/", get(status::index))
         .route("/healthz", get(status::healthz))
         .route("/api/diagnose", get(status::api_diagnose))
+        // A test message leaves the host; the handler is admin-only.
+        .route("/notify/test", post(status::notify_test))
         .route(
             "/setup",
             get(account::setup_page).post(account::setup_submit),
@@ -169,12 +178,24 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/login",
             get(account::login_page).post(account::login_submit),
         )
+        .route(
+            "/login/2fa",
+            get(account::login_two_factor_page).post(account::login_two_factor_submit),
+        )
         .route("/logout", post(account::logout))
         .route("/account", get(account::account_page))
         .route("/account/password", post(account::change_password))
         .route("/account/sessions/revoke", post(account::revoke_sessions))
+        // Second factor: setup and confirmation are separate posts, because the
+        // secret only becomes a credential after one valid code.
+        .route("/account/2fa", get(account::two_factor_page))
+        .route("/account/2fa/start", post(account::two_factor_start))
+        .route("/account/2fa/confirm", post(account::two_factor_confirm))
+        .route("/account/2fa/disable", post(account::two_factor_disable))
         .route("/sites", get(sites::list).post(sites::create))
         .route("/sites/new", get(sites::new_form))
+        // Static path, so it wins over `/sites/{slug}` regardless of order.
+        .route("/sites/import", get(sites::import_form).post(sites::import))
         .route(
             // Prefilled form and rewrite of one site; the slug is the identity,
             // so the route stays put while the display name may change.
@@ -192,11 +213,41 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(sites::certificate),
         )
         .route(
+            // Recursive chown of the active release to `web_user`; the form sits
+            // on the edit page, because that is where an operator looks after a
+            // "permission denied" in the site.
+            "/sites/{slug}/fix-ownership",
+            post(sites::fix_ownership),
+        )
+        .route(
+            // The daemon owns /etc/cron.d; this page reads and rewrites the
+            // site's file. Removing a job is a second POST because its name
+            // must not travel in a link.
+            "/sites/{slug}/cron",
+            get(cron::page).post(cron::save),
+        )
+        .route("/sites/{slug}/cron/remove", post(cron::remove))
+        .route(
             // Read-only overview of every certificate the daemon knows about.
             "/certificates",
             get(certificates::page),
         )
         .route("/backups", get(backups::page))
+        .route(
+            // Read-only for every account; adding, deleting and switching a
+            // rule is admin-only because a wrong rule cuts the SSH connection.
+            "/firewall",
+            get(firewall::page),
+        )
+        .route("/firewall/add", post(firewall::add))
+        .route("/firewall/remove", post(firewall::remove))
+        .route("/firewall/toggle", post(firewall::toggle))
+        .route("/databases", get(databases::page))
+        .route("/databases/create", post(databases::create))
+        .route("/databases/rotate", post(databases::rotate))
+        // Two steps: the drop itself is a POST behind a confirmation page.
+        .route("/databases/delete", get(databases::delete_confirm))
+        .route("/databases/drop", post(databases::drop))
         .route(
             // Starts panel-backup.service; admin or operator only, audited.
             "/backups/start",

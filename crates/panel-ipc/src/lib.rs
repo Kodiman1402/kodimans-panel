@@ -18,9 +18,12 @@ pub use client::{Client, IpcError};
 pub use error::FrameError;
 pub use protocol::{
     BackupEntry, BackupKind, BackupListReport, CertState, CertificateListReport, CertificateReport,
-    DeployReport, DiagnoseReport, GitReport, LogKind, PathCheck, ReleaseListReport, Request,
-    Response, RpcError, SiteAppliedReport, SiteLogsReport, SiteRestoredReport, SystemStatsReport,
-    DEFAULT_LOG_LINES, MAX_FRAME_LEN, MAX_LOG_LINES, MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES,
+    CronJobReport, CronListReport, DatabaseAccessReport, DatabaseStatusReport, DeployReport,
+    DiagnoseReport, FirewallReport, FirewallRuleReport, FirewallUnmanagedReport, GitReport,
+    LogKind, NotifyReport, NotifyTopicReport, OwnershipReport, PathCheck, ReleaseListReport,
+    Request, Response, RpcError, ScannedSite, SiteAppliedReport, SiteLogsReport,
+    SiteRestoredReport, SystemStatsReport, DEFAULT_LOG_LINES, MAX_FRAME_LEN, MAX_LOG_LINES,
+    MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES,
 };
 pub use server::{constant_time_eq, Handler, ServeError, Server};
 pub use upload::{decode_upload_chunk, encode_upload_chunk};

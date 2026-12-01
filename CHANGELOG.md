@@ -4,6 +4,173 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionierung nach
 [SemVer](https://semver.org/lang/de/).
 
+## [0.1.13] – 2026-11-30
+
+Vier Funktionen, die vorher SSH oder ein stilles Wegsehen erforderten:
+Benachrichtigungen, Besitzreparatur, Zwei-Faktor-Anmeldung und
+MariaDB-Datenbanken pro Site. Dazu eine konfigurierbare Release-Historie.
+
+### Hinzugefügt
+
+* **Benachrichtigungen (Mail/Webhook).** `paneld` prüft alle zehn Minuten
+  Backup-Alter (48 h), Zertifikate (14 Tage bis Ablauf), freien Speicherplatz
+  (Warnung < 15 %, Störung < 5 %), inaktive Firewall und fehlgeschlagene
+  ACME-Erneuerungen. Gemeldet wird **einmal pro Thema** und einmal als
+  „erledigt“; der Zustand liegt in `<root>/notify.json` und überlebt Neustarts.
+  Mail geht über `sendmail -t`, der Webhook ist ein JSON-POST per `curl`;
+  beide Pfade sind konfigurierbar (`notify_mail`, `notify_webhook`,
+  `notify_from`, `notify_min_level`, `notify_mail_bin`, `notify_webhook_bin`).
+  Die Statusseite zeigt offene Themen und einen „Testnachricht senden“-Knopf
+  (admin, auditiert als `notify_test`).
+* **Besitzreparatur nach Deploys.** Uploads, Git-Deploys und Rücksicherungen
+  entpacken als root; PHP-FPM läuft als `www-data` und scheiterte danach mit
+  „permission denied“ in `wp-content` & Co. Der Daemon übergibt jedes neue
+  Release rekursiv an `web_user` (Symlinks werden mit `lchown` gesetzt und nie
+  verfolgt). Zusätzlich repariert „Berechtigungen reparieren“ auf der
+  Site-Seite das aktive Release auf Zuruf (`Request::SiteChown`, Audit
+  `site_chown`); Fehler werden geloggt, nicht als Deploy-Fehler gewertet.
+* **Zwei-Faktor-Anmeldung (TOTP).** Pro Konto unter `/account/2fa`
+  einrichtbar, mit `otpauth://`-Link und acht einmaligen
+  Wiederherstellungscodes. Nach dem Passwort gibt es nur ein signiertes
+  Fünf-Minuten-Cookie (`rp_pending`), nie eine Sitzung; Codes werden gegen
+  einen 30-Sekunden-Schritt ±1 geprüft, ein bereits benutzter Schritt wird
+  abgelehnt (Replay-Schutz). Abschalten verlangt Passwort und Code; Passwort-
+  und 2FA-Änderungen beenden alle anderen Sitzungen.
+* **MariaDB-Datenbanken pro Site.** `/databases` legt `site_<slug>` und den
+  Benutzer `s_<slug>` an (idempotent), erzeugt ein 24-Zeichen-Passwort, zeigt
+  es in der Tabelle, erneuert es und löscht Datenbank und Benutzer erst nach
+  einer Bestätigungsseite. Der Daemon leitet beide Namen aus dem validierten
+  Slug ab und akzeptiert nur `site_`/`s_`-Präfixe — `DROP DATABASE mysql` ist
+  nicht ausdrückbar.
+* `release_keep` in `panel.toml`: Anzahl der Releases pro Site (Standard 5).
+  `0` wird abgelehnt.
+* **Bestehende Sites übernehmen.** `/sites/import` zeigt Verzeichnisse unter dem
+  Web-Root, die der Daemon als Site erkennt (Vhost, `releases/`, Zertifikat),
+  die die Datenbank aber nicht kennt, und legt sie auf Klick an
+  (`Request::SiteScan`, Audit `site.import`). Der Scan ist read-only, und
+  importiert wird nur die Zeile: nginx, Dateien und Zertifikate bleiben, weil
+  die Site bereits läuft. Eine fehlende `current`-Verknüpfung erscheint als
+  Status `error` statt als gesunde Site.
+* **External Account Binding (EAB).** `acme_eab_kid` und `acme_eab_hmac` in
+  `panel.toml` für CAs, die eine Konto-Bindung verlangen (ZeroSSL, Google Trust
+  Services). Der HMAC wird beim Start als Base64url geprüft und dekodiert; nur
+  eine der beiden Zeilen ist ein Konfigurationsfehler.
+* CI hängt bei jedem `v*`-Tag ein Quell-Tarball samt SHA-256 an die
+  Release-Seite (legt sie als Draft an, falls sie noch fehlt).
+
+### Geändert
+
+* Die Menüleiste markiert die geöffnete Seite farblich und für Screenreader
+  (`aria-current="page"`). Sichtbar bleiben nur die Einträge, die die Rolle
+  sehen darf; die Leiste wird aus einer Liste gerendert, statt pro Seite
+  zusammengesetzt zu werden.
+* `paneld.service`: `ReadWritePaths` enthält jetzt `/run/mysqld`, damit der
+  MariaDB-Client den Socket erreicht. Der Smoke-Test prüft die Zeile.
+* Neue Migrationen `0006_totp.sql` (bestätigtes Secret, Replay-Schritt,
+  Wiederherstellungscodes) und `0007_site_databases.sql`.
+
+### Sicherheit
+
+* Datenbanknamen und -konten stammen nie aus einem Formular, sondern aus dem
+  Slug; SQL wird mit Backticks beziehungsweise Anführungszeichen gebaut und
+  Passwörter mit dem OS-CSPRNG erzeugt (kein Modulo-Bias).
+* TOTP ohne handgeschriebene Krypto (`ring`, HMAC-SHA1), Recovery-Codes als
+  Argon2-Hash, `rp_pending` HMAC-SHA256-signiert und an Benutzer + Ablauf
+  gebunden.
+* Verbindungsfehler zu MariaDB nennen nie die SQL-Anweisung — sie enthält das
+  Passwort.
+
+### Behoben
+
+* **Ein `restart paneld` macht die UI nicht mehr taub.** `panel-web` las das
+  IPC-Token nur beim eigenen Start; nach einem Neustart des Daemons (neues
+  Token) antwortete jede Seite bis zum nächsten UI-Neustart mit 503. Das Token
+  wird jetzt bei jedem Aufruf aus `/run` gelesen (tmpfs, ein `open(2)`), der
+  Startwert bleibt Fallback. Test: `the_token_file_wins_over_the_startup_copy`.
+* Fehlgeschlagene ACME-Erneuerungen werden pro Site mit Backoff wiederholt
+  (12 h, 24 h, 48 h, danach 72 h) statt im 6-Stunden-Takt. Damit läuft ein
+  DNS- oder Port-80-Fehler nicht ins Rate-Limit des CA; ein Erfolg löscht den
+  Eintrag.
+* **Eine Datenbank ohne Site-Zeile hinterlässt nichts mehr.** `/databases`
+  fragte erst den Daemon — der legt `site_<slug>` und `s_<slug>` an — und
+  stellte danach fest, dass es keine `sites`-Zeile gibt, an der die
+  Zugangsdaten hängen könnten: HTTP 500 und ein Paar in MariaDB, das keine
+  Seite mehr anzeigen oder löschen kann. Gesehen auf der Test-VM, wo
+  `/var/www/klick-test` aus einem `panelctl site apply` existierte, die UI die
+  Site aber nicht kannte. Anlegen, Erneuern und Löschen klären die Zeile jetzt
+  **vor** dem Daemon-Aufruf und antworten mit 422 statt 500; der Daemon sieht
+  in diesem Fall keine Anfrage. Test:
+  `a_site_without_a_row_leaves_mariadb_alone`.
+
+## [0.1.12] – 2026-11-30
+
+### Behoben
+
+* **Die Firewall-Seite kann `ufw` wieder lesen — und eine Regel bleibt stehen.**
+  `paneld.service` lief mit `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`;
+  `iptables`/`nft` sprechen aber Netlink, deshalb antwortete schon der
+  Lesevorgang mit `ERROR: Couldn't determine iptables version` (im Panel:
+  „Der Daemon konnte die Firewall nicht lesen“). Drei Lücken, alle in der Unit:
+  * `AF_NETLINK` fehlte in `RestrictAddressFamilies`.
+  * `CAP_NET_ADMIN` fehlte im `CapabilityBoundingSet`; ohne sie schreibt
+    `iptables` „Permission denied (you must be root)“.
+  * `/etc/ufw` und `/run/ufw.lock` fehlten in `ReadWritePaths`, und
+    `ProtectSystem=strict` lässt `/tmp` read-only — `ufw` persistiert eine Regel
+    aber über eine `mkstemp`-Datei aus `TMPDIR`. Ergebnis: `ufw allow` meldete
+    „Rule added“, die Kernel-Regel war aktiv, `user.rules` blieb unverändert und
+    die Regel verschwand beim nächsten `ufw reload` lautlos. Die Unit setzt
+    jetzt `Environment=TMPDIR=/run/paneld`.
+
+  Nachgestellt in der Unit-Sandbox (`systemd-run` mit denselben Eigenschaften):
+  ohne Netlink der Lesefehler, ohne `CAP_NET_ADMIN` „Permission denied“, ohne
+  `TMPDIR` eine Regel, die `iptables-save` zeigt und `user.rules` nicht.
+  `packaging/smoke-test.sh` prüft die fünf Zeilen jetzt, damit ein späteres
+  Härten sie nicht still wieder entfernt.
+
+### Geändert
+
+* `panel.toml` der Test-VM trägt `acme_email` — nur dort, das Repo nicht.
+
+## [0.1.11] – 2026-11-30
+
+### Behoben
+
+* **Ein Upgrade lässt den Daemon nicht mehr mit dem alten Binary weiterlaufen.**
+  `postinst` rief `deb-systemd-invoke start` — für einen bereits laufenden
+  Dienst ist das ein No-op. Nach `dpkg -i`/`apt-get install` lag das neue
+  `paneld` also auf der Platte, während der alte Prozess weiter bediente: Jeder
+  Fix sah aus, als wäre er nie angekommen. Bei einer Aktualisierung
+  (`$2` nicht leer) läuft jetzt `try-restart`, bei einer Erstinstallation
+  weiterhin `start` — ein absichtlich gestoppter Dienst bleibt gestoppt.
+  Aufgefallen beim Nachstellen des Backup-Fehlers: `/usr/bin/paneld` war um
+  17:19:46 installiert, der laufende Prozess stammte von 16:21:42, und
+  `backup_list` lieferte deshalb weiter das Verhalten der alten Version.
+  `packaging/lifecycle-test.sh` prüft diesen PID-Wechsel schon; der Test war
+  gut, der Postinst nicht.
+
+## [0.1.10] – 2026-11-30
+
+### Behoben
+
+* **Ein zweiter Backup-Lauf am selben Tag überschreibt die Kopie der Nacht
+  nicht mehr.** `panel-backup` hat den Dateinamen bisher nur aus dem Datum
+  gebildet (`www-2026-11-30.tgz`). Lief der Helfer an einem Tag zweimal — der
+  Timer um 03:15 und danach „Backup jetzt starten“ im Panel —, schrieb er
+  viermal denselben Namen und ersetzte damit still die Nachtkopie. Im Panel sah
+  das aus, als hätte weder der Start noch das Löschen etwas bewirkt: Nach dem
+  Löschen der vier Kopien (17:00:06–17:00:18, im Audit als `backup_remove`
+  belegt) schrieb der nächste Lauf 14 Sekunden später dieselben Namen wieder.
+  Jetzt bleibt der Tagesname für den ersten Lauf; ein weiterer Lauf an
+  demselben Tag hängt die Uhrzeit an (`www-2026-11-30_170020.tgz`) und lässt
+  die vorhandenen Kopien stehen. `panel_system::backup::classify` erkennt beide
+  Formen (Spalte `Stand` bleibt der Tag, die Uhrzeit steht unter `Geändert`),
+  `paneld` akzeptiert beide beim Restore, und die Hinweise auf `/backups` sagen,
+  was ein Lauf anrichtet und was nicht.
+* **Ein manueller Lauf nach einem Fehler zerstört nicht mehr den letzten guten
+  Stand.** Das war die gefährlichere Hälfte desselben Fehlers: Wer mittags nach
+  einer kaputten Änderung ein Backup startete, überschrieb die Kopie von 03:15,
+  also den Stand *vor* der Änderung.
+
 ## [0.1.9] – 2026-11-30
 
 ### Hinzugefügt
@@ -678,6 +845,10 @@ Erster Stand, der als Paket auf Ubuntu 24.04 installierbar ist.
   (`libsqlite3-sys` 0.40) — vorher lieferte `sqlx` 0.8 SQLite 3.53.2 mit
   `RUSTSEC-2026-0459` aus. Der Sprung hebt die MSRV von 1.85 auf 1.94.
 
-<!-- Vergleichslinks (Keep a Changelog: `[0.1.0]: …/compare/v0.1.0...HEAD`)
-     erst ergänzen, wenn das Repository öffentlich und `v0.1.0` getaggt ist;
-     bis dahin bewusst keine toten Links im Changelog. -->
+<!-- Vergleichslinks: nur für Versionen, die im öffentlichen Repository einen
+     Tag haben. 0.1.0/0.1.1 liegen als .deb im APT-Repository, aber ohne Tag;
+     0.1.3 bis 0.1.7 und 0.1.10 bis 0.1.12 waren interne Stände. -->
+[0.1.13]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.1.9...v0.1.13
+[0.1.9]: https://github.com/Kodiman1402/kodimans-panel/releases/tag/v0.1.9
+[0.1.8]: https://github.com/Kodiman1402/kodimans-panel/releases/tag/v0.1.8
+[0.1.2]: https://github.com/Kodiman1402/kodimans-panel/releases/tag/v0.1.2

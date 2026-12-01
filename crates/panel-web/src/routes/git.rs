@@ -32,7 +32,7 @@ use crate::routes::deploy::{HISTORY_LIMIT, STATIC_ONLY};
 use crate::routes::sites::CsrfOnly;
 use crate::routes::{audit, daemon_down, guard_write, page_for};
 use crate::state::{self, AppState, DaemonError, SharedState};
-use crate::view::{self, Flash};
+use crate::view::{self, Flash, Nav};
 
 /// The Git form: an empty URL disables Git deploys again.
 #[derive(Debug, Deserialize)]
@@ -109,7 +109,7 @@ async fn render(
     };
 
     let csrf = session.csrf(state);
-    let chrome = page_for(state, session, &csrf, "Deploy");
+    let chrome = page_for(state, session, &csrf, "Deploy", Nav::Sites);
     html(
         status,
         view::deploy(&chrome, site, &deploys, &csrf, session.can_write(), flash),

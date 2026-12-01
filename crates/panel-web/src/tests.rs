@@ -15,14 +15,16 @@ use axum::response::Response;
 use axum::Router;
 use panel_ipc::{
     BackupEntry, BackupKind, BackupListReport, CertState, CertificateListReport, CertificateReport,
-    DeployReport, DiagnoseReport, GitReport, Handler, LogKind, PathCheck, Request,
-    Response as IpcResponse, RpcError, Server, SiteAppliedReport, SiteLogsReport,
+    CronJobReport, CronListReport, DatabaseAccessReport, DatabaseStatusReport, DeployReport,
+    DiagnoseReport, FirewallReport, FirewallRuleReport, FirewallUnmanagedReport, GitReport,
+    Handler, LogKind, NotifyReport, NotifyTopicReport, OwnershipReport, PathCheck, Request,
+    Response as IpcResponse, RpcError, ScannedSite, Server, SiteAppliedReport, SiteLogsReport,
     SiteRestoredReport, SystemStatsReport,
 };
 use panel_system::{Config, ProfileKind};
 use tower::ServiceExt;
 
-use crate::auth::{self, LoginThrottle, CSRF_COOKIE, SESSION_COOKIE};
+use crate::auth::{self, LoginThrottle, CSRF_COOKIE, PENDING_COOKIE, SESSION_COOKIE};
 use crate::db::{unix_now, Db, NewSite};
 use crate::routes;
 use crate::state::AppState;
@@ -122,6 +124,10 @@ enum FakeMode {
     NoLogs,
     /// `CertificateStatus` fails like a file the daemon cannot open.
     RejectCertificate,
+    /// `CronList` fails like an unreadable `/etc/cron.d` file.
+    RejectCronList,
+    /// `CronList` works, `CronSave` rejects the schedule.
+    RejectCronSave,
     /// The certificate has 12 days left: inside the 30-day window.
     ExpiringCertificate,
     /// The certificate passed `notAfter` three days ago.
@@ -138,6 +144,15 @@ enum FakeMode {
     RejectBackupRun,
     /// `BackupRemove` fails like a file root may not touch.
     RejectBackupRemove,
+    /// `FirewallStatus` fails like a missing `ufw` binary that the daemon
+    /// cannot read, as opposed to a host where `ufw` is simply absent.
+    RejectFirewallStatus,
+    /// `FirewallAdd` refuses the rule.
+    RejectFirewallAdd,
+    /// `ufw` is not installed: reading works, everything else is empty.
+    NoFirewall,
+    /// Firewall installed and off, so the page offers to switch it on.
+    FirewallInactive,
 }
 
 #[derive(Clone, Default)]
@@ -347,6 +362,50 @@ fn backup_report(mode: FakeMode) -> BackupListReport {
     report
 }
 
+fn firewall_report(mode: FakeMode) -> FirewallReport {
+    if mode == FakeMode::NoFirewall {
+        return FirewallReport {
+            available: false,
+            enabled: false,
+            default_incoming: String::new(),
+            default_outgoing: String::new(),
+            ssh_port: 22,
+            rules: Vec::new(),
+            unmanaged: Vec::new(),
+        };
+    }
+
+    FirewallReport {
+        available: true,
+        enabled: mode != FakeMode::FirewallInactive,
+        default_incoming: "deny".into(),
+        default_outgoing: "allow".into(),
+        ssh_port: 22,
+        rules: vec![
+            FirewallRuleReport {
+                action: "allow".into(),
+                port: 22,
+                proto: "tcp".into(),
+                from: None,
+                ipv6: true,
+            },
+            FirewallRuleReport {
+                action: "limit".into(),
+                port: 8443,
+                proto: "tcp".into(),
+                from: Some("203.0.113.0/24".into()),
+                ipv6: false,
+            },
+        ],
+        unmanaged: vec![FirewallUnmanagedReport {
+            // An application profile is foreign text; the page must escape it.
+            target: "Apache <script>alert(1)</script>".into(),
+            action: "ALLOW IN".into(),
+            from: "Anywhere".into(),
+        }],
+    }
+}
+
 fn diagnose_report() -> DiagnoseReport {
     DiagnoseReport {
         version: "0.1.0".into(),
@@ -365,6 +424,44 @@ fn diagnose_report() -> DiagnoseReport {
         warnings: Vec::new(),
         sites: vec!["demo".into()],
     }
+}
+
+/// Two directories the daemon found: a PHP site with an active release and a
+/// proxy whose `current` link is missing.
+fn scan_hits() -> Vec<ScannedSite> {
+    vec![
+        ScannedSite {
+            slug: "orphan".into(),
+            domains: vec!["orphan.example.com".into()],
+            kind: "static".into(),
+            upstream: None,
+            tls: "plain".into(),
+            php: Some("8.3".into()),
+            releases: 2,
+            active: Some("2026-11-02".into()),
+        },
+        ScannedSite {
+            slug: "legacy".into(),
+            domains: vec!["legacy.example.com".into()],
+            kind: "reverse_proxy".into(),
+            upstream: Some("http://127.0.0.1:3000".into()),
+            tls: "self_signed".into(),
+            php: None,
+            releases: 1,
+            active: None,
+        },
+        // A release but no vhost: the page must not present it as healthy.
+        ScannedSite {
+            slug: "novhost".into(),
+            domains: Vec::new(),
+            kind: "static".into(),
+            upstream: None,
+            tls: "plain".into(),
+            php: None,
+            releases: 1,
+            active: Some("2026-11-02".into()),
+        },
+    ]
 }
 
 fn fake_handler(recorded: Recorded, mode: FakeMode) -> Handler {
@@ -462,6 +559,26 @@ fn fake_handler(recorded: Recorded, mode: FakeMode) -> Handler {
             Request::CertificateList => IpcResponse::Certificates(CertificateListReport {
                 certs: vec![certificate_report("demo", mode)],
             }),
+            Request::CronList { .. } if mode == FakeMode::RejectCronList => IpcResponse::Error(
+                RpcError::new("io", "i/o error on /etc/cron.d/kodimans-demo"),
+            ),
+            Request::CronList { slug } => IpcResponse::CronJobs(CronListReport {
+                slug,
+                path: "/etc/cron.d/kodimans-demo".into(),
+                log: "/var/log/kodimans/demo.cron.log".into(),
+                user: "www-data".into(),
+                jobs: vec![CronJobReport {
+                    name: "nightly".into(),
+                    schedule: "0 3 * * *".into(),
+                    // A command is shell text; the page must escape it.
+                    command: "<script>alert(1)</script>".into(),
+                }],
+            }),
+            Request::CronSave { .. } if mode == FakeMode::RejectCronSave => IpcResponse::Error(
+                RpcError::new("validation", "Minute `61` liegt außerhalb von 0–59"),
+            ),
+            Request::CronSave { slug, name, .. } => IpcResponse::CronSaved { slug, name },
+            Request::CronRemove { slug, name } => IpcResponse::CronRemoved { slug, name },
             Request::BackupList => IpcResponse::Backups(backup_report(mode)),
             Request::BackupRun if mode == FakeMode::RejectBackupRun => {
                 IpcResponse::Error(RpcError::new(
@@ -480,6 +597,22 @@ fn fake_handler(recorded: Recorded, mode: FakeMode) -> Handler {
                 ))
             }
             Request::BackupRemove { file } => IpcResponse::BackupRemoved { file },
+            Request::FirewallStatus if mode == FakeMode::RejectFirewallStatus => {
+                IpcResponse::Error(RpcError::new(
+                    "command",
+                    "command `/usr/sbin/ufw status verbose` failed: exit status 1",
+                ))
+            }
+            Request::FirewallStatus => IpcResponse::Firewall(firewall_report(mode)),
+            Request::FirewallAdd { .. } if mode == FakeMode::RejectFirewallAdd => {
+                IpcResponse::Error(RpcError::new(
+                    "validation",
+                    "Port 0 gibt es nicht — erlaubt sind 1 bis 65535.",
+                ))
+            }
+            Request::FirewallAdd { .. }
+            | Request::FirewallRemove { .. }
+            | Request::FirewallToggle { .. } => IpcResponse::Firewall(firewall_report(mode)),
             Request::SiteRestore { slug, file } => IpcResponse::SiteRestored(SiteRestoredReport {
                 slug,
                 file,
@@ -489,6 +622,52 @@ fn fake_handler(recorded: Recorded, mode: FakeMode) -> Handler {
                 bytes: 4096,
                 skipped: 0,
             }),
+            Request::NotifyStatus => IpcResponse::Notify(NotifyReport {
+                enabled: true,
+                mail: Some("admin@example.com".into()),
+                webhook: Some("https://hooks.example.com/…".into()),
+                min_level: "warning".into(),
+                open: vec![NotifyTopicReport {
+                    level: "warning".into(),
+                    topic: "backup-stale".into(),
+                    text: "Das jüngste Backup ist 72 Stunden alt.".into(),
+                }],
+                error: None,
+            }),
+            Request::NotifyTest => IpcResponse::NotifyTested {
+                delivered: 1,
+                failures: Vec::new(),
+            },
+            Request::SiteChown { slug } => IpcResponse::SiteChowned(OwnershipReport {
+                slug,
+                owner: "www-data".into(),
+                entries: 42,
+                failures: Vec::new(),
+            }),
+            Request::DatabaseStatus => IpcResponse::Database(DatabaseStatusReport {
+                available: true,
+                client: "/usr/bin/mysql".into(),
+            }),
+            Request::DatabaseCreate { site } => {
+                let base = site.replace('-', "_");
+                IpcResponse::DatabaseCreated(DatabaseAccessReport {
+                    name: format!("site_{base}"),
+                    user: format!("s_{base}"),
+                    site,
+                    password: "testpasswort-platzhalter".into(),
+                })
+            }
+            Request::DatabaseRotate { site } => {
+                let base = site.replace('-', "_");
+                IpcResponse::DatabaseRotated(DatabaseAccessReport {
+                    name: format!("site_{base}"),
+                    user: format!("s_{base}"),
+                    site,
+                    password: "neues-passwort-platzhalter".into(),
+                })
+            }
+            Request::DatabaseDrop { site } => IpcResponse::DatabaseDropped { site },
+            Request::SiteScan => IpcResponse::SiteScan(scan_hits()),
             Request::SystemStats => IpcResponse::SystemStats(SystemStatsReport {
                 load1_hundredths: Some(52),
                 load5_hundredths: Some(58),
@@ -1163,6 +1342,215 @@ async fn site_pages_render_without_a_daemon() {
     let html = body_text(response).await;
     assert!(html.contains("action=\"/sites\""));
     assert!(html.contains("acme_email"));
+}
+
+/// The menu bar colours exactly the entry of the page that is open; the paths
+/// cover every entry of the bar plus two detail pages of an already open one.
+#[tokio::test]
+async fn the_import_page_skips_sites_that_are_already_known() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let domains = vec!["orphan.example.com".to_string()];
+    state
+        .db
+        .save_site(
+            &NewSite {
+                slug: "orphan",
+                name: "Orphan",
+                kind: "static",
+                upstream: None,
+                preset: "none",
+                tls: "plain",
+                php: Some("8.3"),
+                status: "active",
+                docroot: "/tmp/orphan/current",
+                last_error: None,
+                domains: &domains,
+            },
+            unix_now(),
+        )
+        .await
+        .unwrap();
+
+    let response = send(&app, get_with("/sites/import", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("value=\"legacy\""), "unknown hit is offered");
+    assert!(
+        !html.contains("value=\"orphan\""),
+        "known site is not offered"
+    );
+    assert!(html.contains("Reverse-Proxy"));
+    assert!(
+        html.contains("kein Release"),
+        "a missing current link is flagged"
+    );
+    assert!(
+        html.contains("kein Vhost"),
+        "a hit without domains is flagged"
+    );
+    assert!(html.contains("Auswahl übernehmen"), "submit button: {html}");
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn importing_records_the_checked_hit_and_audits_it() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = format!("csrf={csrf}&slug=legacy&slug=novhost");
+    let response = send(&app, post_form("/sites/import", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites?ok=imported");
+
+    let site = state
+        .db
+        .site_by_slug("legacy")
+        .await
+        .unwrap()
+        .expect("the hit became a row");
+    assert_eq!(site.kind, "reverse_proxy");
+    assert_eq!(site.upstream.as_deref(), Some("http://127.0.0.1:3000"));
+    assert_eq!(site.tls, "self_signed");
+    // No `current` link: the row says so instead of claiming a healthy site.
+    assert_eq!(site.status, "error");
+    assert!(site.docroot.ends_with("legacy/current"), "{}", site.docroot);
+    assert_eq!(site.domains, vec!["legacy.example.com".to_string()]);
+
+    // A release without a vhost is imported as `error`: the row exists, but
+    // nothing serves it until the form is saved with a domain.
+    let hostless = state
+        .db
+        .site_by_slug("novhost")
+        .await
+        .unwrap()
+        .expect("second checked hit");
+    assert_eq!(hostless.status, "error");
+    assert!(hostless.domains.is_empty());
+    assert_eq!(
+        hostless.last_error.as_deref(),
+        Some("kein Vhost/keine Domain gefunden")
+    );
+
+    let actions = state.db.audit_actions().await.unwrap();
+    assert!(actions.contains(&"site.import".to_string()));
+
+    // Importing is a database write only: the daemon was asked to scan, not
+    // to render or deploy anything.
+    let seen = recorded.0.lock().unwrap().clone();
+    assert!(seen
+        .iter()
+        .any(|request| matches!(request, Request::SiteScan)));
+    assert!(!seen.iter().any(|request| matches!(
+        request,
+        Request::SiteApply { .. } | Request::DeployCommit { .. } | Request::GitPull { .. }
+    )));
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn importing_ignores_a_slug_the_daemon_did_not_find() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    // A removed directory, or a hand-crafted form: the scan is the truth.
+    let body = format!("csrf={csrf}&slug=gone");
+    let response = send(&app, post_form("/sites/import", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites/import?err=none");
+    assert_eq!(state.db.list_sites().await.unwrap().len(), 0);
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn the_import_page_explains_a_missing_daemon() {
+    let (_dir, _state, app) = test_app().await;
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let response = send(&app, get_with("/sites/import", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("Kein IPC-Token"), "{html}");
+}
+
+#[tokio::test]
+async fn a_viewer_cannot_import_sites() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let viewer = session_for(&state, "leser", "viewer").await;
+
+    assert_eq!(
+        send(&app, get_with("/sites/import", &viewer))
+            .await
+            .status(),
+        403
+    );
+    let csrf = session_csrf(&app, &viewer).await;
+    let body = format!("csrf={csrf}&slug=legacy");
+    assert_eq!(
+        send(&app, post_form("/sites/import", &body, Some(&viewer)))
+            .await
+            .status(),
+        403
+    );
+    assert!(state.db.list_sites().await.unwrap().is_empty());
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn navigation_colours_the_open_page() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    for (path, href) in [
+        ("/", "/"),
+        ("/sites", "/sites"),
+        ("/sites/new", "/sites"),
+        ("/sites/import", "/sites"),
+        ("/certificates", "/certificates"),
+        ("/firewall", "/firewall"),
+        ("/backups", "/backups"),
+        ("/databases", "/databases"),
+        ("/audit", "/audit"),
+        ("/users", "/users"),
+        ("/account", "/account"),
+        ("/account/2fa", "/account"),
+    ] {
+        let response = send(&app, get_with(path, &cookie)).await;
+        assert_eq!(response.status(), 200, "{path}");
+        let html = body_text(response).await;
+        assert_eq!(
+            html.matches("class=\"active\"").count(),
+            1,
+            "{path} must mark exactly one entry"
+        );
+        assert!(
+            html.contains(&format!(
+                r#"<a class="active" aria-current="page" href="{href}">"#
+            )),
+            "{path} does not mark {href}"
+        );
+    }
+
+    daemon.abort();
 }
 
 #[tokio::test]
@@ -4624,6 +5012,1191 @@ async fn restoring_a_site_is_audited_and_needs_write_access() {
     let detail = audit[0].detail.as_deref().unwrap_or_default();
     assert!(detail.contains("www-2026-11-09.tgz"), "{detail}");
     assert!(detail.contains("0000000042-000000000"), "{detail}");
+
+    daemon.abort();
+}
+
+/// Read-only cron page: the daemon's list, escaped, plus the form for writers.
+#[tokio::test]
+async fn the_cron_page_lists_the_jobs_of_the_site() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let domains = vec!["example.com".to_string()];
+    state
+        .db
+        .save_site(&stored_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    let response = send(&app, get_with("/sites/demo/cron", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+
+    assert!(html.contains("nightly"), "{html}");
+    assert!(html.contains("0 3 * * *"));
+    assert!(html.contains("/etc/cron.d/kodimans-demo"));
+    assert!(html.contains("/var/log/kodimans/demo.cron.log"));
+    assert!(html.contains("<code>www-data</code>"));
+    // The form and the remove control are POSTs, never links.
+    assert!(html.contains("action=\"/sites/demo/cron\""));
+    assert!(html.contains("action=\"/sites/demo/cron/remove\""));
+    // A cron command is foreign text and must never reach the page as markup.
+    assert!(!html.contains("<script>alert(1)</script>"));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+    let request = recorded
+        .requests()
+        .into_iter()
+        .find(|request| matches!(request, Request::CronList { .. }))
+        .expect("the page asks the daemon for the jobs");
+    assert_eq!(
+        request,
+        Request::CronList {
+            slug: "demo".into()
+        }
+    );
+
+    daemon.abort();
+}
+
+/// Saving is a POST with the session's CSRF token and lands in the audit log.
+#[tokio::test]
+async fn a_cron_job_is_saved_and_audited() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let domains = vec!["example.com".to_string()];
+    state
+        .db
+        .save_site(&stored_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    let body = format!(
+        "csrf={csrf}&name=nightly&schedule=0+3+%2A+%2A+%2A&command=php+artisan+schedule%3Arun"
+    );
+    let response = send(&app, post_form("/sites/demo/cron", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites/demo/cron?ok=saved");
+
+    let request = recorded
+        .requests()
+        .into_iter()
+        .find(|request| matches!(request, Request::CronSave { .. }))
+        .expect("the form reaches the daemon");
+    assert_eq!(
+        request,
+        Request::CronSave {
+            slug: "demo".into(),
+            name: "nightly".into(),
+            schedule: "0 3 * * *".into(),
+            command: "php artisan schedule:run".into(),
+        }
+    );
+
+    let audit = state
+        .db
+        .audit_page(
+            &crate::db::AuditFilter {
+                action: Some("cron_save"),
+                ..Default::default()
+            },
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit.len(), 1, "a new job belongs in the audit log");
+    assert_eq!(audit[0].target.as_deref(), Some("demo"));
+
+    daemon.abort();
+}
+
+/// A rejected schedule shows the daemon's reason and keeps what was typed.
+#[tokio::test]
+async fn a_rejected_cron_job_keeps_the_submitted_values() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::RejectCronSave).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let domains = vec!["example.com".to_string()];
+    state
+        .db
+        .save_site(&stored_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    let body = format!(
+        "csrf={csrf}&name=nightly&schedule=61+%2A+%2A+%2A+%2A&command=php+artisan+schedule%3Arun"
+    );
+    let response = send(&app, post_form("/sites/demo/cron", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+
+    assert!(html.contains("Minute `61` liegt außerhalb"), "{html}");
+    assert!(html.contains("value=\"61 * * * *\""), "{html}");
+    assert!(
+        html.contains("value=\"php artisan schedule:run\""),
+        "{html}"
+    );
+
+    daemon.abort();
+}
+
+/// Removing is a POST by name; the redirect reports the outcome.
+#[tokio::test]
+async fn a_cron_job_is_removed() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let domains = vec!["example.com".to_string()];
+    state
+        .db
+        .save_site(&stored_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    let body = format!("csrf={csrf}&name=nightly");
+    let response = send(
+        &app,
+        post_form("/sites/demo/cron/remove", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites/demo/cron?ok=removed");
+
+    let request = recorded
+        .requests()
+        .into_iter()
+        .find(|request| matches!(request, Request::CronRemove { .. }))
+        .expect("the remove form reaches the daemon");
+    assert_eq!(
+        request,
+        Request::CronRemove {
+            slug: "demo".into(),
+            name: "nightly".into(),
+        }
+    );
+
+    daemon.abort();
+}
+
+/// Without a CSRF token nothing is written, even for an admin.
+#[tokio::test]
+async fn saving_a_cron_job_needs_the_csrf_token() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let domains = vec!["example.com".to_string()];
+    state
+        .db
+        .save_site(&stored_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    let body = "csrf=falsch&name=nightly&schedule=0+3+%2A+%2A+%2A&command=true";
+    let response = send(&app, post_form("/sites/demo/cron", body, Some(&cookie))).await;
+    assert_eq!(response.status(), 400, "CSRF failure is a 400, not a write");
+    assert!(
+        recorded
+            .requests()
+            .iter()
+            .all(|request| !matches!(request, Request::CronSave { .. })),
+        "a forged POST must not reach the daemon"
+    );
+
+    daemon.abort();
+}
+
+/// A viewer may read the jobs but gets no controls.
+#[tokio::test]
+async fn the_cron_page_is_read_only_for_viewers() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    bootstrap(&app).await;
+    let viewer = session_for(&state, "leser", "viewer").await;
+
+    let domains = vec!["example.com".to_string()];
+    state
+        .db
+        .save_site(&stored_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    let response = send(&app, get_with("/sites/demo/cron", &viewer)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+
+    assert!(html.contains("nightly"));
+    assert!(!html.contains("action=\"/sites/demo/cron\""));
+    assert!(!html.contains("action=\"/sites/demo/cron/remove\""));
+    assert!(html.contains("nur Admin und Operator"), "{html}");
+
+    daemon.abort();
+}
+
+/// An unreadable crontab is explained, not hidden behind a 500.
+#[tokio::test]
+async fn an_unreadable_crontab_is_explained() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::RejectCronList).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let domains = vec!["example.com".to_string()];
+    state
+        .db
+        .save_site(&stored_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    let response = send(&app, get_with("/sites/demo/cron", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("konnte die Cron-Jobs nicht lesen"), "{html}");
+    assert!(html.contains("/etc/cron.d/kodimans-demo"), "{html}");
+
+    daemon.abort();
+}
+
+/// The firewall page renders the daemon's report: rules, their IPv6 twin and
+/// the entries the panel does not manage.
+#[tokio::test]
+async fn the_firewall_page_shows_rules_and_unmanaged_entries() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let response = send(&app, get_with("/firewall", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+
+    assert!(html.contains("<code>22/tcp</code>"), "{html}");
+    assert!(html.contains("(v6)"), "{html}");
+    assert!(html.contains("erlauben"), "{html}");
+    assert!(html.contains("limitieren"), "{html}");
+    assert!(html.contains("203.0.113.0/24"), "{html}");
+    assert!(html.contains("SSH-Port <code>22</code>"), "{html}");
+    assert!(html.contains("Nicht verwaltete Regeln"), "{html}");
+    // A profile name is foreign text and must never reach the page as markup.
+    assert!(!html.contains("<script>alert(1)</script>"), "{html}");
+    assert!(
+        html.contains("Apache &lt;script&gt;alert(1)&lt;/script&gt;"),
+        "{html}"
+    );
+    // Every control is a POST, never a link.
+    assert!(html.contains("action=\"/firewall/add\""), "{html}");
+    assert!(html.contains("action=\"/firewall/remove\""), "{html}");
+    assert!(html.contains("action=\"/firewall/toggle\""), "{html}");
+    assert!(html.contains("name=\"target\" value=\"disable\""), "{html}");
+
+    let request = recorded
+        .requests()
+        .into_iter()
+        .find(|request| matches!(request, Request::FirewallStatus))
+        .expect("the page asks the daemon for the state");
+    assert_eq!(request, Request::FirewallStatus);
+
+    daemon.abort();
+}
+
+/// Adding a rule is a POST with the session's CSRF token, audited, and it
+/// redirects so a reload cannot add the rule twice.
+#[tokio::test]
+async fn a_firewall_rule_is_added_and_audited() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = format!("csrf={csrf}&action=allow&port=443&proto=tcp&from=203.0.113.0%2F24");
+    let response = send(&app, post_form("/firewall/add", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/firewall?ok=added");
+
+    let request = recorded
+        .requests()
+        .into_iter()
+        .find(|request| matches!(request, Request::FirewallAdd { .. }))
+        .expect("the form reaches the daemon");
+    assert_eq!(
+        request,
+        Request::FirewallAdd {
+            action: "allow".into(),
+            port: 443,
+            proto: "tcp".into(),
+            from: Some("203.0.113.0/24".into()),
+        }
+    );
+
+    let audit = state
+        .db
+        .audit_page(
+            &crate::db::AuditFilter {
+                action: Some("firewall_add"),
+                ..Default::default()
+            },
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit.len(), 1, "a new rule belongs in the audit log");
+    assert_eq!(audit[0].target.as_deref(), Some("firewall"));
+    let detail = audit[0].detail.as_deref().unwrap_or_default();
+    assert!(detail.contains("443"), "{detail}");
+    assert!(detail.contains("203.0.113.0/24"), "{detail}");
+
+    daemon.abort();
+}
+
+/// A refused rule keeps what was typed and shows the daemon's reason.
+#[tokio::test]
+async fn a_rejected_firewall_rule_keeps_the_submitted_values() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::RejectFirewallAdd).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = format!("csrf={csrf}&action=deny&port=0&proto=udp&from=2001%3Adb8%3A%3A%2F32");
+    let response = send(&app, post_form("/firewall/add", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+
+    assert!(html.contains("Port 0 gibt es nicht"), "{html}");
+    assert!(html.contains("value=\"0\""), "{html}");
+    assert!(html.contains("value=\"2001:db8::/32\""), "{html}");
+    assert!(html.contains("<option value=\"deny\" selected>"), "{html}");
+    assert!(html.contains("<option value=\"udp\" selected>"), "{html}");
+
+    daemon.abort();
+}
+
+/// A port that is not a number is caught before the daemon is called.
+#[tokio::test]
+async fn a_bad_port_never_reaches_the_daemon() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = format!("csrf={csrf}&action=allow&port=ssh&proto=tcp&from=");
+    let response = send(&app, post_form("/firewall/add", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+    assert!(html.contains("ist kein Port"), "{html}");
+
+    assert!(
+        recorded
+            .requests()
+            .iter()
+            .all(|request| !matches!(request, Request::FirewallAdd { .. })),
+        "an unusable port must not be sent"
+    );
+
+    daemon.abort();
+}
+
+/// Removing is a POST that names the exact rule; the answer is the new state.
+#[tokio::test]
+async fn a_firewall_rule_is_removed() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = format!("csrf={csrf}&action=limit&port=8443&proto=tcp&from=203.0.113.0%2F24");
+    let response = send(&app, post_form("/firewall/remove", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/firewall?ok=removed");
+
+    let request = recorded
+        .requests()
+        .into_iter()
+        .find(|request| matches!(request, Request::FirewallRemove { .. }))
+        .expect("the remove form reaches the daemon");
+    assert_eq!(
+        request,
+        Request::FirewallRemove {
+            action: "limit".into(),
+            port: 8443,
+            proto: "tcp".into(),
+            from: Some("203.0.113.0/24".into()),
+        }
+    );
+
+    let audit = state
+        .db
+        .audit_page(
+            &crate::db::AuditFilter {
+                action: Some("firewall_remove"),
+                ..Default::default()
+            },
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit.len(), 1, "a removed rule belongs in the audit log");
+
+    daemon.abort();
+}
+
+/// Switching the firewall is a POST with an explicit target, so a stale page
+/// cannot invert the intent; the anti-lockout guard is the daemon's job.
+#[tokio::test]
+async fn the_firewall_is_switched_with_an_explicit_target() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = format!("csrf={csrf}&target=disable");
+    let response = send(&app, post_form("/firewall/toggle", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/firewall?ok=disabled");
+
+    let request = recorded
+        .requests()
+        .into_iter()
+        .find(|request| matches!(request, Request::FirewallToggle { .. }))
+        .expect("the toggle form reaches the daemon");
+    assert_eq!(request, Request::FirewallToggle { enabled: false });
+
+    let body = format!("csrf={csrf}&target=enable");
+    let response = send(&app, post_form("/firewall/toggle", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/firewall?ok=enabled");
+
+    // Anything but the two known targets is refused without touching `ufw`.
+    let body = format!("csrf={csrf}&target=reboot");
+    let response = send(&app, post_form("/firewall/toggle", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 422);
+
+    daemon.abort();
+}
+
+/// A host without `ufw` gets an explanation, not a form that cannot work.
+#[tokio::test]
+async fn a_host_without_ufw_is_explained() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::NoFirewall).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let response = send(&app, get_with("/firewall", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+
+    assert!(html.contains("ufw"), "{html}");
+    assert!(html.contains("nicht installiert"), "{html}");
+    assert!(!html.contains("action=\"/firewall/add\""), "{html}");
+    assert!(!html.contains("action=\"/firewall/toggle\""), "{html}");
+
+    daemon.abort();
+}
+
+/// An unreadable firewall is a page with the daemon's reason, not a 500.
+#[tokio::test]
+async fn an_unreadable_firewall_is_explained() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::RejectFirewallStatus).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let response = send(&app, get_with("/firewall", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("konnte die Firewall nicht lesen"), "{html}");
+    assert!(html.contains("ufw status verbose"), "{html}");
+
+    daemon.abort();
+}
+
+/// Viewers may read the rules but get no form and cannot post.
+#[tokio::test]
+async fn the_firewall_page_is_read_only_for_viewers() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    bootstrap(&app).await;
+    let cookie = session_for(&state, "leser", "viewer").await;
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let response = send(&app, get_with("/firewall", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+
+    assert!(html.contains("<code>22/tcp</code>"), "{html}");
+    assert!(!html.contains("action=\"/firewall/add\""), "{html}");
+    assert!(!html.contains("action=\"/firewall/remove\""), "{html}");
+    assert!(!html.contains("action=\"/firewall/toggle\""), "{html}");
+    assert!(html.contains("nur Admins"), "{html}");
+
+    // A hand-crafted POST is refused before the daemon hears of it.
+    let body = format!("csrf={csrf}&action=allow&port=4444&proto=tcp&from=");
+    let response = send(&app, post_form("/firewall/add", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 403);
+    let response = send(
+        &app,
+        post_form(
+            "/firewall/toggle",
+            &format!("csrf={csrf}&target=disable"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 403);
+
+    daemon.abort();
+}
+
+/// A POST without the session's CSRF token is refused outright.
+#[tokio::test]
+async fn firewall_writes_need_the_csrf_token() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let response = send(
+        &app,
+        post_form(
+            "/firewall/add",
+            "csrf=falscher-token&action=allow&port=443",
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 400, "CSRF failure is a 400, not a write");
+
+    assert!(
+        recorded
+            .requests()
+            .iter()
+            .all(|request| !matches!(request, Request::FirewallAdd { .. })),
+        "a request without CSRF must never write"
+    );
+
+    daemon.abort();
+}
+
+/// The test button posts with CSRF, redirects, and lands in the audit log.
+#[tokio::test]
+async fn the_notification_test_is_audited_and_redirects() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let response = send(
+        &app,
+        post_form("/notify/test", &format!("csrf={csrf}"), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/?ok=notify_sent");
+    assert!(recorded.requests().contains(&Request::NotifyTest));
+
+    let audit = state
+        .db
+        .audit_page(
+            &crate::db::AuditFilter {
+                action: Some("notify_test"),
+                ..Default::default()
+            },
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit.len(), 1, "a test message belongs in the audit log");
+    assert_eq!(audit[0].target.as_deref(), Some("notify"));
+
+    daemon.abort();
+}
+
+/// A viewer gets no button, and the POST is refused even when forged.
+#[tokio::test]
+async fn only_an_admin_may_send_the_test_message() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    bootstrap(&app).await;
+
+    let viewer = session_for(&state, "leser", "viewer").await;
+    let csrf = session_csrf(&app, &viewer).await;
+    let response = send(
+        &app,
+        post_form("/notify/test", &format!("csrf={csrf}"), Some(&viewer)),
+    )
+    .await;
+    assert_eq!(response.status(), 403);
+    assert!(
+        recorded
+            .requests()
+            .iter()
+            .all(|request| !matches!(request, Request::NotifyTest)),
+        "a viewer must never reach the daemon's test path"
+    );
+
+    let dashboard = send(&app, get_with("/", &viewer)).await;
+    let html = body_text(dashboard).await;
+    assert!(html.contains("<h2>Benachrichtigungen</h2>"), "{html}");
+    assert!(!html.contains("/notify/test"), "{html}");
+
+    daemon.abort();
+}
+
+/// The repair button posts with CSRF, reaches the daemon and is audited.
+#[tokio::test]
+async fn repairing_the_ownership_is_audited_and_redirects() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let response = send(
+        &app,
+        post_form(
+            "/sites/demo/fix-ownership",
+            &format!("csrf={csrf}"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites/demo?ok=chowned");
+    assert!(
+        recorded.requests().contains(&Request::SiteChown {
+            slug: "demo".into()
+        }),
+        "the button must reach the daemon"
+    );
+
+    let audit = state
+        .db
+        .audit_page(
+            &crate::db::AuditFilter {
+                action: Some("site_chown"),
+                ..Default::default()
+            },
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit.len(), 1, "a chown belongs in the audit log");
+    assert_eq!(audit[0].target.as_deref(), Some("demo"));
+    assert!(
+        audit[0]
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("42"),
+        "{:?}",
+        audit[0].detail
+    );
+
+    daemon.abort();
+}
+
+/// The TOTP step for "now".
+fn code_step() -> i64 {
+    crate::db::unix_now() / crate::totp::PERIOD
+}
+
+/// The six-digit code for one step of `secret`.
+fn code_for(secret: &str, step: i64) -> String {
+    let bytes = crate::totp::base32_decode(secret).expect("valid base32");
+    format!("{:06}", crate::totp::code(&bytes, step as u64))
+}
+
+/// Recovery codes are only visible once, in the answer to the confirmation.
+fn recovery_codes_from(html: &str) -> Vec<String> {
+    html.split("<code>")
+        .skip(1)
+        .filter_map(|rest| rest.split("</code>").next())
+        .filter(|code| code.len() == 11 && code.as_bytes()[5] == b'-')
+        .map(str::to_string)
+        .collect()
+}
+
+/// Enable 2FA through the real forms; returns secret, recovery codes and the
+/// session cookie that is still valid.
+async fn enable_two_factor(
+    state: &Arc<AppState>,
+    app: &Router,
+    cookie: &str,
+) -> (String, Vec<String>) {
+    let csrf = session_csrf(app, cookie).await;
+    let response = send(
+        app,
+        post_form("/account/2fa/start", &format!("csrf={csrf}"), Some(cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+
+    let secret = state
+        .db
+        .find_user(USER)
+        .await
+        .unwrap()
+        .unwrap()
+        .totp_secret
+        .expect("the setup stores a secret");
+    let code = code_for(&secret, code_step());
+    let response = send(
+        app,
+        post_form(
+            "/account/2fa/confirm",
+            &format!("csrf={csrf}&code={code}"),
+            Some(cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    let codes = recovery_codes_from(&html);
+    assert_eq!(codes.len(), 8, "eight recovery codes: {html}");
+    (secret, codes)
+}
+
+/// Log in with the password, then with a code on the second page.
+async fn login_with_code(app: &Router, pending: &str, code: &str) -> Response {
+    let page = send(
+        app,
+        get_with("/login/2fa", &format!("{PENDING_COOKIE}={pending}")),
+    )
+    .await;
+    let csrf = set_cookie(&page, CSRF_COOKIE).expect("csrf cookie");
+    let jar = format!("{CSRF_COOKIE}={csrf}; {PENDING_COOKIE}={pending}");
+    send(
+        app,
+        post_form(
+            "/login/2fa",
+            &format!("csrf={csrf}&code={code}"),
+            Some(&jar),
+        ),
+    )
+    .await
+}
+
+/// The password alone must not produce a session once 2FA is confirmed.
+#[tokio::test]
+async fn a_confirmed_second_factor_is_required_after_the_password() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let (secret, _codes) = enable_two_factor(&state, &app, &cookie).await;
+
+    let response = login(&app, PASSWORD).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/login/2fa");
+    assert!(
+        set_cookie(&response, SESSION_COOKIE).is_none(),
+        "the password step must not create a session"
+    );
+    let pending = set_cookie(&response, PENDING_COOKIE).expect("pending cookie");
+
+    let page = send(
+        &app,
+        get_with("/login/2fa", &format!("{PENDING_COOKIE}={pending}")),
+    )
+    .await;
+    assert_eq!(page.status(), 200);
+    let html = body_text(page).await;
+    assert!(html.contains("action=\"/login/2fa\""), "{html}");
+
+    // A code from five steps ahead is outside the window: refused, no session.
+    let stale = code_for(&secret, code_step() + 5);
+    let response = login_with_code(&app, &pending, &stale).await;
+    assert_eq!(response.status(), 401);
+    assert!(set_cookie(&response, SESSION_COOKIE).is_none());
+
+    // The next step is inside the drift window and logs in.
+    let fresh = code_for(&secret, code_step() + 1);
+    let response = login_with_code(&app, &pending, &fresh).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/");
+    assert!(set_cookie(&response, SESSION_COOKIE).is_some());
+    assert!(
+        set_cookie_header(&response, PENDING_COOKIE).is_some(),
+        "the pending cookie is cleared after the login"
+    );
+
+    daemon.abort();
+}
+
+/// A recovery code replaces the app once, and only once.
+#[tokio::test]
+async fn a_recovery_code_logs_in_once() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let (_secret, codes) = enable_two_factor(&state, &app, &cookie).await;
+
+    let response = login(&app, PASSWORD).await;
+    let pending = set_cookie(&response, PENDING_COOKIE).expect("pending cookie");
+    let response = login_with_code(&app, &pending, &codes[0]).await;
+    assert_eq!(response.status(), 303);
+    assert!(set_cookie(&response, SESSION_COOKIE).is_some());
+
+    let user = state.db.find_user(USER).await.unwrap().unwrap();
+    assert_eq!(
+        state.db.recovery_codes_left(user.id).await.unwrap(),
+        7,
+        "a used code is burned"
+    );
+
+    // The same code cannot be used again.
+    let response = login(&app, PASSWORD).await;
+    let pending = set_cookie(&response, PENDING_COOKIE).expect("pending cookie");
+    let response = login_with_code(&app, &pending, &codes[0]).await;
+    assert_eq!(response.status(), 401);
+    assert!(set_cookie(&response, SESSION_COOKIE).is_none());
+
+    daemon.abort();
+}
+
+/// Turning 2FA off needs the password *and* a valid code.
+#[tokio::test]
+async fn disabling_the_second_factor_needs_password_and_code() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let (secret, _codes) = enable_two_factor(&state, &app, &cookie).await;
+    let csrf = session_csrf(&app, &cookie).await;
+
+    // Wrong password: 422, still active.
+    let code = code_for(&secret, code_step() + 1);
+    let response = send(
+        &app,
+        post_form(
+            "/account/2fa/disable",
+            &format!("csrf={csrf}&password=falsch&code={code}"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+    assert!(state
+        .db
+        .find_user(USER)
+        .await
+        .unwrap()
+        .unwrap()
+        .totp_confirmed_at
+        .is_some());
+
+    // Right password, code outside the window: still 422.
+    let stale = code_for(&secret, code_step() + 5);
+    let response = send(
+        &app,
+        post_form(
+            "/account/2fa/disable",
+            &format!("csrf={csrf}&password={PASSWORD}&code={stale}"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+
+    // Password and a fresh code turn it off.
+    let code = code_for(&secret, code_step() + 1);
+    let response = send(
+        &app,
+        post_form(
+            "/account/2fa/disable",
+            &format!("csrf={csrf}&password={PASSWORD}&code={code}"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/account?ok=2fa-off");
+
+    let user = state.db.find_user(USER).await.unwrap().unwrap();
+    assert!(user.totp_secret.is_none());
+    assert!(user.totp_confirmed_at.is_none());
+    assert_eq!(state.db.recovery_codes_left(user.id).await.unwrap(), 0);
+
+    daemon.abort();
+}
+#[tokio::test]
+async fn only_a_writer_may_repair_the_ownership() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    bootstrap(&app).await;
+
+    let viewer = session_for(&state, "leser", "viewer").await;
+    let csrf = session_csrf(&app, &viewer).await;
+    let response = send(
+        &app,
+        post_form(
+            "/sites/demo/fix-ownership",
+            &format!("csrf={csrf}"),
+            Some(&viewer),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 403);
+    assert!(
+        recorded
+            .requests()
+            .iter()
+            .all(|request| !matches!(request, Request::SiteChown { .. })),
+        "a viewer must never reach the chown path"
+    );
+
+    daemon.abort();
+}
+
+/// Creating a database stores the credentials and lands in the audit log.
+#[tokio::test]
+async fn a_database_is_created_stored_and_audited() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let domains = ["demo.example.com".to_string()];
+    state
+        .db
+        .save_site(&stored_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    let response = send(
+        &app,
+        post_form(
+            "/databases/create",
+            &format!("csrf={csrf}&site=demo"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/databases?ok=created");
+    assert!(recorded.requests().contains(&Request::DatabaseCreate {
+        site: "demo".into()
+    }));
+
+    let rows = state.db.site_databases().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].site_slug, "demo");
+    assert_eq!(rows[0].name, "site_demo");
+    assert_eq!(rows[0].db_user, "s_demo");
+    assert_eq!(rows[0].password, "testpasswort-platzhalter");
+
+    // A writer sees the password on the page.
+    let page = send(&app, get_with("/databases", &cookie)).await;
+    assert_eq!(page.status(), 200);
+    let html = body_text(page).await;
+    assert!(html.contains("site_demo"), "{html}");
+    assert!(html.contains("testpasswort-platzhalter"), "{html}");
+    assert!(html.contains("action=\"/databases/rotate\""), "{html}");
+
+    // Rotating replaces the stored password.
+    let response = send(
+        &app,
+        post_form(
+            "/databases/rotate",
+            &format!("csrf={csrf}&site=demo"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    let rows = state.db.site_databases().await.unwrap();
+    assert_eq!(rows[0].password, "neues-passwort-platzhalter");
+
+    let audit = state
+        .db
+        .audit_page(
+            &crate::db::AuditFilter {
+                action: Some("database_create"),
+                ..Default::default()
+            },
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].target.as_deref(), Some("demo"));
+
+    daemon.abort();
+}
+
+/// The confirmation page exists, and the drop forgets the row.
+#[tokio::test]
+async fn dropping_a_database_needs_a_confirmation_page() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let domains = ["demo.example.com".to_string()];
+    let site_id = state
+        .db
+        .save_site(&stored_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+    state
+        .db
+        .save_site_database(site_id, "site_demo", "s_demo", "geheim", unix_now())
+        .await
+        .unwrap();
+
+    let page = send(&app, get_with("/databases/delete?site=demo", &cookie)).await;
+    assert_eq!(page.status(), 200);
+    let html = body_text(page).await;
+    assert!(html.contains("Endgültig löschen"), "{html}");
+
+    let response = send(
+        &app,
+        post_form(
+            "/databases/drop",
+            &format!("csrf={csrf}&site=demo"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/databases?ok=dropped");
+    assert!(state.db.site_databases().await.unwrap().is_empty());
+
+    daemon.abort();
+}
+
+/// Passwords must not be readable by a viewer.
+#[tokio::test]
+async fn only_a_writer_sees_the_database_page() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    bootstrap(&app).await;
+
+    let viewer = session_for(&state, "leser", "viewer").await;
+    let response = send(&app, get_with("/databases", &viewer)).await;
+    assert_eq!(response.status(), 403);
+
+    daemon.abort();
+}
+
+/// A directory without a site row must not mint a database: the credentials
+/// could not be stored anywhere, and MariaDB would keep an orphan that no page
+/// can show or drop — the same trap the daemon closes for unknown slugs.
+#[tokio::test]
+async fn a_site_without_a_row_leaves_mariadb_alone() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    // `/var/www/demo` may outlive its row (restored `panel.db`, hand-made
+    // import); the slug stays valid, only the row is gone.
+    let domains = ["demo.example.com".to_string()];
+    state
+        .db
+        .save_site(&stored_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+    assert!(state.db.delete_site("demo").await.unwrap());
+
+    for path in ["/databases/create", "/databases/rotate", "/databases/drop"] {
+        let response = send(
+            &app,
+            post_form(path, &format!("csrf={csrf}&site=demo"), Some(&cookie)),
+        )
+        .await;
+        assert_eq!(response.status(), 422, "{path}");
+        let html = body_text(response).await;
+        assert!(
+            html.contains("fehlt in der Datenbank des Panels"),
+            "{path}: {html}"
+        );
+    }
+
+    assert!(
+        recorded.requests().iter().all(|request| !matches!(
+            request,
+            Request::DatabaseCreate { .. }
+                | Request::DatabaseRotate { .. }
+                | Request::DatabaseDrop { .. }
+        )),
+        "the daemon must never see a database request without a row"
+    );
+    assert!(state.db.site_databases().await.unwrap().is_empty());
 
     daemon.abort();
 }

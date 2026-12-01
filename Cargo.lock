@@ -1461,7 +1461,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "panel-cli"
-version = "0.1.9"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1479,7 +1479,7 @@ dependencies = [
 
 [[package]]
 name = "panel-core"
-version = "0.1.9"
+version = "0.1.13"
 dependencies = [
  "serde",
  "serde_json",
@@ -1488,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "panel-ipc"
-version = "0.1.9"
+version = "0.1.13"
 dependencies = [
  "base64 0.22.1",
  "panel-core",
@@ -1502,12 +1502,13 @@ dependencies = [
 
 [[package]]
 name = "panel-system"
-version = "0.1.9"
+version = "0.1.13"
 dependencies = [
  "flate2",
  "instant-acme",
  "libc",
  "panel-core",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -1522,7 +1523,7 @@ dependencies = [
 
 [[package]]
 name = "panel-web"
-version = "0.1.9"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1532,6 +1533,7 @@ dependencies = [
  "panel-core",
  "panel-ipc",
  "panel-system",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1545,7 +1547,7 @@ dependencies = [
 
 [[package]]
 name = "paneld"
-version = "0.1.9"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "clap",
@@ -2870,7 +2872,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

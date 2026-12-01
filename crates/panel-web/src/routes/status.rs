@@ -1,16 +1,26 @@
 //! Dashboard, public liveness probe and the JSON diagnose API.
 
-use axum::extract::State;
+use std::net::SocketAddr;
+
+use axum::extract::{ConnectInfo, Extension, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
+use axum::Form;
 use panel_ipc::{Request, Response as IpcResponse};
+use serde::Deserialize;
 
 use crate::db::unix_now;
-use crate::http::{html, redirect};
-use crate::state::{self, SharedState};
-use crate::view::{self, DashboardExtra, Page};
+use crate::http::{html, internal_error, redirect};
+use crate::routes::sites::FlashQuery;
+use crate::routes::{audit, guard_admin};
+use crate::state::{self, DaemonError, SharedState};
+use crate::view::{self, DashboardExtra, Flash, Nav, Page};
 
-pub async fn index(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+pub async fn index(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(query): Query<FlashQuery>,
+) -> Response {
     let Some(session) = state::session(&state, &headers).await else {
         return redirect("/login");
     };
@@ -22,6 +32,7 @@ pub async fn index(State(state): State<SharedState>, headers: HeaderMap) -> Resp
         user: Some(session.user.username.as_str()),
         role: Some(session.user.role.as_str()),
         csrf: Some(csrf.as_str()),
+        nav: Nav::Status,
     };
 
     let audit_entries = state.db.audit_count().await.unwrap_or(0);
@@ -31,9 +42,17 @@ pub async fn index(State(state): State<SharedState>, headers: HeaderMap) -> Resp
         Ok(IpcResponse::SystemStats(stats)) => Some(stats),
         _ => None,
     };
+    // Best effort, like the stats: the card explains "off" itself, and a
+    // stopped daemon already turned `diagnose` into the error page below.
+    let notify = match state::call(&state, &Request::NotifyStatus).await {
+        Ok(IpcResponse::Notify(report)) => Some(report),
+        _ => None,
+    };
     let extra = DashboardExtra {
         stats: stats.as_ref(),
         warnings: dashboard_warnings(&state).await,
+        notify: notify.as_ref(),
+        flash: flash(&query),
     };
 
     match state::diagnose(&state).await {
@@ -52,6 +71,81 @@ pub async fn index(State(state): State<SharedState>, headers: HeaderMap) -> Resp
     }
 }
 
+/// Redirect feedback for the dashboard. Fixed strings only, never query input.
+fn flash(query: &FlashQuery) -> Option<Flash<'static>> {
+    match query.ok.as_deref() {
+        Some("notify_sent") => Some(Flash {
+            ok: true,
+            text: "Testnachricht an alle konfigurierten Kanäle übergeben.",
+        }),
+        Some("notify_partial") => Some(Flash {
+            ok: false,
+            text: "Testnachricht gesendet, aber mindestens ein Kanal ist \
+                   fehlgeschlagen — Details im Journal (`journalctl -u paneld`).",
+        }),
+        Some("notify_failed") => Some(Flash {
+            ok: false,
+            text: "Testnachricht nicht gesendet: Konfiguration prüfen, Details im \
+                   Journal (`journalctl -u paneld`).",
+        }),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NotifyTestForm {
+    pub csrf: String,
+}
+
+/// Deliver the configured test message.
+///
+/// Admin-only: this is the one page action that leaves the host on its own.
+pub async fn notify_test(
+    State(state): State<SharedState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Form(form): Form<NotifyTestForm>,
+) -> Response {
+    let (session, ip) = match guard_admin(&state, &headers, peer.as_ref(), &form.csrf).await {
+        Ok(guard) => (guard.session, guard.ip),
+        Err(response) => return *response,
+    };
+
+    match state::call(&state, &Request::NotifyTest).await {
+        Ok(IpcResponse::NotifyTested {
+            delivered,
+            failures,
+        }) => {
+            let detail = format!("{delivered} Kanal/Kanäle, {} Fehler", failures.len());
+            audit(
+                &state,
+                &session.user.username,
+                "notify_test",
+                Some("notify"),
+                Some(&detail),
+                &ip,
+            )
+            .await;
+
+            if failures.is_empty() {
+                redirect("/?ok=notify_sent")
+            } else {
+                tracing::warn!(?failures, "notification test partially failed");
+                redirect("/?ok=notify_partial")
+            }
+        }
+        Ok(other) => {
+            tracing::error!(?other, "unexpected NotifyTest response");
+            internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
+        }
+        Err(DaemonError::Remote(error)) => {
+            tracing::warn!(error = %error.message, "notification test refused");
+            redirect("/?ok=notify_failed")
+        }
+        Err(error) if error.is_unavailable() => super::daemon_down(&state, &session, &error),
+        Err(error) => internal_error(&anyhow::anyhow!(error.message())),
+    }
+}
 /// Warnings that need more than `Diagnose`: certificates close to expiry and a
 /// backup that is older than the nightly timer would allow.
 async fn dashboard_warnings(state: &SharedState) -> Vec<String> {

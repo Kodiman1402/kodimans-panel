@@ -29,6 +29,13 @@ pub struct User {
     pub username: String,
     pub role: String,
     pub password_hash: String,
+    /// Base32 TOTP secret; `None` until two-factor authentication is set up.
+    pub totp_secret: Option<String>,
+    /// Set once the first valid code proved the secret. `None` while the setup
+    /// is unfinished or 2FA is off, so an interrupted setup cannot lock out.
+    pub totp_confirmed_at: Option<i64>,
+    /// Last accepted 30-second step; a code at or below it is a replay.
+    pub totp_last_step: Option<i64>,
 }
 
 /// A site as stored in `sites` plus its domains (primary first).
@@ -73,6 +80,20 @@ pub struct Site {
     pub git_token_user: Option<String>,
 }
 
+/// One MariaDB database the panel created for a site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteDatabase {
+    pub id: i64,
+    pub site_id: i64,
+    pub site_slug: String,
+    pub site_name: String,
+    pub name: String,
+    pub db_user: String,
+    /// Generated password, stored so the operator can look it up again.
+    pub password: String,
+    pub created_at: i64,
+}
+
 /// One entry of the deploy history of a site.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeployRow {
@@ -104,6 +125,20 @@ macro_rules! site_columns {
          last_error, git_url, git_branch, hook_token, hook_secret, \
          git_token, git_token_user, php_version"
     };
+}
+
+/// Read one `site_databases` row; both queries select the same columns.
+fn database_row(row: &SqliteRow) -> Result<SiteDatabase> {
+    Ok(SiteDatabase {
+        id: row.try_get("id")?,
+        site_id: row.try_get("site_id")?,
+        site_slug: row.try_get("site_slug")?,
+        site_name: row.try_get("site_name")?,
+        name: row.try_get("name")?,
+        db_user: row.try_get("db_user")?,
+        password: row.try_get("password")?,
+        created_at: row.try_get("created_at")?,
+    })
 }
 
 /// Read one `deploys` row; both queries select the same columns in this order.
@@ -267,11 +302,13 @@ impl Db {
     }
 
     pub async fn find_user(&self, username: &str) -> Result<Option<User>> {
-        let row =
-            sqlx::query("SELECT id, username, role, password_hash FROM users WHERE username = ?1")
-                .bind(username)
-                .fetch_optional(&self.pool)
-                .await?;
+        let row = sqlx::query(
+            "SELECT id, username, role, password_hash, totp_secret, totp_confirmed_at, \
+             totp_last_step FROM users WHERE username = ?1",
+        )
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await?;
 
         row.as_ref().map(row_to_user).transpose()
     }
@@ -300,7 +337,119 @@ impl Db {
             username: username.to_string(),
             role: role.to_string(),
             password_hash: password_hash.to_string(),
+            totp_secret: None,
+            totp_confirmed_at: None,
+            totp_last_step: None,
         })
+    }
+
+    /// Store a fresh, unconfirmed TOTP secret; `None` cancels a pending setup.
+    pub async fn start_totp(&self, user_id: i64, secret: Option<&str>, now: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE users SET totp_secret = ?2, totp_confirmed_at = NULL, \
+             totp_last_step = NULL, updated_at = ?3 WHERE id = ?1",
+        )
+        .bind(user_id)
+        .bind(secret)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Trust the pending secret: from now on the account needs a code.
+    pub async fn confirm_totp(&self, user_id: i64, now: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE users SET totp_confirmed_at = ?2, updated_at = ?2 \
+             WHERE id = ?1 AND totp_secret IS NOT NULL",
+        )
+        .bind(user_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Turn 2FA off and drop every recovery code.
+    pub async fn clear_totp(&self, user_id: i64, now: i64) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE users SET totp_secret = NULL, totp_confirmed_at = NULL, \
+             totp_last_step = NULL, updated_at = ?2 WHERE id = ?1",
+        )
+        .bind(user_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM recovery_codes WHERE user_id = ?1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Replace the recovery codes with fresh hashes.
+    pub async fn store_recovery_codes(&self, user_id: i64, hashes: &[String]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM recovery_codes WHERE user_id = ?1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        for hash in hashes {
+            sqlx::query("INSERT INTO recovery_codes (user_id, hash) VALUES (?1, ?2)")
+                .bind(user_id)
+                .bind(hash)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Hashes of the unused recovery codes, oldest first.
+    pub async fn recovery_codes(&self, user_id: i64) -> Result<Vec<(i64, String)>> {
+        let rows = sqlx::query(
+            "SELECT id, hash FROM recovery_codes \
+             WHERE user_id = ?1 AND used_at IS NULL ORDER BY id",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| Ok((row.try_get("id")?, row.try_get("hash")?)))
+            .collect()
+    }
+
+    /// How many recovery codes the account still has.
+    pub async fn recovery_codes_left(&self, user_id: i64) -> Result<i64> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS n FROM recovery_codes WHERE user_id = ?1 AND used_at IS NULL",
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.try_get("n")?)
+    }
+
+    /// Burn one recovery code.
+    pub async fn use_recovery_code(&self, id: i64, now: i64) -> Result<()> {
+        sqlx::query("UPDATE recovery_codes SET used_at = ?2 WHERE id = ?1 AND used_at IS NULL")
+            .bind(id)
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Remember the last accepted TOTP step (replay protection).
+    pub async fn set_totp_step(&self, user_id: i64, step: i64) -> Result<()> {
+        sqlx::query("UPDATE users SET totp_last_step = ?2 WHERE id = ?1")
+            .bind(user_id)
+            .bind(step)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn mark_login(&self, user_id: i64, now: i64) -> Result<()> {
@@ -341,7 +490,8 @@ impl Db {
     /// Resolve a live session to its user; expired sessions yield `None`.
     pub async fn session_user(&self, id: &str, now: i64) -> Result<Option<User>> {
         let row = sqlx::query(
-            "SELECT u.id, u.username, u.role, u.password_hash \
+            "SELECT u.id, u.username, u.role, u.password_hash, u.totp_secret, \
+             u.totp_confirmed_at, u.totp_last_step \
              FROM sessions s JOIN users u ON u.id = s.user_id \
              WHERE s.id = ?1 AND s.expires_at > ?2",
         )
@@ -923,11 +1073,16 @@ impl Db {
             .collect()
     }
 
+    /// Load one account by id; used by the second login step, whose cookie only
+    /// carries the id.
     pub async fn user_by_id(&self, id: i64) -> Result<Option<User>> {
-        let row = sqlx::query("SELECT id, username, role, password_hash FROM users WHERE id = ?1")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(
+            "SELECT id, username, role, password_hash, totp_secret, totp_confirmed_at, \
+             totp_last_step FROM users WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
 
         row.as_ref().map(row_to_user).transpose()
     }
@@ -1008,6 +1163,52 @@ impl Db {
         Ok(done.rows_affected())
     }
 
+    /// All site databases with the site they belong to, by site name.
+    pub async fn site_databases(&self) -> Result<Vec<SiteDatabase>> {
+        let rows = sqlx::query(
+            "SELECT d.id, d.site_id, s.slug AS site_slug, s.name AS site_name, d.name, \
+             d.db_user, d.password, d.created_at \
+             FROM site_databases d JOIN sites s ON s.id = d.site_id ORDER BY s.name",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(database_row).collect()
+    }
+
+    /// Insert or replace the row of one site (create and rotate share it).
+    pub async fn save_site_database(
+        &self,
+        site_id: i64,
+        name: &str,
+        db_user: &str,
+        password: &str,
+        now: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO site_databases (site_id, name, db_user, password, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT (site_id) DO UPDATE SET name = excluded.name, \
+             db_user = excluded.db_user, password = excluded.password",
+        )
+        .bind(site_id)
+        .bind(name)
+        .bind(db_user)
+        .bind(password)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_site_database(&self, site_id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM site_databases WHERE site_id = ?1")
+            .bind(site_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Revoke one session, but only if it belongs to `user_id`.
     pub async fn delete_user_session(&self, user_id: i64, id: &str) -> Result<bool> {
         let done = sqlx::query("DELETE FROM sessions WHERE id = ?1 AND user_id = ?2")
@@ -1048,6 +1249,9 @@ fn row_to_user(row: &SqliteRow) -> Result<User> {
         username: row.try_get("username")?,
         role: row.try_get("role")?,
         password_hash: row.try_get("password_hash")?,
+        totp_secret: row.try_get("totp_secret")?,
+        totp_confirmed_at: row.try_get("totp_confirmed_at")?,
+        totp_last_step: row.try_get("totp_last_step")?,
     })
 }
 

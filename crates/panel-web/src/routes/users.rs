@@ -17,7 +17,7 @@ use crate::db::{unix_now, UserRow};
 use crate::http::{forbidden, html, internal_error, not_found, redirect};
 use crate::routes::{audit, guard_admin, page_for};
 use crate::state::{self, AppState, Session, SharedState};
-use crate::view::{self, Flash};
+use crate::view::{self, Flash, Nav};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct UsersQuery {
@@ -97,7 +97,7 @@ async fn render(
     };
 
     let csrf = session.csrf(state);
-    let page = page_for(state, session, &csrf, "Benutzer");
+    let page = page_for(state, session, &csrf, "Benutzer", Nav::Users);
     html(
         status,
         view::users(
@@ -318,7 +318,7 @@ pub async fn delete_confirm(
     };
 
     let csrf = session.csrf(&state);
-    let page = page_for(&state, &session, &csrf, "Benutzer löschen");
+    let page = page_for(&state, &session, &csrf, "Benutzer löschen", Nav::Users);
     html(StatusCode::OK, view::user_delete(&page, &csrf, &target))
 }
 

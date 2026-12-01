@@ -30,8 +30,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use instant_acme::{
-    Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
-    NewOrder, OrderStatus, RetryPolicy,
+    Account, AccountCredentials, AuthorizationStatus, ChallengeType, ExternalAccountKey,
+    Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
 };
 use panel_core::{Domain, Slug};
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,33 @@ pub struct AcmeConfig {
     pub directory: String,
     /// Registered contact (`mailto:` is added). `None` registers without one.
     pub email: Option<String>,
+    /// External Account Binding, as handed out by a CA that requires it
+    /// (ZeroSSL, Google Trust Services, most company-internal CAs).
+    pub eab: Option<EabKey>,
+}
+
+/// `kid` plus HMAC key of an external account, both as the CA prints them.
+///
+/// The key is kept base64url-encoded until it is used: `panel.toml` holds what
+/// the operator pasted, and decoding happens once per registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EabKey {
+    pub kid: String,
+    pub hmac_key: String,
+}
+
+impl EabKey {
+    pub fn new(kid: impl Into<String>, hmac_key: impl Into<String>) -> Self {
+        Self {
+            kid: kid.into(),
+            hmac_key: hmac_key.into(),
+        }
+    }
+
+    /// Raw HMAC key, or `None` when the value is not base64url.
+    pub fn decoded(&self) -> Option<Vec<u8>> {
+        decode_base64url(&self.hmac_key)
+    }
 }
 
 impl AcmeConfig {
@@ -64,7 +91,14 @@ impl AcmeConfig {
         Self {
             directory: directory.into(),
             email,
+            eab: None,
         }
+    }
+
+    /// Attach the external account credentials of a CA that requires them.
+    pub fn with_eab(mut self, eab: Option<EabKey>) -> Self {
+        self.eab = eab;
+        self
     }
 
     /// Production endpoint with an admin contact.
@@ -107,6 +141,38 @@ impl AcmeConfig {
                 return Err(CertError::Other(format!(
                     "acme contact `{email}` is not a valid mail address"
                 )));
+            }
+        }
+
+        // A half-configured EAB would fail only at registration time, long
+        // after the form was saved, so both parts are checked here.
+        if let Some(eab) = &self.eab {
+            if eab.kid.trim().is_empty() || eab.kid.len() > 255 {
+                return Err(CertError::Other(
+                    "acme EAB key id must be 1..=255 characters".into(),
+                ));
+            }
+            if eab.kid.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(CertError::Other(
+                    "acme EAB key id must not contain whitespace".into(),
+                ));
+            }
+            match eab.decoded() {
+                // RFC 8555 §7.3.4 leaves the key size to the CA; less than 16
+                // bytes is shorter than any CA issues and almost certainly a
+                // truncated paste.
+                Some(key) if (16..=64).contains(&key.len()) => {}
+                Some(key) => {
+                    return Err(CertError::Other(format!(
+                        "acme EAB HMAC key is {} bytes; expected 16..=64",
+                        key.len()
+                    )))
+                }
+                None => {
+                    return Err(CertError::Other(
+                        "acme EAB HMAC key is not base64url (as printed by the CA)".into(),
+                    ))
+                }
             }
         }
 
@@ -350,6 +416,18 @@ impl AcmeIssuer {
         let contacts = self.config.contacts();
         let contact_refs: Vec<&str> = contacts.iter().map(String::as_str).collect();
 
+        // The CA binds the new account to an existing one through this key;
+        // without it a CA that requires EAB answers with `externalAccountRequired`.
+        let eab = match &self.config.eab {
+            Some(key) => {
+                let raw = key
+                    .decoded()
+                    .ok_or_else(|| CertError::Other("acme EAB HMAC key is not base64url".into()))?;
+                Some(ExternalAccountKey::new(key.kid.clone(), &raw))
+            }
+            None => None,
+        };
+
         let (account, credentials) = Account::builder()
             .map_err(acme_error)?
             .create(
@@ -359,7 +437,7 @@ impl AcmeIssuer {
                     only_return_existing: false,
                 },
                 self.config.directory.clone(),
-                None,
+                eab.as_ref(),
             )
             .await
             .map_err(acme_error)?;
@@ -467,6 +545,41 @@ fn is_safe_token(token: &str) -> bool {
 
 fn retry_policy() -> RetryPolicy {
     RetryPolicy::default().timeout(POLL_TIMEOUT)
+}
+
+/// Decode base64url (RFC 4648 §5), with or without padding.
+///
+/// `instant_acme` wants the raw HMAC bytes of an EAB key, every CA prints them
+/// encoded. Standard base64 (`+`, `/`) is accepted too, because it decodes to
+/// the same bytes and a copied key should not fail on an alphabet detail.
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+
+    for byte in input.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            // Padding may only trail; whitespace comes from a wrapped paste.
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+
+    // Six leftover bits can only come from a truncated group (length mod 4 = 1).
+    (bits < 6).then_some(out)
 }
 
 fn acme_error(err: instant_acme::Error) -> CertError {
@@ -701,5 +814,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pending = issuer().pending_renewals(&dir.path().join("nope"));
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn eab_needs_a_key_id_and_a_plausible_hmac_key() {
+        let mut config = AcmeConfig::production("admin@example.com");
+
+        // "AAAA" is three bytes: shorter than any CA issues.
+        config.eab = Some(EabKey::new("kid-1", "AAAA"));
+        assert!(config.validate().is_err());
+
+        config.eab = Some(EabKey::new("kid-1", "not a key!"));
+        assert!(config.validate().is_err());
+
+        config.eab = Some(EabKey::new("", "c2VjcmV0LXNlY3JldC0xMjM0NTY3OA"));
+        assert!(config.validate().is_err());
+
+        config.eab = Some(EabKey::new("kid-1", "c2VjcmV0LXNlY3JldC0xMjM0NTY3OA"));
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn eab_keys_decode_from_base64url_and_base64() {
+        assert_eq!(decode_base64url("aGVsbG8").unwrap(), b"hello");
+        assert_eq!(decode_base64url("aGVsbG8=").unwrap(), b"hello");
+        // URL-safe alphabet, standard alphabet, and a wrapped paste.
+        assert_eq!(decode_base64url("-_-_").unwrap(), vec![0xfb, 0xff, 0xbf]);
+        assert_eq!(decode_base64url("+/+/").unwrap(), vec![0xfb, 0xff, 0xbf]);
+        assert_eq!(decode_base64url("aGVs\nbG8").unwrap(), b"hello");
+        assert_eq!(decode_base64url("aGVsbG8*"), None);
+        // Five characters carry six bits of an eighth: no whole byte possible.
+        assert_eq!(decode_base64url("aGVsb"), None);
     }
 }

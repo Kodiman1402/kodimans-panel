@@ -15,7 +15,7 @@ use crate::db::{unix_now, AuditFilter, AUDIT_EXPORT_MAX, AUDIT_PAGE_SIZE};
 use crate::http::{attachment, forbidden, html, internal_error, redirect};
 use crate::routes::page_for;
 use crate::state::{self, SharedState};
-use crate::view::{self, utc_iso, AuditFilterState, AuditView};
+use crate::view::{self, utc_iso, AuditFilterState, AuditView, Nav};
 
 /// Query string of `/audit`; every field is user input and treated as such.
 #[derive(Debug, Default, Deserialize)]
@@ -83,7 +83,7 @@ pub async fn page(
     };
 
     let csrf = session.csrf(&state);
-    let chrome = page_for(&state, &session, &csrf, "Audit-Log");
+    let chrome = page_for(&state, &session, &csrf, "Audit-Log", Nav::Audit);
     html(
         StatusCode::OK,
         view::audit(

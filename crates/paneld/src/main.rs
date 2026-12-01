@@ -12,18 +12,24 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use panel_core::{SiteSpec, Slug, TlsState};
 use panel_ipc::{
-    DiagnoseReport, PathCheck, Request, Response, RpcError, Server, SiteAppliedReport,
-    SystemStatsReport,
+    DiagnoseReport, NotifyReport, NotifyTopicReport, OwnershipReport, PathCheck, Request, Response,
+    RpcError, Server, SiteAppliedReport, SystemStatsReport,
 };
 use panel_system::{
-    acme, AcmeIssuer, CertIssuer, Config, Deployer, Layout, NginxInstaller, OpenSslCertIssuer,
-    PhpInstaller, ProfileKind, ReleaseManager, SystemError,
+    acme, AcmeIssuer, CertIssuer, Config, Deployer, Layout, NginxInstaller, Notice, Notifier,
+    NotifyLevel, OpenSslCertIssuer, PhpInstaller, ProfileKind, ReleaseManager, SystemError,
 };
 
+mod alerts;
+mod backoff;
 mod backups;
 mod certificates;
+mod cron;
+mod database;
 mod deploy;
+mod firewall;
 mod logs;
+mod scan;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -42,8 +48,9 @@ struct Cli {
 }
 
 struct DaemonState {
-    config: Config,
-    layout: Layout,
+    /// `pub(crate)` for [`alerts`], which scans the same configuration.
+    pub(crate) config: Config,
+    pub(crate) layout: Layout,
     installer: NginxInstaller,
     /// Writes one PHP-FPM pool per site and reloads the matching FPM.
     php: PhpInstaller,
@@ -58,9 +65,25 @@ struct DaemonState {
     /// Serialises certificate orders: a UI apply and the background renewal
     /// must never run an order for the same site at the same time.
     acme_lock: std::sync::Mutex<()>,
+    /// Per-site retry deadlines after failed ACME orders (see [`backoff`]).
+    renewal: std::sync::Mutex<backoff::RenewalBackoff>,
     /// Last `/proc/stat` sample, so the next `SystemStats` call can report the
     /// CPU usage of the interval instead of the average since boot.
     cpu_sample: std::sync::Mutex<Option<panel_system::CpuSample>>,
+    /// Host firewall; `ufw` is only ever called through this.
+    pub(crate) firewall: Box<dyn panel_system::firewall::Runner>,
+    /// `None` until `notify_mail` or `notify_webhook` is configured.
+    pub(crate) notifier: std::sync::Mutex<Option<Notifier>>,
+    /// Why the last delivery failed; shown next to the notification card.
+    pub(crate) notify_error: std::sync::Mutex<Option<String>>,
+    /// Conditions the scan cannot recompute (failed ACME order, failed reload),
+    /// keyed by topic so a second failure replaces the first message.
+    pub(crate) events: std::sync::Mutex<std::collections::BTreeMap<String, Notice>>,
+    /// `web_user` as uid/gid, for the recursive chown of a fresh release.
+    /// `None` in the dev profile (no web user) or when the name does not exist.
+    pub(crate) site_owner: Option<panel_system::Owner>,
+    /// MariaDB client; the only place SQL is executed.
+    pub(crate) database: Box<dyn panel_system::database::Runner>,
 }
 
 fn main() -> Result<()> {
@@ -119,16 +142,60 @@ fn main() -> Result<()> {
         "starting paneld"
     );
 
+    let notifier = Notifier::from_config(&config);
+    if let Some(notifier) = &notifier {
+        tracing::info!(
+            mail = notifier.mail_to().unwrap_or("-"),
+            webhook = notifier.webhook_label().unwrap_or_default(),
+            min_level = notifier.min_level().as_str(),
+            "notifications enabled"
+        );
+    }
+
+    // The site user is resolved once: every deploy path needs it, and a name
+    // that does not exist on this host must not turn every upload into an
+    // error. The dashboard's repair button reports it instead.
+    let site_owner = match config.web_user.as_deref() {
+        Some(user) => match panel_system::Owner::resolve(user) {
+            Ok(owner) => Some(owner),
+            Err(err) => {
+                tracing::warn!(
+                    user,
+                    error = %err,
+                    "cannot resolve web_user; new releases keep their root ownership"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+
     let state = Arc::new(DaemonState {
         releases: ReleaseManager::new(layout.clone()),
-        deployer: Deployer::new(layout.clone()),
+        deployer: Deployer::with_keep(
+            layout.clone(),
+            panel_system::DeployLimits::default(),
+            config.release_keep,
+        ),
         uploads: deploy::Uploads::new(&layout),
         installer,
         php: PhpInstaller::new(config.clone()),
         certs: OpenSslCertIssuer::new(),
         acme: config.acme().map(AcmeIssuer::new),
         acme_lock: std::sync::Mutex::new(()),
+        renewal: std::sync::Mutex::new(backoff::RenewalBackoff::default()),
         cpu_sample: std::sync::Mutex::new(None),
+        firewall: Box::new(panel_system::firewall::CommandRunner::new(
+            config.firewall_bin.clone(),
+        )),
+        notifier: std::sync::Mutex::new(notifier),
+        notify_error: std::sync::Mutex::new(None),
+        events: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        site_owner,
+        database: Box::new(panel_system::database::CommandRunner::new(
+            config.database_bin.clone(),
+            config.database_socket.clone(),
+        )),
         layout: layout.clone(),
         config,
     });
@@ -144,6 +211,7 @@ fn main() -> Result<()> {
 
     runtime.block_on(async move {
         spawn_renewal(Arc::clone(&state));
+        alerts::spawn(Arc::clone(&state));
 
         let server = Server::new(socket, token, handler).with_group(group);
         if let Err(err) = server.run().await {
@@ -201,6 +269,16 @@ fn config_to_json(config: &Config) -> serde_json::Value {
         "acme_directory": config.acme_directory,
         "group": config.group,
         "db": config.db_path(),
+        "firewall_bin": config.firewall_bin,
+        "ssh_port": config.ssh_port,
+        "notify_mail": config.notify_mail,
+        "notify_webhook": config.notify_webhook,
+        "notify_min_level": config.notify_min_level.as_str(),
+        "notify_mail_bin": config.notify_mail_bin,
+        "notify_webhook_bin": config.notify_webhook_bin,
+        "database_bin": config.database_bin,
+        "database_socket": config.database_socket,
+        "release_keep": config.release_keep,
         "nginx_prefix": layout.nginx_prefix,
         "socket": layout.socket_path(),
         "token": layout.token_path(),
@@ -223,7 +301,11 @@ fn handle(state: &DaemonState, request: Request) -> Response {
         Request::SiteRemove { slug } => remove_site(state, &slug),
         Request::DeployBegin { slug } => state.uploads.begin(&state.deployer, &slug),
         Request::DeployChunk { upload, data } => state.uploads.chunk(&upload, &data),
-        Request::DeployCommit { upload } => state.uploads.commit(&state.deployer, &upload),
+        Request::DeployCommit { upload } => {
+            let response = state.uploads.commit(&state.deployer, &upload);
+            chown_after(state, &response);
+            response
+        }
         Request::DeployAbort { upload } => state.uploads.abort(&upload),
         Request::GitPull {
             slug,
@@ -231,14 +313,18 @@ fn handle(state: &DaemonState, request: Request) -> Response {
             branch,
             token,
             token_user,
-        } => deploy::git_pull(
-            &state.deployer,
-            &slug,
-            &url,
-            &branch,
-            token.as_deref(),
-            token_user.as_deref(),
-        ),
+        } => {
+            let response = deploy::git_pull(
+                &state.deployer,
+                &slug,
+                &url,
+                &branch,
+                token.as_deref(),
+                token_user.as_deref(),
+            );
+            chown_after(state, &response);
+            response
+        }
         Request::ReleaseActivate { slug, release } => {
             deploy::activate(&state.releases, &slug, &release)
         }
@@ -254,18 +340,111 @@ fn handle(state: &DaemonState, request: Request) -> Response {
         Request::BackupList => backups::list(),
         Request::BackupRun => backups::run(),
         Request::BackupRemove { file } => backups::remove(&file),
-        Request::SiteRestore { slug, file } => match Slug::parse(&slug) {
-            Ok(slug) => backups::restore_site(
-                &state.deployer,
-                &state.installer,
-                &state.layout.uploads,
-                slug,
-                &file,
-            ),
-            Err(err) => Response::Error(RpcError::from_validation(&err)),
-        },
+        Request::SiteRestore { slug, file } => {
+            let response = match Slug::parse(&slug) {
+                Ok(slug) => backups::restore_site(
+                    &state.deployer,
+                    &state.installer,
+                    &state.layout.uploads,
+                    slug,
+                    &file,
+                ),
+                Err(err) => Response::Error(RpcError::from_validation(&err)),
+            };
+            chown_after(state, &response);
+            response
+        }
         Request::SystemStats => Response::SystemStats(system_stats(state)),
+        Request::CronList { slug } => cron::list(
+            &state.layout,
+            &cron::job_user(state.config.web_user.as_deref()),
+            &slug,
+        ),
+        Request::CronSave {
+            slug,
+            name,
+            schedule,
+            command,
+        } => cron::save(
+            &state.layout,
+            &cron::job_user(state.config.web_user.as_deref()),
+            &slug,
+            &name,
+            &schedule,
+            &command,
+        ),
+        Request::CronRemove { slug, name } => cron::remove(
+            &state.layout,
+            &cron::job_user(state.config.web_user.as_deref()),
+            &slug,
+            &name,
+        ),
+        Request::FirewallStatus => firewall::status(state.firewall.as_ref(), state.config.ssh_port),
+        Request::FirewallAdd {
+            action,
+            port,
+            proto,
+            from,
+        } => firewall::add(
+            state.firewall.as_ref(),
+            state.config.ssh_port,
+            &action,
+            port,
+            &proto,
+            from.as_deref(),
+        ),
+        Request::FirewallRemove {
+            action,
+            port,
+            proto,
+            from,
+        } => firewall::remove(
+            state.firewall.as_ref(),
+            state.config.ssh_port,
+            &action,
+            port,
+            &proto,
+            from.as_deref(),
+        ),
+        Request::FirewallToggle { enabled } => {
+            firewall::toggle(state.firewall.as_ref(), state.config.ssh_port, enabled)
+        }
+        Request::NotifyStatus => Response::Notify(notify_status(state)),
+        Request::NotifyTest => match notify_test(state) {
+            Ok(report) => Response::NotifyTested {
+                delivered: u32::try_from(report.delivered).unwrap_or(u32::MAX),
+                failures: report.failures,
+            },
+            Err(err) => Response::Error(RpcError::new(error_code(&err), err.to_string())),
+        },
+        Request::SiteChown { slug } => chown_site(state, &slug),
+        Request::DatabaseStatus => {
+            database::status(state.database.as_ref(), &state.config.database_bin)
+        }
+        Request::DatabaseCreate { site } => database::create(
+            state.database.as_ref(),
+            &|slug| site_exists(state, slug),
+            &site,
+        ),
+        Request::DatabaseRotate { site } => database::rotate(
+            state.database.as_ref(),
+            &|slug| site_exists(state, slug),
+            &site,
+        ),
+        Request::DatabaseDrop { site } => database::drop_database(
+            state.database.as_ref(),
+            &|slug| site_exists(state, slug),
+            &site,
+        ),
+        Request::SiteScan => Response::SiteScan(scan::scan(&state.layout)),
     }
+}
+
+/// A site exists when the daemon created its directory — the same rule the
+/// cron handlers use. The web layer checks its own table first; this guards
+/// the daemon against a stale client.
+fn site_exists(state: &DaemonState, slug: &Slug) -> bool {
+    state.layout.site_root(slug).is_dir()
 }
 
 /// `0.52` → `52`, clamped to what the report can carry.
@@ -304,6 +483,184 @@ fn system_stats(state: &DaemonState) -> SystemStatsReport {
         disk_path: state.layout.root.display().to_string(),
         disk_total: stats.disk_total,
         disk_available: stats.disk_available,
+    }
+}
+
+/// What the dashboard shows next to the notification card.
+fn notify_status(state: &DaemonState) -> NotifyReport {
+    let mut report = {
+        let notifier = state
+            .notifier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match notifier.as_ref() {
+            Some(notifier) => NotifyReport {
+                enabled: true,
+                mail: notifier.mail_to().map(str::to_string),
+                webhook: notifier.webhook_label(),
+                min_level: notifier.min_level().as_str().to_string(),
+                open: Notifier::open_from(notifier.state_path())
+                    .into_iter()
+                    .map(|notice| NotifyTopicReport {
+                        level: notice.level.as_str().to_string(),
+                        topic: notice.topic,
+                        text: notice.text,
+                    })
+                    .collect(),
+                error: None,
+            },
+            None => NotifyReport {
+                enabled: false,
+                mail: None,
+                webhook: None,
+                min_level: panel_system::NotifyLevel::Warning.as_str().to_string(),
+                open: Vec::new(),
+                error: None,
+            },
+        }
+    };
+
+    report.error = state
+        .notify_error
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    report
+}
+
+/// Deliver a test message through every configured channel.
+fn notify_test(state: &DaemonState) -> panel_system::Result<panel_system::notify::SendReport> {
+    let notifier = state
+        .notifier
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match notifier.as_ref() {
+        Some(notifier) => notifier.test(),
+        None => Err(SystemError::Invalid(
+            "Benachrichtigungen sind nicht konfiguriert: `notify_mail` oder \
+             `notify_webhook` in panel.toml setzen und paneld neu starten."
+                .into(),
+        )),
+    }
+}
+
+/// Repair the ownership of whatever a deploy path just produced.
+///
+/// The three paths that unpack as root answer with the release they created;
+/// this is the one place that turns that into a chown.
+fn chown_after(state: &DaemonState, response: &Response) {
+    match response {
+        Response::Deployed(report) => chown_release(state, &report.slug, &report.release),
+        Response::GitDeployed(report) => chown_release(state, &report.slug, &report.release),
+        Response::SiteRestored(report) => chown_release(state, &report.slug, &report.release),
+        _ => {}
+    }
+}
+
+/// Give one fresh release to the site user.
+///
+/// A failure is logged, never returned: the deploy itself worked, and the site
+/// page can repeat the chown once the cause is fixed.
+fn chown_release(state: &DaemonState, raw_slug: &str, release: &str) {
+    let Some(owner) = state.site_owner.as_ref() else {
+        return;
+    };
+    let Ok(slug) = Slug::parse(raw_slug) else {
+        return;
+    };
+    // Release names are generated by the daemon, but this is the last place
+    // before root hands a tree to the web server: refuse anything that could
+    // leave the site directory.
+    if release.is_empty()
+        || release.contains('/')
+        || release.contains("..")
+        || release.starts_with('.')
+    {
+        tracing::warn!(slug = %slug, release, "refusing to chown a suspicious release name");
+        return;
+    }
+
+    let path = state.layout.releases(&slug).join(release);
+    match panel_system::chown_tree(&path, owner) {
+        Ok(report) if report.is_clean() => tracing::info!(
+            slug = %slug,
+            release,
+            entries = report.entries,
+            owner = %owner.user,
+            "release ownership set"
+        ),
+        Ok(report) => tracing::warn!(
+            slug = %slug,
+            release,
+            failures = ?report.failures,
+            "release ownership only partly set"
+        ),
+        Err(err) => tracing::warn!(
+            slug = %slug,
+            release,
+            error = %err,
+            "cannot set the release ownership"
+        ),
+    }
+}
+
+/// `Request::SiteChown`: repair the active release on demand.
+fn chown_site(state: &DaemonState, raw_slug: &str) -> Response {
+    let slug = match Slug::parse(raw_slug) {
+        Ok(slug) => slug,
+        Err(err) => return Response::Error(RpcError::from_validation(&err)),
+    };
+    let Some(owner) = state.site_owner.as_ref() else {
+        return Response::Error(RpcError::new(
+            "config",
+            "`web_user` ist nicht gesetzt oder unbekannt — im Profil dev gibt es \
+             keinen Site-Benutzer, dessen Besitz repariert werden könnte.",
+        ));
+    };
+
+    let docroot = state.layout.docroot(&slug);
+    let target = match std::fs::canonicalize(&docroot) {
+        Ok(target) => target,
+        Err(err) => {
+            return Response::Error(RpcError::new(
+                "not_found",
+                format!(
+                    "`{}` lässt sich nicht lesen ({err}) — die Site hat noch kein Release.",
+                    docroot.display()
+                ),
+            ))
+        }
+    };
+    // `current` is a symlink into `releases/`; a link that points somewhere
+    // else must not make root chown half the filesystem.
+    let releases = std::fs::canonicalize(state.layout.releases(&slug))
+        .unwrap_or_else(|_| state.layout.releases(&slug));
+    if !target.starts_with(&releases) {
+        return Response::Error(RpcError::new(
+            "validation",
+            format!(
+                "`{}` zeigt aus dem Site-Verzeichnis heraus; nichts geändert.",
+                docroot.display()
+            ),
+        ));
+    }
+
+    match panel_system::chown_tree(&target, owner) {
+        Ok(report) => {
+            tracing::info!(
+                slug = %slug,
+                entries = report.entries,
+                owner = %owner.user,
+                "site ownership repaired on request"
+            );
+            Response::SiteChowned(OwnershipReport {
+                slug: slug.as_str().to_string(),
+                owner: owner.user.clone(),
+                entries: report.entries,
+                failures: report.failures,
+            })
+        }
+        Err(err) => Response::Error(RpcError::new(error_code(&err), err.to_string())),
     }
 }
 
@@ -432,7 +789,22 @@ fn renew_expiring(state: &DaemonState) -> usize {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let mut renewed = 0;
+    let now = std::time::Instant::now();
     for (slug, domains) in acme.pending_renewals(&state.layout.ssl) {
+        {
+            let gate = state
+                .renewal
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !gate.due(slug.as_str(), now) {
+                tracing::debug!(
+                    slug = %slug,
+                    attempts = gate.attempts(slug.as_str()),
+                    "renewal still inside the backoff window"
+                );
+                continue;
+            }
+        }
         let cert_dir = state.layout.cert_dir(&slug);
         let webroot = state.layout.site_root(&slug);
 
@@ -440,17 +812,67 @@ fn renew_expiring(state: &DaemonState) -> usize {
         // so renewal does not interrupt the site.
         match acme.issue(&domains, &cert_dir, &webroot) {
             Ok(_) => {
+                state
+                    .renewal
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .succeed(slug.as_str());
                 renewed += 1;
+                alerts::clear_event(state, &format!("acme:{slug}"));
                 tracing::info!(slug = %slug, "certificate renewed");
             }
-            Err(err) => tracing::warn!(slug = %slug, error = %err, "certificate renewal failed"),
+            Err(err) => {
+                // Push the next attempt back: a DNS or port-80 problem rarely
+                // heals within one tick, and the CA counts failed validations.
+                let attempts = {
+                    let mut gate = state
+                        .renewal
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    gate.fail(slug.as_str(), now);
+                    gate.attempts(slug.as_str())
+                };
+                // The admin is not looking at the panel when the order fails;
+                // the notifier is the only channel that reaches them.
+                alerts::record_event(
+                    state,
+                    Notice::new(
+                        NotifyLevel::Warning,
+                        format!("acme:{slug}"),
+                        format!(
+                            "Die Erneuerung des Zertifikats für `{slug}` ist \
+                             fehlgeschlagen (Versuch {attempts}): {err}"
+                        ),
+                    ),
+                );
+                tracing::warn!(
+                    slug = %slug,
+                    attempts,
+                    error = %err,
+                    "certificate renewal failed"
+                )
+            }
         }
     }
     drop(_guard);
 
     if renewed > 0 {
-        if let Err(err) = state.installer.reload() {
-            tracing::warn!(error = %err, "nginx reload after certificate renewal failed");
+        match state.installer.reload() {
+            Ok(()) => alerts::clear_event(state, "nginx-reload"),
+            Err(err) => {
+                alerts::record_event(
+                    state,
+                    Notice::new(
+                        NotifyLevel::Critical,
+                        "nginx-reload",
+                        format!(
+                            "nginx konnte nach der Zertifikatserneuerung nicht neu \
+                             geladen werden: {err}"
+                        ),
+                    ),
+                );
+                tracing::warn!(error = %err, "nginx reload after certificate renewal failed");
+            }
         }
     }
 
@@ -600,6 +1022,7 @@ fn probe_writable(path: &std::path::Path) -> bool {
 pub(crate) fn error_code(err: &SystemError) -> &'static str {
     match err {
         SystemError::Validation(_) => "validation",
+        SystemError::Invalid(_) => "validation",
         SystemError::Config(_) => "config",
         SystemError::NginxMissing(_) => "nginx_missing",
         SystemError::NginxTest(_) => "nginx_test",

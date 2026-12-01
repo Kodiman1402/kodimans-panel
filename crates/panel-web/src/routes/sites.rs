@@ -19,7 +19,7 @@ use crate::http::{forbidden, html, internal_error, not_found, redirect};
 use crate::routes::{guard_write, page_for};
 use crate::siteform::SiteDraft;
 use crate::state::{self, AppState, DaemonError, SharedState};
-use crate::view::{self, Flash};
+use crate::view::{self, Flash, Nav};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct FlashQuery {
@@ -51,6 +51,31 @@ pub struct CsrfOnly {
     pub csrf: String,
 }
 
+/// Checked boxes of the import page. Parsed as raw pairs because
+/// `serde_urlencoded` cannot deserialize a `Vec` field: the form sends one
+/// repeated `slug` parameter per checked site.
+pub struct ImportForm {
+    pub csrf: String,
+    pub slug: Vec<String>,
+}
+
+impl ImportForm {
+    fn from_pairs(pairs: Vec<(String, String)>) -> Self {
+        let mut form = ImportForm {
+            csrf: String::new(),
+            slug: Vec::new(),
+        };
+        for (key, value) in pairs {
+            match key.as_str() {
+                "csrf" => form.csrf = value,
+                "slug" => form.slug.push(value),
+                _ => {}
+            }
+        }
+        form
+    }
+}
+
 /// `?which=access|error&lines=100` of the log page.
 #[derive(Debug, Default, Deserialize)]
 pub struct LogsQuery {
@@ -72,6 +97,27 @@ fn flash(query: &FlashQuery) -> Option<Flash<'static>> {
         (Some("deleted"), _) => Some(Flash {
             ok: true,
             text: "Site entfernt und der nginx-Vhost gelöscht.",
+        }),
+        (Some("chowned"), _) => Some(Flash {
+            ok: true,
+            text: "Besitz des aktiven Releases an den Site-Benutzer übergeben.",
+        }),
+        (Some("imported"), _) => Some(Flash {
+            ok: true,
+            text: "Site-Verzeichnisse in die Übersicht übernommen.",
+        }),
+        (_, Some("scan")) => Some(Flash {
+            ok: false,
+            text: "Der Daemon konnte die Site-Verzeichnisse nicht lesen.",
+        }),
+        (_, Some("none")) => Some(Flash {
+            ok: false,
+            text: "Keine der gewählten Sites ist noch auf dem Server vorhanden.",
+        }),
+        (_, Some("chown")) => Some(Flash {
+            ok: false,
+            text: "Der Besitz ließ sich nicht vollständig reparieren — Details im \
+                   Journal (`journalctl -u paneld`).",
         }),
         (_, Some("remove")) => Some(Flash {
             ok: false,
@@ -114,10 +160,17 @@ fn form_error(
     } else {
         "Neue Site"
     };
-    let page = page_for(state, session, &csrf, title);
+    let page = page_for(state, session, &csrf, title, Nav::Sites);
     html(
         StatusCode::UNPROCESSABLE_ENTITY,
-        view::site_form(&page, &csrf, target.map(Slug::as_str), draft, Some(message)),
+        view::site_form(
+            &page,
+            &csrf,
+            target.map(Slug::as_str),
+            draft,
+            Some(message),
+            None,
+        ),
     )
 }
 
@@ -141,7 +194,7 @@ pub async fn list(
         .map(|report| report.sites);
 
     let csrf = session.csrf(&state);
-    let page = page_for(&state, &session, &csrf, "Sites");
+    let page = page_for(&state, &session, &csrf, "Sites", Nav::Sites);
     html(
         StatusCode::OK,
         view::sites(
@@ -154,6 +207,151 @@ pub async fn list(
     )
 }
 
+/// `GET /sites/import`: site directories the daemon found but the panel's
+/// inventory does not know — for example after a manual nginx setup.
+///
+/// The scan itself is read-only and lives in the daemon; this page only shows
+/// the hits and offers to record them. A stopped daemon is not a 500: the page
+/// explains that it cannot look right now.
+pub async fn import_form(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(query): Query<FlashQuery>,
+) -> Response {
+    let Some(session) = state::session(&state, &headers).await else {
+        return redirect("/login");
+    };
+    if !session.can_write() {
+        return forbidden();
+    }
+
+    let mut error = None;
+    let mut hits = Vec::new();
+    match state::call(&state, &Request::SiteScan).await {
+        Ok(IpcResponse::SiteScan(scanned)) => {
+            let known = match state.db.list_sites().await {
+                Ok(sites) => sites.into_iter().map(|site| site.slug).collect::<Vec<_>>(),
+                Err(err) => return internal_error(&err),
+            };
+            hits = scanned
+                .into_iter()
+                .filter(|hit| !known.contains(&hit.slug))
+                .collect();
+        }
+        Ok(other) => error = Some(format!("Der Daemon hat unerwartet geantwortet: {other:?}")),
+        Err(err) => error = Some(err.message()),
+    }
+
+    let csrf = session.csrf(&state);
+    let page = page_for(&state, &session, &csrf, "Sites übernehmen", Nav::Sites);
+    html(
+        StatusCode::OK,
+        view::sites_import(
+            &page,
+            &hits,
+            error.as_deref(),
+            &csrf,
+            flash(&query).as_ref(),
+        ),
+    )
+}
+
+/// `POST /sites/import`: record the checked hits in the inventory.
+///
+/// Nothing is rendered or deployed — the sites are already serving. The scan is
+/// repeated so that a page left open cannot import a directory that has been
+/// removed in the meantime, and only hits of *that* scan are written.
+pub async fn import(
+    State(state): State<SharedState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Form(fields): Form<Vec<(String, String)>>,
+) -> Response {
+    let form = ImportForm::from_pairs(fields);
+    let (session, ip) = match guard_write(&state, &headers, peer.as_ref(), &form.csrf).await {
+        Ok(guard) => (guard.session, guard.ip),
+        Err(response) => return *response,
+    };
+
+    let scanned = match state::call(&state, &Request::SiteScan).await {
+        Ok(IpcResponse::SiteScan(sites)) => sites,
+        _ => return redirect("/sites/import?err=scan"),
+    };
+    let chosen: Vec<_> = scanned
+        .into_iter()
+        .filter(|hit| form.slug.iter().any(|slug| slug == &hit.slug))
+        .collect();
+    if chosen.is_empty() {
+        return redirect("/sites/import?err=none");
+    }
+
+    let existing = match state.db.list_sites().await {
+        Ok(sites) => sites.into_iter().map(|site| site.slug).collect::<Vec<_>>(),
+        Err(err) => return internal_error(&err),
+    };
+
+    let mut imported = Vec::new();
+    for hit in chosen {
+        // Two tabs, or a second click on a stale page: the row exists already.
+        if existing.iter().any(|slug| slug == &hit.slug) {
+            continue;
+        }
+        let Ok(slug) = Slug::parse(&hit.slug) else {
+            continue;
+        };
+        let docroot = state.layout.docroot(&slug).display().to_string();
+        // Two independent reasons for `error`: no release to serve, or no
+        // vhost/domain so that nothing serves the row at all.
+        let (status, last_error) = match (hit.active.as_deref(), hit.domains.is_empty()) {
+            (Some(_), false) => ("active", None),
+            (Some(_), true) => ("error", Some("kein Vhost/keine Domain gefunden")),
+            (None, _) => ("error", Some("kein aktives Release (current fehlt)")),
+        };
+
+        let record = NewSite {
+            slug: slug.as_str(),
+            name: slug.as_str(),
+            kind: &hit.kind,
+            upstream: hit.upstream.as_deref(),
+            // A vhost does not remember the preset that produced it; the form
+            // can set it again without touching the running site.
+            preset: "none",
+            tls: &hit.tls,
+            php: hit.php.as_deref(),
+            status,
+            docroot: &docroot,
+            last_error,
+            domains: &hit.domains,
+        };
+        if let Err(err) = state.db.save_site(&record, unix_now()).await {
+            return internal_error(&err);
+        }
+        imported.push(hit.slug);
+    }
+
+    if imported.is_empty() {
+        return redirect("/sites/import?err=none");
+    }
+    let detail = format!("übernommen: {}", imported.join(", "));
+    // No single target: one request can import several sites, so the list goes
+    // into the detail column.
+    if let Err(err) = state
+        .db
+        .audit(
+            &session.user.username,
+            "site.import",
+            None,
+            Some(&detail),
+            Some(&ip),
+        )
+        .await
+    {
+        tracing::warn!(error = %err, action = "site.import", "cannot write audit entry");
+    }
+    redirect("/sites?ok=imported")
+}
+
+/// `GET /sites/new`: the empty site form.
 pub async fn new_form(State(state): State<SharedState>, headers: HeaderMap) -> Response {
     let Some(session) = state::session(&state, &headers).await else {
         return redirect("/login");
@@ -163,10 +361,10 @@ pub async fn new_form(State(state): State<SharedState>, headers: HeaderMap) -> R
     }
 
     let csrf = session.csrf(&state);
-    let page = page_for(&state, &session, &csrf, "Neue Site");
+    let page = page_for(&state, &session, &csrf, "Neue Site", Nav::Sites);
     html(
         StatusCode::OK,
-        view::site_form(&page, &csrf, None, &SiteDraft::default(), None),
+        view::site_form(&page, &csrf, None, &SiteDraft::default(), None, None),
     )
 }
 
@@ -358,6 +556,7 @@ pub async fn edit_form(
     State(state): State<SharedState>,
     Path(slug): Path<String>,
     headers: HeaderMap,
+    Query(query): Query<FlashQuery>,
 ) -> Response {
     let Some(session) = state::session(&state, &headers).await else {
         return redirect("/login");
@@ -376,11 +575,18 @@ pub async fn edit_form(
     }
 
     let csrf = session.csrf(&state);
-    let page = page_for(&state, &session, &csrf, "Site bearbeiten");
+    let page = page_for(&state, &session, &csrf, "Site bearbeiten", Nav::Sites);
     let draft = SiteDraft::from_site(&site);
     html(
         StatusCode::OK,
-        view::site_form(&page, &csrf, Some(slug.as_str()), &draft, None),
+        view::site_form(
+            &page,
+            &csrf,
+            Some(slug.as_str()),
+            &draft,
+            None,
+            flash(&query).as_ref(),
+        ),
     )
 }
 
@@ -423,7 +629,7 @@ pub async fn logs(
         .clamp(1, MAX_LOG_LINES);
 
     let csrf = session.csrf(&state);
-    let page = page_for(&state, &session, &csrf, "Logs");
+    let page = page_for(&state, &session, &csrf, "Logs", Nav::Sites);
 
     let request = Request::SiteLogs {
         slug: slug.as_str().to_string(),
@@ -475,7 +681,7 @@ pub async fn certificate(
     };
 
     let csrf = session.csrf(&state);
-    let page = page_for(&state, &session, &csrf, "Zertifikat");
+    let page = page_for(&state, &session, &csrf, "Zertifikat", Nav::Sites);
 
     let request = Request::CertificateStatus {
         slug: slug.as_str().to_string(),
@@ -554,7 +760,7 @@ pub async fn delete_confirm(
     }
 
     let csrf = session.csrf(&state);
-    let page = page_for(&state, &session, &csrf, "Site löschen");
+    let page = page_for(&state, &session, &csrf, "Site löschen", Nav::Sites);
     html(StatusCode::OK, view::site_delete(&page, &site, &csrf))
 }
 
@@ -617,6 +823,85 @@ pub async fn destroy(
             )
             .await;
             redirect("/sites?err=remove")
+        }
+        Err(error) if error.is_unavailable() => super::daemon_down(&state, &session, &error),
+        Err(error) => internal_error(&anyhow::anyhow!(error.message())),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FixOwnershipForm {
+    pub csrf: String,
+}
+
+/// Give the active release back to the site user.
+///
+/// Uploads, git deploys and restores unpack as root, and refusals (no
+/// `web_user`, no release yet) come back as a 422 on the form, next to the
+/// button that caused them. The operation is idempotent, so the redirect is
+/// safe to reload.
+pub async fn fix_ownership(
+    State(state): State<SharedState>,
+    Path(slug): Path<String>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Form(form): Form<FixOwnershipForm>,
+) -> Response {
+    let (session, ip) = match guard_write(&state, &headers, peer.as_ref(), &form.csrf).await {
+        Ok(guard) => (guard.session, guard.ip),
+        Err(response) => return *response,
+    };
+    let Ok(slug) = Slug::parse(&slug) else {
+        return not_found();
+    };
+
+    match state::call(
+        &state,
+        &Request::SiteChown {
+            slug: slug.as_str().to_string(),
+        },
+    )
+    .await
+    {
+        Ok(IpcResponse::SiteChowned(report)) => {
+            let detail = format!(
+                "{} Einträge, {} Fehler",
+                report.entries,
+                report.failures.len()
+            );
+            audit(
+                &state,
+                &session.user.username,
+                "site_chown",
+                slug.as_str(),
+                Some(&detail),
+                &ip,
+            )
+            .await;
+
+            if report.failures.is_empty() {
+                redirect(&format!("/sites/{slug}?ok=chowned"))
+            } else {
+                tracing::warn!(
+                    slug = %slug,
+                    failures = ?report.failures,
+                    "ownership repair left files behind"
+                );
+                redirect(&format!("/sites/{slug}?err=chown"))
+            }
+        }
+        Ok(other) => {
+            tracing::error!(?other, "unexpected SiteChown response");
+            internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
+        }
+        Err(DaemonError::Remote(error)) => {
+            let site = match state.db.site_by_slug(slug.as_str()).await {
+                Ok(Some(site)) => site,
+                Ok(None) => return not_found(),
+                Err(err) => return internal_error(&err),
+            };
+            let draft = SiteDraft::from_site(&site);
+            form_error(&state, &session, Some(&slug), &draft, &error.message)
         }
         Err(error) if error.is_unavailable() => super::daemon_down(&state, &session, &error),
         Err(error) => internal_error(&anyhow::anyhow!(error.message())),

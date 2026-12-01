@@ -29,6 +29,9 @@ rustls = { version = "0.23", default-features = false, features = [
     "std",
     "tls12",
 ] }
+# CSPRNG for generated database passwords; the workspace already builds it for
+# the ACME client, so this adds no compile time and no download.
+ring = "0.17"
 serde = { workspace = true }
 serde_json = { workspace = true }
 # tar/gzip reader for restoring a site from its `www-*.tgz` backup. Pure Rust;
