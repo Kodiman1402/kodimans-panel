@@ -312,6 +312,15 @@ Index muss die gefragte Version nennen; die `.deb` im Pool muss Größe und
 SHA256 aus dem Index treffen. Mit `--deb` kommt der Byte-Vergleich gegen eine
 lokale Datei dazu.
 
+`--suite` (Standard `stable`) ist die einzige Angabe, die nicht aus der Antwort
+stammt: die Suite muss bekannt sein, bevor `dists/<suite>/InRelease` geladen
+werden kann. Was die Datei dann selbst behauptet, wird gegen den Aufruf geprüft
+— `--suite testing` scheitert mit `404`, ein `Suite:`-Feld, das nicht zum Pfad
+passt, mit `InRelease in dists/stable/ says Suite: …`. `--arch` ist aus demselben
+Grund Pflichtwissen des Aufrufers: der Index für `arm64` liegt unter einem
+anderen Pfad, und auf einem Mac antwortet `dpkg --print-architecture` mit
+`darwin-arm64`.
+
 Der Grund für ein zweites Prüfskript: `selftest.sh` baut das Repository selbst
 und zeigt apt per `file://` darauf. Damit ist bewiesen, dass Metadaten und
 Signatur stimmen — nicht, was der Webserver ausliefert. Genau auf dieser Seite

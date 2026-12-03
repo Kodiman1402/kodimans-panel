@@ -7,6 +7,7 @@
 #
 #   --deb dist/kodimans-panel_0.3.4_amd64.deb   # also compare bytes
 #   --arch amd64                                # default: amd64
+#   --suite stable                              # default: stable
 #
 # Why this exists next to selftest.sh: selftest.sh builds a repository and
 # points apt at it via `file://`. It proves that the metadata and the signature
@@ -34,9 +35,15 @@ url=""
 version=""
 arch=amd64
 local_deb=""
+# The suite has to be known before InRelease can be fetched - reading it out of
+# that file would be circular. It only exists to find the file; what the file
+# itself claims is checked below.
+declared_suite=stable
 
 usage() {
-  sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+  # Everything up to `set -euo` is the header comment, so the help text follows
+  # the file instead of a line range that has to be re-counted on every edit.
+  sed -n '2,/^set -euo/p' "$0" | sed -e 's/^# \{0,1\}//' -e '/^set -euo/d'
 }
 
 while [ $# -gt 0 ]; do
@@ -51,6 +58,10 @@ while [ $# -gt 0 ]; do
       ;;
     --arch)
       arch=${2:?--arch needs a value}
+      shift 2
+      ;;
+    --suite)
+      declared_suite=${2:?--suite needs a value}
       shift 2
       ;;
     --deb)
@@ -125,7 +136,7 @@ step "fetching the published key and InRelease"
 fetch kodimans-panel-archive.asc "$tmp/key.asc"
 grep -q 'BEGIN PGP PUBLIC KEY BLOCK' "$tmp/key.asc" ||
   fail "kodimans-panel-archive.asc is not an armored public key"
-fetch dists/stable/InRelease "$tmp/InRelease"
+fetch "dists/$declared_suite/InRelease" "$tmp/InRelease"
 
 # gpgv is what apt runs; it reads a binary keyring, not an armored file, so the
 # key is dearmored instead of imported into a keyring of ours - an import would
@@ -151,6 +162,8 @@ suite=$(awk '/^Suite: / { print $2; exit }' "$tmp/InRelease")
 component=$(awk '/^Components: / { print $2; exit }' "$tmp/InRelease")
 [ -n "$suite" ] || fail "InRelease names no suite"
 [ -n "$component" ] || fail "InRelease names no component"
+[ "$suite" = "$declared_suite" ] ||
+  fail "InRelease in dists/$declared_suite/ says Suite: $suite"
 echo "    suite $suite, component $component"
 
 # --- landing page ----------------------------------------------------------
