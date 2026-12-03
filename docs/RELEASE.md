@@ -1,48 +1,48 @@
 # Release-Checkliste
 
-Stand: **0.3.3 veröffentlicht** (3.12.2026: die Startseite des
-APT-Repositorys entsteht beim Bauen aus `packaging/apt/index.html`, statt nur im
-`gh-pages`-Branch zu liegen; im `.deb` neu ist `/usr/share/doc/kodimans-panel/`).
-Das APT-Repository führt 16 Versionen, zuletzt `0.3.3`, ausgeliefert als
-`gh-pages`-Commit `5054f5e` und von außen geprüft (Index mit 16 Paketen,
-Signatur gegen die ausgelieferte `kodimans-panel-archive.asc`, `.deb` mit
-10.400.646 Bytes). Der CI-Lauf zum getaggten Stand (durch den Tag-Push um 17:42
-UTC ausgelöst, für `main` und `v0.3.3`) ist vollständig grün — 11 von 11 Jobs:
-`rustfmt`, `clippy`, `msrv`, `secret scan (gitleaks)`, `Security audit`,
-`cargo audit`, `test`, `deb package + smoke test`, `upgrade + purge`, `signed apt
-repository`, `source tarball`. Die Prüfungen aus Abschnitt 2 sind für 0.3.3 damit
-in der CI belegt; auf der Workstation liefen sie nicht (deren Linux-Zweige sind
-dort ohnehin wegkonfiguriert, siehe unten). Der Job `source tarball` hat die
-Draft-Release samt `kodimans-panel-0.3.3.tar.gz` und `.sha256` angelegt; Notizen,
-`.deb`, `SHA256SUMS` und das Veröffentlichen brauchen `gh` (Abschnitt 4). Das ist
-erledigt: Release „Kodimans Server Panel 0.3.3" ist seit 17:53 UTC öffentlich
-(`draft=false`, kein Prerelease) mit vier Assets — Tarball 1.259.197 Bytes
-(`1c892480…`), dessen `.sha256`, `.deb` 10.400.646 Bytes (`7df1f39b…`) und
-`SHA256SUMS` (191 Bytes, beide Zeilen). Von außen gegengeprüft: alle vier
-Downloads `200`, `shasum -a 256 -c SHA256SUMS` meldet `OK` für beide Dateien,
-das Release-`.deb` ist byte-identisch mit dem im APT-Pool ausgelieferten
-(gleicher Hash), und der Tarball enthält 261 Einträge unter dem Präfix
-`kodimans-panel-0.3.3/` ohne `AGENTS.md` und ohne `docs/WORKLOG.md`. Vorher
-zuletzt veröffentlicht war `v0.3.2` (3.12.2026:
-reiner Test- und Werkzeug-Patch — der Hotlink-Test maß nach einem nginx-Reload
-eine Antwort, die noch ein alter Worker gab, und `shellcheck` 0.9 meldete
-`SC2015` in `acceptance-web.sh`; öffentliches Repository `e9110a5`, Release
-„Kodimans Server Panel 0.3.2"), davor `v0.3.1` (3.12.2026, `ReadWritePaths` der
-Unit kannte `/etc/ssh` nicht, jedes Speichern auf `/security/ssh` antwortete
-`422`; davor `0.3.0` vom selben Tag) und `v0.1.15` (1. Dezember 2026); die
-Tags `v0.2.1` (`fe18d9f`) und `v0.2.2` (`cb0812f`) liegen im öffentlichen
-Repository ohne eigene Release-Seite.
+Stand: **0.3.4 veröffentlicht** (3.12.2026: Nachschnitt ohne Codeänderung — das
+0.3.3-Paket trug in `/usr/share/doc/kodimans-panel/README.md` noch „Der aktuelle
+Stand ist 0.3.2“, weil die Test-VM vor dem Doku-Nachzug gebaut hatte). Das
+APT-Repository führt 17 Versionen, zuletzt `0.3.4`, ausgeliefert als
+`gh-pages`-Commit `e326293` und von außen geprüft (Index mit 17 Paketen,
+`InRelease` vom 3.12.2026 18:10:19 UTC mit `Good signature` gegen die
+ausgelieferte `kodimans-panel-archive.asc`, `.deb` mit 10.401.650 Bytes,
+`87376482…`). Release „Kodimans Server Panel 0.3.4“ ist seit 18:11 UTC öffentlich
+(`draft=false`, kein Prerelease) mit vier Assets — Tarball 1.261.100 Bytes
+(`956ba0b6…`), dessen `.sha256`, `.deb` (`87376482…`) und `SHA256SUMS` (191
+Bytes). **Erstmals ist das `.deb` am Release das CI-Artefakt des Tags** (Job `deb
+package + smoke test`) und damit byte-identisch mit dem im APT-Pool liegenden;
+`shasum -a 256 -c SHA256SUMS` meldet von außen `OK`, der Tarball führt 261
+Einträge unter `kodimans-panel-0.3.4/`. Der CI-Lauf zum Tag (18:04 UTC ausgelöst,
+für `main` und `v0.3.4`) ist vollständig grün — 11 von 11 Jobs: `rustfmt`,
+`clippy`, `msrv`, `secret scan (gitleaks)`, `Security audit`, `cargo audit`,
+`test`, `deb package + smoke test`, `upgrade + purge`, `signed apt repository`,
+`source tarball`. Die Prüfungen aus Abschnitt 2 sind für 0.3.4 damit in der CI
+belegt; auf der Workstation liefen sie nicht (deren Linux-Zweige sind dort
+ohnehin wegkonfiguriert, siehe unten).
+Vorher zuletzt veröffentlicht war `v0.3.3` (3.12.2026: die Startseite des
+APT-Repositorys entsteht beim Bauen aus `packaging/apt/index.html`, im `.deb` neu
+`/usr/share/doc/kodimans-panel/`; Release-`.deb` `7df1f39b…` gegen CI-Artefakt
+`5915c716…` — daraus folgt der 0.3.4-Schnitt), davor `v0.3.2` (reiner Test- und
+Werkzeug-Patch — der Hotlink-Test maß nach einem nginx-Reload eine Antwort, die
+noch ein alter Worker gab, und `shellcheck` 0.9 meldete `SC2015` in
+`acceptance-web.sh`; öffentliches Repository `e9110a5`), `v0.3.1` (3.12.2026,
+`ReadWritePaths` der Unit kannte `/etc/ssh` nicht, jedes Speichern auf
+`/security/ssh` antwortete `422`; davor `0.3.0` vom selben Tag) und `v0.1.15`
+(1. Dezember 2026); die Tags `v0.2.1` (`fe18d9f`) und `v0.2.2` (`cb0812f`) liegen
+im öffentlichen Repository ohne eigene Release-Seite.
 Öffentlich wird ein Einzel-Commit des jeweiligen Stands im Repository
-`Kodiman1402/kodimans-panel`, getaggt als `v0.3.3` — für 0.3.3 der Commit
-`a55323d` (Autor, Committer und Tagger geprüft: `Kodiman Himself
+`Kodiman1402/kodimans-panel`, getaggt als `v0.3.4` — für 0.3.4 der Commit
+`c609c1b` (Autor, Committer und Tagger geprüft: `Kodiman Himself
 <Kodiman1402@users.noreply.github.com>`; ein Klon unter dem Tag trägt 226
 Dateien, ohne `AGENTS.md` und ohne `docs/WORKLOG.md`). Commit und Tag brauchen
 **kein** `gh`, nur die Git-Credentials; `gh` ist erst für die Notizen, die Assets
-von Hand und das Veröffentlichen des Drafts nötig. Entwicklungshistorie und
-Betriebstagebuch bleiben im internen Repository. Auf `main` liegt über dem Tag
-ein reiner Doku-Commit (`3d8628b`), der genau diesen Absatz im ausgelieferten
-Baum korrigiert — der Tag bleibt auf `a55323d`, damit Tag und Tarball
-unverändert bleiben.
+und das Veröffentlichen des Drafts nötig — und seit 0.3.4 auch, um das
+CI-Artefakt des Tags zu holen (`gh run download <id> -n kodimans-panel-deb`), das
+an die Stelle von `build-deb.sh` tritt. Entwicklungshistorie und Betriebstagebuch
+bleiben im internen Repository. Doku-Commits auf dem öffentlichen `main` über dem
+Tag (bei 0.3.3 `3d8628b`) korrigieren nur den ausgelieferten Text; der Tag selbst
+bleibt stehen, damit Tag und Tarball unverändert bleiben.
 Das `.deb` liegt im
 signierten APT-Repository
 (`https://kodiman1402.github.io/kodimans-panel-apt`, Fingerprint
@@ -262,14 +262,24 @@ dort `signed-by=` auf die importierte Datei zeigt und apt `NO_PUBKEY` meldet.
 Pro Release:
 
 ```bash
-./packaging/build-deb.sh
+# 1. Tag pushen. Die CI baut das .deb im Job `deb package + smoke test`;
+#    dieses Artefakt ist das Paket, das ausgeliefert wird.
+gh run download <run-id> -n kodimans-panel-deb -D /tmp/deb
+cp /tmp/deb/kodimans-panel_<version>_amd64.deb dist/
+# 2. Repository bauen und signieren — auf der Maschine mit dem Archivschlüssel.
 ./packaging/apt/build-repo-test.sh          # Metadaten, ohne apt und ohne gpg
-APT_GPG_HOME=/root/.gnupg/panel-archive \
+APT_GPG_HOME=~/.gnupg/kodimans-panel-archive \
 APT_GPG_KEY=<fingerprint> \
-APT_GPG_PASSPHRASE_FILE=/root/.panel-archive.pass \
-  ./packaging/apt/build-repo.sh --export-key
-./packaging/apt/selftest.sh --deb dist/kodimans-panel_*.deb
+APT_GPG_PASSPHRASE_FILE=~/.panel-archive.pass \
+  ./packaging/apt/build-repo.sh --export-key --deb dist/kodimans-panel_<version>_amd64.deb
+# 3. Signatur inhaltlich prüfen — braucht apt, also auf der Test-VM.
+./packaging/apt/selftest.sh --deb dist/kodimans-panel_<version>_amd64.deb
 ```
+
+`build-deb.sh` läuft nur noch, wenn bewusst lokal gebaut wird (Test-VM,
+Fehlersuche) — was veröffentlicht wird, kommt aus der CI und hat dort den
+Smoke-Test bestanden. Bis 0.3.3 war die Reihenfolge umgekehrt (erst Paket, dann
+Tag), und genau daran hing der Fehler im 0.3.3-Paket.
 
 Die Pfade im Block gehören zur Release-Maschine, also zu dem Rechner, auf dem der
 Archivschlüssel liegt — hier der Mac (`~/.gnupg/kodimans-panel-archive`,

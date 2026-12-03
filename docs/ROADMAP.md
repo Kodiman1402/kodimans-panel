@@ -15,10 +15,12 @@ Reste, die ohne Architekturbruch gingen (Punkte 32–34: Rate-Limits je Site,
 SQL-Konsole nur lesend, Pfadregeln im Reverse-Proxy). Welle 8 (35–38) schließt
 Sicherheit und Betrieb, Welle 9 (39–43) den zweiten Docker-Abgleich, Welle 10
 (47–51) den Betriebs-Zuschnitt aus Verlauf, Schutz und SSH.
-Der Stand liegt als **0.3.2** vor (3.12.2026): Wellen 7 bis 10 in einem Schnitt,
-dazu der Patch am SSH-Speichern (`/etc/ssh` fehlte in `ReadWritePaths`) und der
+Der Stand liegt als **0.3.4** vor (3.12.2026): Wellen 7 bis 10 in einem Schnitt,
+dazu der Patch am SSH-Speichern (`/etc/ssh` fehlte in `ReadWritePaths`), der
 CI-Nachlauf für den öffentlichen 0.3.1-Stand (Hotlink-Test gegen den Reload
-gehärtet, `SC2015` in `acceptance-web.sh`).
+gehärtet, `SC2015` in `acceptance-web.sh`), die Startseite des APT-Repositorys
+aus einer Vorlage und der Nachschnitt, mit dem das `.deb` wieder seine eigene
+Version mitbringt.
 Davor **0.2.7**, die erste Version mit derselben Nummer in `Cargo.toml` und im
 Paket (bis 0.2.6 liefen Paketnummer und `panelctl --version` auseinander), also
 0.2.2 plus Paket-Updates, `panelctl` für Updates/Dienste/Container und Welle 5.
