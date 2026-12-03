@@ -2026,7 +2026,17 @@ lassen, ein manipuliertes `Packages.gz` muss am Hash scheitern und eine Signatur
 mit fremdem Schlüssel an `signed-by` — der letzte Punkt ist der, der beweist,
 dass apt die Signatur überhaupt prüft. Signiert wird dabei mit einem
 Wegwerf-Schlüssel im temporären Home; in CI läuft derselbe Test zweimal (mit
-Dummy-Paketen und mit dem echten `.deb`). `build-repo-test.sh` deckt ohne apt
+Dummy-Paketen und mit dem echten `.deb`).
+
+Das alles sieht den lokalen Baum. Was der Webserver ausliefert, prüft
+`verify-published.sh` — dieselbe Kette über HTTP und ohne apt: `InRelease` mit
+`gpgv` gegen den Schlüssel, den die Seite selbst ausliefert (dearmoriert, nicht
+importiert, damit keine Selbstsignatur mitentscheidet), der Fingerprint der
+Startseite gegen `VALIDSIG`, `Packages(.gz)` gegen die `SHA256`-Zeilen in
+`InRelease`, der Indexeintrag der gefragten Version und Größe/SHA256 der
+Pool-Datei. Es läuft damit auch dort, wo es kein apt gibt (Workstation), und
+`--version` ist Pflicht, weil ein zwischengespeicherter alter Index sonst
+bestehen würde. `build-repo-test.sh` deckt ohne apt
 und ohne `gpg` die Metadaten ab: Pool-Präfix, `all` in jedem Arch-Index,
 Aufräumen eines Index ohne Pakete, `--fresh`, Dateinamen mit Leerzeichen und
 abgelehnte Eingaben. Der CI-Job prüft außerdem `new-key.sh` (sign-only, kein

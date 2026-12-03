@@ -13,7 +13,12 @@ ausgelieferte `kodimans-panel-archive.asc`, `.deb` mit 10.401.650 Bytes,
 Bytes). **Erstmals ist das `.deb` am Release das CI-Artefakt des Tags** (Job `deb
 package + smoke test`) und damit byte-identisch mit dem im APT-Pool liegenden;
 `shasum -a 256 -c SHA256SUMS` meldet von außen `OK`, der Tarball führt 261
-Einträge unter `kodimans-panel-0.3.4/`. Der CI-Lauf zum Tag (18:04 UTC ausgelöst,
+Einträge unter `kodimans-panel-0.3.4/`. Die veröffentlichte URL prüft seither
+`packaging/apt/verify-published.sh` (neu in 0.3.4, siehe Abschnitt 3b):
+`--version 0.3.4 --deb …` meldet `OK: published APT repository verified`, also
+Signatur gegen den ausgelieferten Schlüssel, Fingerprint der Startseite,
+`Packages(.gz)` gegen `InRelease`, Indexeintrag, Pool-Größe und SHA256 sowie
+Byte-Gleichheit mit dem gebauten `.deb`. Der CI-Lauf zum Tag (18:04 UTC ausgelöst,
 für `main` und `v0.3.4`) ist vollständig grün — 11 von 11 Jobs: `rustfmt`,
 `clippy`, `msrv`, `secret scan (gitleaks)`, `Security audit`, `cargo audit`,
 `test`, `deb package + smoke test`, `upgrade + purge`, `signed apt repository`,
@@ -41,8 +46,8 @@ und das Veröffentlichen des Drafts nötig — und seit 0.3.4 auch, um das
 CI-Artefakt des Tags zu holen (`gh run download <id> -n kodimans-panel-deb`), das
 an die Stelle von `build-deb.sh` tritt. Entwicklungshistorie und Betriebstagebuch
 bleiben im internen Repository. Doku-Commits auf dem öffentlichen `main` über dem
-Tag (bei 0.3.3 `3d8628b`) korrigieren nur den ausgelieferten Text; der Tag selbst
-bleibt stehen, damit Tag und Tarball unverändert bleiben.
+Tag (bei 0.3.3 `3d8628b`, bei 0.3.4 `878c601`) korrigieren nur den ausgelieferten
+Text; der Tag selbst bleibt stehen, damit Tag und Tarball unverändert bleiben.
 Das `.deb` liegt im
 signierten APT-Repository
 (`https://kodiman1402.github.io/kodimans-panel-apt`, Fingerprint
@@ -274,6 +279,11 @@ APT_GPG_PASSPHRASE_FILE=~/.panel-archive.pass \
   ./packaging/apt/build-repo.sh --export-key --deb dist/kodimans-panel_<version>_amd64.deb
 # 3. Signatur inhaltlich prüfen — braucht apt, also auf der Test-VM.
 ./packaging/apt/selftest.sh --deb dist/kodimans-panel_<version>_amd64.deb
+# 4. Veröffentlichen (Abschnitt „GitHub Pages als Ablage“), dann die echte URL
+#    prüfen — ohne apt, also hier auf der Release-Maschine.
+./packaging/apt/verify-published.sh \
+  --url https://kodiman1402.github.io/kodimans-panel-apt \
+  --version <version> --deb dist/kodimans-panel_<version>_amd64.deb
 ```
 
 `build-deb.sh` läuft nur noch, wenn bewusst lokal gebaut wird (Test-VM,
@@ -284,8 +294,11 @@ Tag), und genau daran hing der Fehler im 0.3.3-Paket.
 Die Pfade im Block gehören zur Release-Maschine, also zu dem Rechner, auf dem der
 Archivschlüssel liegt — hier der Mac (`~/.gnupg/kodimans-panel-archive`,
 `~/.panel-archive.pass`). Auf der Test-VM existiert beides nicht: sie ist für
-`selftest.sh` zuständig (braucht `apt-get`, verträgt kein `sudo`), das Signieren
-bleibt auf der Maschine mit dem Schlüssel, das `.deb` wandert per `scp` dorthin.
+Schritt 3 zuständig (`selftest.sh` braucht `apt-get`, verträgt kein `sudo`), das
+Signieren bleibt auf der Maschine mit dem Schlüssel, das `.deb` wandert per
+`scp` dorthin. Schritt 4 läuft umgekehrt nur auf der Release-Maschine: die VM
+hat zwar apt, aber `verify-published.sh` braucht es nicht — und der Mac hat den
+Schlüssel, gegen den geprüft wird.
 
 `build-repo.sh` kopiert jedes übergebene `.deb` in `pool/main/<prefix>/<name>/`
 (`lib*` → vier Zeichen, sonst der erste Buchstabe, wie Debian), indiziert den
@@ -301,6 +314,23 @@ Signatur soll den Stand zertifizieren.
 unsandbaren Download (`_apt` darf das temporäre Verzeichnis nicht lesen), und
 der Test wertet jede Warnung als Fehler.
 
+Nach dem Hochladen prüft `verify-published.sh` die **veröffentlichte** URL:
+
+```bash
+./packaging/apt/verify-published.sh \
+  --url https://kodiman1402.github.io/kodimans-panel-apt \
+  --version <version> --deb dist/kodimans-panel_<version>_amd64.deb
+```
+
+Es braucht kein apt und kein `sudo` (curl, `gpgv`, gzip) und ist damit der
+einzige Test, der auf der Release-Maschine selbst läuft: `InRelease` gegen den
+Schlüssel, den die Seite ausliefert, der Fingerprint der Startseite gegen die
+Signatur, `Packages(.gz)` gegen die Hashes in `InRelease`, der Indexeintrag der
+Version, Größe und SHA256 der Pool-Datei — und mit `--deb` der Byte-Vergleich
+mit dem gebauten Paket. `selftest.sh` kann das nicht leisten: es baut das Repo
+selbst und zeigt apt per `file://` darauf, sieht also nie, was der Webserver
+ausliefert. Die fehlende `index.html` in 0.3.3 war genau so ein Fall.
+
 Veröffentlichen heißt: den Inhalt von `dist/apt/` so ausliefern, dass
 `https://<domain>/dists/stable/InRelease` erreichbar ist (Webserver, Bucket/CDN,
 rsync — egal). Aktuell liegt er unter
@@ -310,8 +340,9 @@ rsync — egal). Aktuell liegt er unter
 baut das Repo mit einem Wegwerf-Schlüssel nach, prüft mit einem isolierten
 `apt-get update`, dass die übergebenen Versionen auflösbar sind, und verlangt,
 dass ein manipuliertes `Packages.gz` und eine Signatur mit fremdem Schlüssel
-abgelehnt werden. Das ist der einzige Test, der die Signatur *inhaltlich* prüft, statt nur
-ihre Existenz.
+abgelehnt werden. Das ist der einzige Test, der die Signatur *inhaltlich* prüft,
+bevor sie veröffentlicht ist — `verify-published.sh` tut dasselbe danach, mit
+dem echten Schlüssel und über HTTP.
 
 Danach am Client einmalig:
 
@@ -328,6 +359,20 @@ Repository.
 
 Direkt nach dem Upload einmal von außen prüfen, bevor irgendjemand den
 Client-Befehl bekommt:
+
+```bash
+./packaging/apt/verify-published.sh \
+  --url https://kodiman1402.github.io/kodimans-panel-apt --version <version>
+```
+
+Das ist mehr als die zwei `curl`-Zeilen, die hier standen: es rechnet die
+Signaturkette nach (siehe oben) und bricht mit `FAILED:` und der Abweichung ab,
+statt dass man Beträge von Hand vergleicht. Zwei Dinge bleiben Handarbeit, weil
+kein Skript sie sieht: die Pages-URL antwortet erst, wenn der Build durch ist
+(`gh api repos/<owner>/kodimans-panel-apt/pages/builds/latest --jq .status` muss
+`built` sagen, vorher liefert die Wurzel noch den alten Stand), und `curl` auf
+`dists/stable/InRelease` zeigt mit `head -3`, ob überhaupt eine signierte Datei
+zurückkommt:
 
 ```bash
 curl -fsSI https://kodiman1402.github.io/kodimans-panel-apt/dists/stable/InRelease | head -1   # HTTP/2 200
@@ -513,7 +558,8 @@ einen anderen Hash in der neu signierten `InRelease`.
       gibt).
 * [x] APT-Repository unter der festen Host-Adresse veröffentlichen
       (Abschnitt 3b): `new-key.sh` einmalig, `build-repo.sh --export-key` je
-      Release, `selftest.sh --deb …` vor dem Upload. Vorher die fehlende
+      Release, `selftest.sh --deb …` vor dem Upload und `verify-published.sh`
+      danach gegen die echte URL. Vorher die fehlende
       Passphrase auf den Archivschlüssel setzen (Abschnitt 3b). Den Fingerprint
       des Archivschlüssels in die Release-Notes schreiben
       (`84E59B6FC4ABC13A66E6877638D2F1971AF657DF`) — Clients können ihn sonst

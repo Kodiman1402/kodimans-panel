@@ -6,6 +6,19 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 
 ## [Unreleased]
 
+### Hinzugefügt
+
+* **`packaging/apt/verify-published.sh` prüft die veröffentlichte URL.** Die
+  Signaturkette lief bisher nur lokal: `selftest.sh` baut das Repository selbst
+  und zeigt apt per `file://` darauf. Was der Webserver tatsächlich ausliefert,
+  prüfte niemand — die fehlende `index.html` in 0.3.3 war genau so ein Fall.
+  Das neue Skript geht dieselbe Kette über HTTP und ohne apt: `InRelease` mit
+  `gpgv` gegen den Schlüssel, den die Seite selbst ausliefert, Fingerprint der
+  Startseite gegen die Signatur, `Packages(.gz)` gegen die `SHA256`-Zeilen in
+  `InRelease`, Indexeintrag der gefragten Version, Größe und SHA256 der
+  Pool-Datei, mit `--deb` zusätzlich der Byte-Vergleich. Es braucht kein `sudo`
+  und kein `apt-get` und läuft damit auf der Release-Maschine selbst.
+
 ## [0.3.4] - 3.12.2026
 
 ### Behoben

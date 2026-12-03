@@ -14,7 +14,8 @@ packaging/
 │   ├── build-repo.sh         # dist/*.deb -> dist/apt, signiert (InRelease)
 │   ├── index.html            # Startseite der veröffentlichten Wurzel (Vorlage)
 │   ├── build-repo-test.sh    # Randfälle: Pool-Namen, Index-Aufräumen, --fresh, Startseite
-│   └── selftest.sh           # apt-get gegen das Repo, inkl. Negativtests
+│   ├── selftest.sh           # apt-get gegen das Repo, inkl. Negativtests
+│   └── verify-published.sh   # die veröffentlichte URL prüfen, ohne apt
 ├── fixtures/                 # ZIP-Archive für den Deploy-Teil des Smoke-Tests
 ├── proxmox/                  # Test-VM auf Proxmox VE (qm + cloud-init)
 │   ├── create-vm.sh          # Cloud-Image, VM, Snippet, Start, IP
@@ -293,6 +294,37 @@ Architektur, das Aufräumen eines Index, dessen Architektur keine Pakete mehr ha
 `--fresh`, Dateinamen mit Leerzeichen und die abgelehnten Eingaben (fehlende
 Datei, kein `.deb`, leeres `dist/`). Beide Skripte laufen in CI; `selftest.sh`
 braucht `gpg`, `build-repo-test.sh` nicht.
+
+`verify-published.sh` prüft die **veröffentlichte** URL, nicht den lokalen Baum:
+
+```bash
+./packaging/apt/verify-published.sh \
+  --url https://kodiman1402.github.io/kodimans-panel-apt \
+  --version 0.3.4 --deb dist/kodimans-panel_0.3.4_amd64.deb
+```
+
+Es geht dieselbe Kette, die apt geht, nur ohne apt: `InRelease` gegen den
+Schlüssel, den die Seite selbst ausliefert (mit `gpgv`, wie apt, aus einem
+weggeworfenen Keyring — kein Import, der die Selbstsignatur des Schlüssels
+befragt); der Fingerprint auf der Startseite muss der signierende sein;
+`Packages` und `Packages.gz` müssen zu den Hashes in `InRelease` passen; der
+Index muss die gefragte Version nennen; die `.deb` im Pool muss Größe und
+SHA256 aus dem Index treffen. Mit `--deb` kommt der Byte-Vergleich gegen eine
+lokale Datei dazu.
+
+Der Grund für ein zweites Prüfskript: `selftest.sh` baut das Repository selbst
+und zeigt apt per `file://` darauf. Damit ist bewiesen, dass Metadaten und
+Signatur stimmen — nicht, was der Webserver ausliefert. Genau auf dieser Seite
+liegen die Fehler: die fehlende `index.html` (0.3.3 antwortete an der Wurzel mit
+`404`, apt merkte nichts davon), eine zwischengespeicherte alte `InRelease`,
+eine Pool-Datei, die vom Index abweicht, oder ein Schlüssel, der beim
+Veröffentlichen ersetzt wurde. Auf einem Mac ohne `apt-get` ist das der einzige
+Weg, die Kette überhaupt nachzurechnen — und `--version` ist Pflicht, weil der
+Test sonst gegen einen alten, noch zwischengespeicherten Index bestehen könnte.
+
+Den Fingerprint der Startseite liest das Skript aus dem HTML und vergleicht ihn
+mit `VALIDSIG` aus dem `gpgv`-Status. Eine ersetzte Seite oder ein ersetzter
+Schlüssel fällt damit auf, statt durchzurutschen.
 
 ## Was das Paket bewusst nicht macht
 

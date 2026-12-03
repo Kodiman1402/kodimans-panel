@@ -193,6 +193,25 @@ jobs:
         run: shellcheck packaging/apt/*.sh
       - name: build-repo.sh edge cases
         run: ./packaging/apt/build-repo-test.sh
+      # verify-published.sh talks to the live site, so it is not a CI check -
+      # but its argument handling is, because a release run must not discover a
+      # typo in the flags after the upload. No network here.
+      - name: verify-published.sh rejects missing arguments
+        run: |
+          set -euo pipefail
+          ./packaging/apt/verify-published.sh --help | grep -q -- '--version'
+          # Written as if/exit rather than `! cmd`: with `set -e` a bare `!`
+          # hides a command that succeeds when it must fail.
+          if ./packaging/apt/verify-published.sh --version 0.0.1 2>/dev/null
+          then echo 'a run without --url must fail' >&2; exit 1
+          fi
+          if ./packaging/apt/verify-published.sh --url https://example.invalid \
+            2>/dev/null
+          then echo 'a run without --version must fail' >&2; exit 1
+          fi
+          if ./packaging/apt/verify-published.sh --nope 2>/dev/null
+          then echo 'an unknown flag must fail' >&2; exit 1
+          fi
       # new-key.sh is the only thing that creates the archive key, and it runs
       # once on the release machine - so it is the script most likely to rot.
       # Checked here: the key is sign-only (no encryption subkey), the exported

@@ -665,8 +665,9 @@ gebaut) das `.deb` und fährt denselben Smoke-Test — inklusive Snapshot und
 Rollback.
 
 Das Repository selbst bauen und signieren: `new-key.sh` (einmalig, eigener
-`GNUPGHOME`), dann `build-repo.sh` je Release und `selftest.sh` vor dem
-Hochladen — Details in [`packaging/README.md`](packaging/README.md#signiertes-apt-repository)
+`GNUPGHOME`), dann `build-repo.sh` je Release, `selftest.sh` vor dem Hochladen
+und `verify-published.sh` gegen die veröffentlichte URL — Details in
+[`packaging/README.md`](packaging/README.md#signiertes-apt-repository)
 und [`docs/RELEASE.md`](docs/RELEASE.md).
 
 ## Konfiguration
