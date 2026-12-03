@@ -102,6 +102,15 @@ lässt dann `packaging/apt/selftest.sh` prüfen, dass apt es akzeptiert und eine
 Manipulation ablehnt — einmal mit Dummy-Paketen (zwei Versionen), einmal mit dem
 echten `.deb`.
 
+Scheitern dagegen *alle* Jobs nach drei Sekunden mit der Annotation „The job
+was not started because recent account payments have failed or your spending
+limit needs to be increased“, ist der Code in Ordnung: Das interne Repository
+`kodimans-panel-archive` ist privat, und dessen Actions-Minuten sind ein
+Kontingent (3.12.2026 erschöpft). Öffentliche Repositories — `kodimans-panel`
+und `kodimans-panel-apt` — verbrauchen keins; dort läuft dieselbe Pipeline
+weiter, und der Spiegel enthält denselben Baum. Vor der Fehlersuche im Code
+also erst `gh run view <id>` samt Annotation lesen.
+
 Was der Mac nicht sieht: `#[cfg(target_os = "linux")]`-Zweige werden auf macOS
 wegkonfiguriert und dort nie kompiliert. Genau so blieb `libc::tzset` in
 `panel-web` seit Welle 2 unbemerkt — die libc-Crate deklariert `tzset` nur für
