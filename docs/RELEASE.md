@@ -16,9 +16,13 @@ Unit kannte `/etc/ssh` nicht, jedes Speichern auf `/security/ssh` antwortete
 Tags `v0.2.1` (`fe18d9f`) und `v0.2.2` (`cb0812f`) liegen im öffentlichen
 Repository ohne eigene Release-Seite.
 Öffentlich wird ein Einzel-Commit des jeweiligen Stands im Repository
-`Kodiman1402/kodimans-panel`, getaggt als `v0.3.3`; **beides steht für 0.3.3
-noch aus**, weil der Schritt eine Anmeldung an `gh` braucht (Abschnitt 4). Die
-Entwicklungshistorie und das Betriebstagebuch bleiben im internen Repository.
+`Kodiman1402/kodimans-panel`, getaggt als `v0.3.3` — für 0.3.3 der Commit
+`a55323d` (Autor, Committer und Tagger geprüft: `Kodiman Himself
+<Kodiman1402@users.noreply.github.com>`; ein Klon unter dem Tag trägt 226
+Dateien, ohne `AGENTS.md` und ohne `docs/WORKLOG.md`). Commit und Tag brauchen
+**kein** `gh`, nur die Git-Credentials; `gh` ist erst für die Notizen, die Assets
+von Hand und das Veröffentlichen des Drafts nötig. Entwicklungshistorie und
+Betriebstagebuch bleiben im internen Repository.
 Das `.deb` liegt im
 signierten APT-Repository
 (`https://kodiman1402.github.io/kodimans-panel-apt`, Fingerprint
