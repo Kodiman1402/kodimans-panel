@@ -1,16 +1,25 @@
 # Release-Checkliste
 
-Stand: **0.3.1 veröffentlicht** (Tag `v0.3.1` am 3.12.2026: `ReadWritePaths` der
+Stand: **0.3.3 veröffentlicht** (3.12.2026: die Startseite des
+APT-Repositorys entsteht beim Bauen aus `packaging/apt/index.html`, statt nur im
+`gh-pages`-Branch zu liegen; im `.deb` neu ist `/usr/share/doc/kodimans-panel/`).
+Das APT-Repository führt 16 Versionen, zuletzt `0.3.3`, ausgeliefert als
+`gh-pages`-Commit `5054f5e` und von außen geprüft (Index mit 16 Paketen,
+Signatur gegen die ausgelieferte `kodimans-panel-archive.asc`, `.deb` mit
+10.400.646 Bytes). Vorher zuletzt veröffentlicht war `v0.3.2` (3.12.2026:
+reiner Test- und Werkzeug-Patch — der Hotlink-Test maß nach einem nginx-Reload
+eine Antwort, die noch ein alter Worker gab, und `shellcheck` 0.9 meldete
+`SC2015` in `acceptance-web.sh`; öffentliches Repository `e9110a5`, Release
+„Kodimans Server Panel 0.3.2"), davor `v0.3.1` (3.12.2026, `ReadWritePaths` der
 Unit kannte `/etc/ssh` nicht, jedes Speichern auf `/security/ssh` antwortete
-`422`; davor `0.3.0` vom selben Tag). Öffentliches Repository auf Commit
-`3a42804`, Release „Kodimans Server Panel 0.3.1" mit `.deb`, Quell-Tarball,
-`.sha256` und `SHA256SUMS`; das APT-Repository führt 14 Versionen, zuletzt
-`0.3.1`. Vorher zuletzt veröffentlicht war `v0.1.15` (1. Dezember 2026); die
+`422`; davor `0.3.0` vom selben Tag) und `v0.1.15` (1. Dezember 2026); die
 Tags `v0.2.1` (`fe18d9f`) und `v0.2.2` (`cb0812f`) liegen im öffentlichen
 Repository ohne eigene Release-Seite.
 Öffentlich wird ein Einzel-Commit des jeweiligen Stands im Repository
-`Kodiman1402/kodimans-panel`, getaggt als `v0.3.1`; die Entwicklungshistorie und
-das Betriebstagebuch bleiben im internen Repository. Das `.deb` liegt im
+`Kodiman1402/kodimans-panel`, getaggt als `v0.3.3`; **beides steht für 0.3.3
+noch aus**, weil der Schritt eine Anmeldung an `gh` braucht (Abschnitt 4). Die
+Entwicklungshistorie und das Betriebstagebuch bleiben im internen Repository.
+Das `.deb` liegt im
 signierten APT-Repository
 (`https://kodiman1402.github.io/kodimans-panel-apt`, Fingerprint
 `84E59B6FC4ABC13A66E6877638D2F1971AF657DF`), das Quell-Tarball samt SHA-256 an
@@ -238,6 +247,12 @@ APT_GPG_PASSPHRASE_FILE=/root/.panel-archive.pass \
 ./packaging/apt/selftest.sh --deb dist/kodimans-panel_*.deb
 ```
 
+Die Pfade im Block gehören zur Release-Maschine, also zu dem Rechner, auf dem der
+Archivschlüssel liegt — hier der Mac (`~/.gnupg/kodimans-panel-archive`,
+`~/.panel-archive.pass`). Auf der Test-VM existiert beides nicht: sie ist für
+`selftest.sh` zuständig (braucht `apt-get`, verträgt kein `sudo`), das Signieren
+bleibt auf der Maschine mit dem Schlüssel, das `.deb` wandert per `scp` dorthin.
+
 `build-repo.sh` kopiert jedes übergebene `.deb` in `pool/main/<prefix>/<name>/`
 (`lib*` → vier Zeichen, sonst der erste Buchstabe, wie Debian), indiziert den
 **ganzen** Pool mit `--multiversion` — alte Versionen bleiben drin, damit ein
@@ -309,6 +324,20 @@ git push -f https://github.com/Kodiman1402/kodimans-panel-apt.git gh-pages
 cd - && rm -rf /tmp/apt-pages
 ```
 
+**Die `index.html` kommt aus der Vorlage.** `build-repo.sh` kopiert
+`packaging/apt/index.html` als `dist/apt/index.html` in den Baum, der `cp -R`
+oben nimmt sie also mit. Fingerprint, Adresse oder Installationszeilen ändert
+man in der Vorlage — nicht im Branch — und prüft danach die veröffentlichte
+Seite (`curl -fsS https://<repo-host>/apt/ | grep Fingerprint`). Fehlt die
+Vorlage, bricht der Build mit `missing template: <pfad>` ab, statt einen Baum
+ohne Wurzel zu veröffentlichen.
+
+Bis 0.3.2 war das anders: die Datei lag nur im `gh-pages`-Branch, `dist/apt/`
+enthielt sie nicht, und der Neuaufbau oben ersetzte den Baum komplett. Danach
+antwortete die Wurzel mit `404`, während `dists/…` und die `.deb` erreichbar
+blieben. Zurück kam sie per API aus dem vorherigen Stand, und Pages brauchte
+danach zwei Anstöße (`POST /pages/builds` oder ein leerer Commit) statt einem.
+
 Der Force-Push ist Absicht: jeder Release-Stand ist ein einzelner Commit ohne
 Vorgeschichte, sonst summieren sich die ~27 MB pro Release in der Historie.
 Danach wie oben prüfen; der erste Build braucht bei Pages meist eine Minute.
@@ -318,8 +347,10 @@ Wer keine öffentliche Ablage betreiben will, liefert denselben Baum per
 
 Der Branch braucht eine `index.html`: mit `.nojekyll` generiert Pages keine
 Verzeichnisliste, die Wurzel der Pages-URL antwortet sonst mit `404`, während
-`dists/…` und die `.deb` längst erreichbar sind. Die Release-Seite mit den
-`.deb` als Assets gehört ins selbe öffentliche Repository: erst als **Draft**
+`dists/…` und die `.deb` längst erreichbar sind. Die Datei kommt aus
+`packaging/apt/index.html` (siehe oben) — von Hand nachzulegen ist nichts. Die
+Release-Seite mit den `.deb` als Assets gehört ins selbe öffentliche Repository:
+erst als **Draft**
 anlegen, dann Assets hochladen, dann `draft: false` — und `tag_name` in jedem
 `PATCH` mitsetzen, sonst verliert der Eintrag seine Tag-Bindung und heißt
 `untagged-…`. Nach einem Force-Push auf `gh-pages` den Release-Tag nachziehen

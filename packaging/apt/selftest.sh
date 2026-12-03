@@ -156,11 +156,15 @@ key_file="$tmp/repo/kodimans-panel-archive.asc"
 [ -s "$tmp/repo/dists/stable/Release.gpg" ] || fail "no Release.gpg"
 packages_gz="$tmp/repo/dists/stable/main/binary-$arch/Packages.gz"
 [ -s "$packages_gz" ] || fail "no Packages.gz for $arch"
+# `gh-pages` runs with `.nojekyll`, so nothing generates a directory listing:
+# without this file the root of the published URL answers 404 while apt keeps
+# working, which no apt-side check would ever notice.
+[ -s "$tmp/repo/index.html" ] || fail "no index.html at the repository root"
 # The tree is served by a webserver running as another user. A caller with a
 # strict umask would otherwise publish 0600 files: the signature verifies here
 # and every client sees a 403 that apt reports as a connection failure.
 for f in "$tmp/repo/dists/stable/InRelease" "$tmp/repo/dists/stable/Release" \
-  "$tmp/repo/dists/stable/Release.gpg" "$packages_gz"; do
+  "$tmp/repo/dists/stable/Release.gpg" "$packages_gz" "$tmp/repo/index.html"; do
   [ "$(stat -c '%a' "$f")" = 644 ] || fail "$f is not world-readable; a webserver cannot serve it"
 done
 grep -q "main/binary-$arch/Packages.gz" "$tmp/repo/dists/stable/Release" ||
@@ -255,6 +259,15 @@ while IFS= read -r deb; do
     # empty authority of a URL (`file:///tmp/...`).
     *"file:$tmp/repo/pool/"*) ;;
     *)
+      # `apt-get download` skips a package whose file already sits in the
+      # current directory: rc=0 and no URI at all, which the message below
+      # would report as "outside the pool" while the pool is perfectly fine.
+      if [ -z "$uris" ]; then
+        for f in "$PWD/$name"_*.deb; do
+          [ -f "$f" ] || continue
+          fail "apt printed no URI for $name=$version, but $f exists: apt-get download skips a package file that is already in the working directory. Run the test from another directory or pass a path outside it"
+        done
+      fi
       printf '%s\n' "$uris" >&2
       fail "apt resolved $name=$version outside the pool"
       ;;

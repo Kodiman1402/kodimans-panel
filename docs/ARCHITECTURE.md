@@ -2012,7 +2012,12 @@ Repository zu veröffentlichen, dem niemand vertrauen kann. Der private
 Schlüssel lebt in einem eigenen `GNUPGHOME` (`new-key.sh`, `0700`, sign-only),
 der öffentliche Teil wird als `kodimans-panel-archive.asc` daneben ausgeliefert
 und am Client über `signed-by=` gebunden — kein `apt-key`, kein
-`[trusted=yes]`.
+`[trusted=yes]`. Daneben schreibt der Lauf `index.html`, die Startseite der
+veröffentlichten Wurzel, aus der Vorlage `packaging/apt/index.html`: mit
+`.nojekyll` erzeugt GitHub Pages keine Verzeichnisliste, ohne diese Datei
+antwortet die Wurzel der Repository-URL mit `404`, während `dists/…` und die
+`.deb` erreichbar bleiben — apt merkt davon nichts, weil es nur unterhalb von
+`dists/` lädt.
 
 `selftest.sh` prüft das Ergebnis mit apt selbst, unprivilegiert und mit eigenem
 `Dir`/`Dir::State`/`Dir::Etc::trusted*` (die Systemlisten bleiben unberührt):

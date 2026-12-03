@@ -12,7 +12,8 @@
 #   ├── dists/stable/Release, InRelease, Release.gpg
 #   ├── dists/stable/main/binary-<arch>/Packages(.gz)
 #   ├── pool/main/<prefix>/<package>/<file>.deb
-#   └── kodimans-panel-archive.asc        # public key, served next to dists/
+#   ├── kodimans-panel-archive.asc        # public key, served next to dists/
+#   └── index.html                        # landing page for the published root
 #
 # A signature is not optional: an unsigned repository is worth nothing, because
 # anybody who can answer the HTTP request can also replace the package. The
@@ -32,10 +33,17 @@ export TZ=UTC
 umask 022
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
+# Where this script lives: the published files it ships next to the repository
+# (the `index.html` template) sit there, so a copy of this script outside the
+# tree still finds them.
+self_dir=$(cd "$(dirname "$0")" && pwd)
 cd "$root"
 
 usage() {
-  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+  # Everything after the shebang up to the first code line - the header grows
+  # with the script, and a fixed line range silently cuts the help text. Two
+  # `sed` passes because a `{ … }` group on one line is GNU-only.
+  sed -n '2,/^set /p' "$0" | sed -e '/^set /d' -e 's/^# \{0,1\}//'
 }
 
 out="$root/dist/apt"
@@ -307,6 +315,21 @@ if [ "$export_key" -eq 1 ]; then
   chmod 0644 "$out/kodimans-panel-archive.asc"
   echo "    $out/kodimans-panel-archive.asc"
 fi
+
+# --- landing page ----------------------------------------------------------
+# `gh-pages` has no directory listing (`.nojekyll`), so without an `index.html`
+# the root of the published URL answers 404 while `dists/…` and the packages
+# keep working - and apt never notices, because it fetches below `dists/`.
+# The file used to live only in the published branch, which every rebuild
+# replaces; the template next to this script is copied in instead.
+landing="$self_dir/index.html"
+if [ ! -f "$landing" ]; then
+  echo "missing template: $landing (the published root needs an index.html)" >&2
+  exit 1
+fi
+echo "==> writing the landing page"
+install -m 0644 "$landing" "$out/index.html"
+echo "    $out/index.html"
 
 # --- permissions -----------------------------------------------------------
 # Files written earlier in this run may predate the umask above (an incremental

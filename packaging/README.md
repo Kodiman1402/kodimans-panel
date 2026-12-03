@@ -12,7 +12,8 @@ packaging/
 ├── apt/                      # signiertes APT-Repository
 │   ├── new-key.sh            # Release-Schlüssel erzeugen (einmal, mit Backup)
 │   ├── build-repo.sh         # dist/*.deb -> dist/apt, signiert (InRelease)
-│   ├── build-repo-test.sh    # Randfälle: Pool-Namen, Index-Aufräumen, --fresh
+│   ├── index.html            # Startseite der veröffentlichten Wurzel (Vorlage)
+│   ├── build-repo-test.sh    # Randfälle: Pool-Namen, Index-Aufräumen, --fresh, Startseite
 │   └── selftest.sh           # apt-get gegen das Repo, inkl. Negativtests
 ├── fixtures/                 # ZIP-Archive für den Deploy-Teil des Smoke-Tests
 ├── proxmox/                  # Test-VM auf Proxmox VE (qm + cloud-init)
@@ -212,7 +213,11 @@ also genau das, was `deb https://…/apt stable main` erwartet. Es ist kein
 `gzip -9n` komprimiert sie reproduzierbar, ein paar Zeilen `bash` schreiben
 `Release`, und `gpg` signiert. Ältere Versionen bleiben im Pool und im Index
 (`--multiversion`), damit ein Rollback per `apt-get install
-kodimans-panel=<ältere Version>` funktioniert.
+kodimans-panel=<ältere Version>` funktioniert. Dazu kopiert der Lauf
+`packaging/apt/index.html` als Startseite in die Wurzel des Baums (`0644`);
+fehlt die Vorlage, bricht er ab. Ohne diese Datei antwortet die Wurzel der
+veröffentlichten URL mit `404` — `.nojekyll` verhindert jede Verzeichnisliste,
+und apt merkt von der fehlenden Wurzel nichts, weil es nur unter `dists/` lädt.
 
 Warum die Signatur nicht optional ist: `apt-get install` lädt das `.deb` über
 dieselbe ungesicherte Verbindung wie die Metadaten. Ohne `InRelease` prüft apt

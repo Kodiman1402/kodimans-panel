@@ -832,9 +832,10 @@ Die Feature-Entwicklung läuft in Wellen. Was in welcher Welle steckt und **was
 bewusst nicht gebaut wird**, steht mit Begründung in
 [`docs/ROADMAP.md`](docs/ROADMAP.md) — Wellen 1 bis 10 sind umgesetzt, aus Welle 9
 fehlen nur die bewusst zurückgestellten Punkte 44, 45 und 52. Der Nachzügler 38
-aus Welle 8 ist mit Welle 10 fertig geworden. Der aktuelle Stand ist **0.3.1** —
-Welle 7 bis 10 in einem Schnitt, dazu der Patch am SSH-Speichern (Was sich
-geändert hat, steht in
+aus Welle 8 ist mit Welle 10 fertig geworden. Der aktuelle Stand ist **0.3.3** —
+Welle 7 bis 10 in einem Schnitt, dazu der Patch am SSH-Speichern, der
+CI-Nachlauf und die Startseite des APT-Repositorys, die jetzt beim Bauen aus
+einer Vorlage entsteht (Was sich geändert hat, steht in
 [`CHANGELOG.md`](CHANGELOG.md)):
 
 | Welle | Inhalt | Stand |

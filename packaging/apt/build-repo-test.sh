@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Edge cases of build-repo.sh that selftest.sh never reaches: pool naming,
-# stale indices, --fresh, unusual file names, rejected inputs.
+# stale indices, --fresh, the landing page, unusual file names, rejected
+# inputs.
 #
 #   ./packaging/apt/build-repo-test.sh
 #
@@ -163,6 +164,7 @@ rc=0
 check "--fresh exits 0" test "$rc" -eq 0
 check "--fresh removes the exported key file too" \
   test ! -f "$w/r3/kodimans-panel-archive.asc"
+check "--fresh republishes the landing page" test -s "$w/r3/index.html"
 check "--fresh rebuilds from a single package" \
   test "$(find "$w/r3/pool" -name '*.deb' | wc -l | tr -d ' ')" -eq 1
 rc=0
@@ -186,6 +188,33 @@ check "--suite/--component build exits 0" test "$rc" -eq 0
 check "--suite/--component change the tree" \
   test -s "$w/r6/dists/testing/extra/binary-all/Packages.gz"
 check "the client hint repeats suite and component" grep -q 'apt testing extra' "$w/out"
+
+printf '==> the landing page\n'
+# The published root is a plain `index.html`: `gh-pages` runs with `.nojekyll`,
+# so nothing generates a directory listing, and the page used to exist only in
+# the published branch - every rebuild replaced the tree and lost it.
+check "the published root gets an index.html" test -s "$w/r2/index.html"
+check "the landing page is world-readable" \
+  test -n "$(find "$w/r2/index.html" -maxdepth 0 -perm -644)"
+check "the landing page carries no JavaScript" \
+  test -z "$(grep -i '<script' "$w/r2/index.html" || true)"
+# It sits outside dists/: Release hashes the index, and apt must not fetch a
+# document it never asked for.
+check "the landing page stays out of Release" \
+  test -z "$(grep 'index\.html' "$w/r2/dists/stable/Release" || true)"
+# The template is looked up next to the script, not under the source root: a
+# copy of build-repo.sh elsewhere still publishes the page, and a tree without
+# the template fails loudly instead of shipping a 404 root.
+cp "$w/libfoo_1.1.0_all.deb" "$w/iso/dist/"
+rc=0
+"$w/iso/packaging/apt/build-repo.sh" --out "$w/r8" --unsigned >"$w/out" 2>&1 || rc=$?
+check "a missing landing-page template exits 1" test "$rc" -eq 1
+check "the missing template is named" grep -q 'missing template' "$w/out"
+cp "$root/packaging/apt/index.html" "$w/iso/packaging/apt/"
+rc=0
+"$w/iso/packaging/apt/build-repo.sh" --out "$w/r8" --unsigned >"$w/out" 2>&1 || rc=$?
+check "a script outside the tree finds its template" test "$rc" -eq 0
+check "an outside tree publishes the page" test -s "$w/r8/index.html"
 
 printf '==> permissions\n'
 # The tree is served by a webserver as another user. An operator with a strict

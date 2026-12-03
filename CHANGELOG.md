@@ -6,6 +6,46 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 
 ## [Unreleased]
 
+## [0.3.3] - 3.12.2026
+
+### Behoben
+
+* **Die Startseite des APT-Repositorys entsteht jetzt beim Bauen.** `dist/apt/`
+  enthielt keine `index.html` — sie lag nur im `gh-pages`-Branch, den jeder
+  Neuaufbau komplett ersetzt. Danach antwortete die Wurzel der Pages-URL mit
+  `404`, während `dists/…` und die `.deb` erreichbar blieben; apt merkt davon
+  nichts, weil es nur unterhalb von `dists/` lädt. Beim Schnitt von 0.3.2 kam
+  die Datei deshalb per API aus dem alten Stand zurück. Jetzt ist
+  `packaging/apt/index.html` die Vorlage: `build-repo.sh` kopiert sie als
+  `0644` nach `<out>/index.html` und bricht mit „missing template“ samt Pfad ab,
+  wenn sie fehlt — gesucht wird neben dem Skript, damit eine Kopie außerhalb
+  des Baums ihre Vorlage ebenfalls findet. `selftest.sh` prüft, dass die Datei
+  im gebauten Repository liegt und weltlesbar ist, `build-repo-test.sh` prüft
+  zusätzlich `--fresh`, dass die Seite außerhalb von `dists/` bleibt (also
+  nicht in `Release` steht) und dass sie kein `<script>` enthält.
+
+### Geändert
+
+* **`build-repo.sh --help` druckt den Kopf jetzt vollständig.** Der Hilfetext
+  kam aus einem festen Zeilenbereich (`sed -n '2,20p'`); die Layout-Liste wuchs
+  um die `index.html` und wäre abgeschnitten worden. Jetzt läuft der Kopf bis
+  zur ersten Codezeile (`sed -n '2,/^set /p'`), ein zweiter Durchlauf filtert
+  sie heraus — eine `{ … }`-Gruppe in einer Zeile versteht BSD-`sed` nicht.
+* **`packaging/apt/selftest.sh` erklärt jetzt den stillen Leerfall.** Liegt die
+  `.deb` im Arbeitsverzeichnis, in dem der Test läuft, überspringt
+  `apt-get download --print-uris` sie als „schon vorhanden": Rückgabewert `0`,
+  **keine** URI — und der Test meldete „apt resolved … outside the pool",
+  obwohl der Pool in Ordnung war. Beim Schnitt von 0.3.2 hat genau das eine
+  Fehlersuche ausgelöst; die Meldung nennt jetzt die gefundene Datei und den
+  Ausweg (anderes Verzeichnis oder Pfad außerhalb). Fachlich unverändert, der
+  grüne Lauf bleibt grün.
+
+Im `.deb` ändert sich nur `/usr/share/doc/kodimans-panel/`: `README.md`,
+`CHANGELOG.md` und `docs/ARCHITECTURE.md` sind neu, die Binaries unterscheiden
+sich allein in der eingebauten Versionsnummer. Units, Konfiguration und die
+Skripte in `packaging/` liegen unverändert bei; die Startseiten-Vorlage und die
+Repository-Werkzeuge sind nicht Teil des Pakets.
+
 ## [0.3.2] - 3.12.2026
 
 ### Behoben
@@ -1984,7 +2024,8 @@ Erster Stand, der als Paket auf Ubuntu 24.04 installierbar ist.
 <!-- Vergleichslinks: nur für Versionen, die im öffentlichen Repository einen
      Tag haben. 0.1.0/0.1.1 liegen als .deb im APT-Repository, aber ohne Tag;
      0.1.3 bis 0.1.7 und 0.1.10 bis 0.1.12 waren interne Stände. -->
-[Unreleased]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.2.7...v0.3.0
