@@ -6,6 +6,33 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 
 ## [Unreleased]
 
+## [0.3.4] - 3.12.2026
+
+### Behoben
+
+* **Das `.deb` nennt in seiner eigenen Doku wieder seine Version.** Das
+  veröffentlichte 0.3.3-Paket trug unter
+  `/usr/share/doc/kodimans-panel/README.md` noch den Satz „Der aktuelle Stand
+  ist **0.3.2**“: gebaut wurde es auf der Test-VM, bevor der Doku-Nachzug
+  committet war. `CHANGELOG.md`, `control` und die Binaries meldeten 0.3.3 —
+  falsch war nur die mitgelieferte README. 0.3.4 ist derselbe Code mit
+  nachgezogenen Dokumenten; die Binaries unterscheiden sich allein in der
+  eingebauten Versionsnummer.
+
+### Geändert
+
+* **Release-Assets kommen aus dem CI-Artefakt des Tags.** Bisher entstand das
+  `.deb` für Release-Seite und APT-Pool vor dem Tag, also aus einem Baum,
+  der noch nicht den letzten Dokumentstand trug — bei 0.3.3 `7df1f39b…` gegen
+  CI-Artefakt `5915c716…`, bei 0.3.2 `b90a33a5…` gegen `e8c8e8cc…`. Ab 0.3.4
+  gilt: alle inhaltlichen Änderungen vor dem Paketbau committen, das `.deb` aus
+  dem Artefakt des getaggten Laufs nehmen. Begründung und Hashes stehen in
+  `docs/RELEASE.md`, Abschnitt 4.
+
+Im `.deb` ändert sich nur `/usr/share/doc/kodimans-panel/README.md`; Units,
+Konfiguration, Binär-Schnittstelle und die Skripte in `packaging/` liegen
+unverändert bei.
+
 ## [0.3.3] - 3.12.2026
 
 ### Behoben
@@ -2025,6 +2052,7 @@ Erster Stand, der als Paket auf Ubuntu 24.04 installierbar ist.
      Tag haben. 0.1.0/0.1.1 liegen als .deb im APT-Repository, aber ohne Tag;
      0.1.3 bis 0.1.7 und 0.1.10 bis 0.1.12 waren interne Stände. -->
 [Unreleased]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.3...HEAD
+[0.3.4]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.0...v0.3.1

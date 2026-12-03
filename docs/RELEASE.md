@@ -6,7 +6,24 @@ APT-Repositorys entsteht beim Bauen aus `packaging/apt/index.html`, statt nur im
 Das APT-Repository führt 16 Versionen, zuletzt `0.3.3`, ausgeliefert als
 `gh-pages`-Commit `5054f5e` und von außen geprüft (Index mit 16 Paketen,
 Signatur gegen die ausgelieferte `kodimans-panel-archive.asc`, `.deb` mit
-10.400.646 Bytes). Vorher zuletzt veröffentlicht war `v0.3.2` (3.12.2026:
+10.400.646 Bytes). Der CI-Lauf zum getaggten Stand (durch den Tag-Push um 17:42
+UTC ausgelöst, für `main` und `v0.3.3`) ist vollständig grün — 11 von 11 Jobs:
+`rustfmt`, `clippy`, `msrv`, `secret scan (gitleaks)`, `Security audit`,
+`cargo audit`, `test`, `deb package + smoke test`, `upgrade + purge`, `signed apt
+repository`, `source tarball`. Die Prüfungen aus Abschnitt 2 sind für 0.3.3 damit
+in der CI belegt; auf der Workstation liefen sie nicht (deren Linux-Zweige sind
+dort ohnehin wegkonfiguriert, siehe unten). Der Job `source tarball` hat die
+Draft-Release samt `kodimans-panel-0.3.3.tar.gz` und `.sha256` angelegt; Notizen,
+`.deb`, `SHA256SUMS` und das Veröffentlichen brauchen `gh` (Abschnitt 4). Das ist
+erledigt: Release „Kodimans Server Panel 0.3.3" ist seit 17:53 UTC öffentlich
+(`draft=false`, kein Prerelease) mit vier Assets — Tarball 1.259.197 Bytes
+(`1c892480…`), dessen `.sha256`, `.deb` 10.400.646 Bytes (`7df1f39b…`) und
+`SHA256SUMS` (191 Bytes, beide Zeilen). Von außen gegengeprüft: alle vier
+Downloads `200`, `shasum -a 256 -c SHA256SUMS` meldet `OK` für beide Dateien,
+das Release-`.deb` ist byte-identisch mit dem im APT-Pool ausgelieferten
+(gleicher Hash), und der Tarball enthält 261 Einträge unter dem Präfix
+`kodimans-panel-0.3.3/` ohne `AGENTS.md` und ohne `docs/WORKLOG.md`. Vorher
+zuletzt veröffentlicht war `v0.3.2` (3.12.2026:
 reiner Test- und Werkzeug-Patch — der Hotlink-Test maß nach einem nginx-Reload
 eine Antwort, die noch ein alter Worker gab, und `shellcheck` 0.9 meldete
 `SC2015` in `acceptance-web.sh`; öffentliches Repository `e9110a5`, Release
@@ -22,7 +39,10 @@ Repository ohne eigene Release-Seite.
 Dateien, ohne `AGENTS.md` und ohne `docs/WORKLOG.md`). Commit und Tag brauchen
 **kein** `gh`, nur die Git-Credentials; `gh` ist erst für die Notizen, die Assets
 von Hand und das Veröffentlichen des Drafts nötig. Entwicklungshistorie und
-Betriebstagebuch bleiben im internen Repository.
+Betriebstagebuch bleiben im internen Repository. Auf `main` liegt über dem Tag
+ein reiner Doku-Commit (`3d8628b`), der genau diesen Absatz im ausgelieferten
+Baum korrigiert — der Tag bleibt auf `a55323d`, damit Tag und Tarball
+unverändert bleiben.
 Das `.deb` liegt im
 signierten APT-Repository
 (`https://kodiman1402.github.io/kodimans-panel-apt`, Fingerprint
@@ -451,6 +471,26 @@ dem Smoke-Test — ein roter Lauf hinterlässt kein Artefakt. Wer trotzdem selbs
 baut, nimmt eine Linux-Maschine: `packaging/build-deb.sh` bricht auf macOS ab,
 weil `cargo build` dort Mach-O-Binaries erzeugt und `dpkg-deb` sie trotzdem
 paketiert.
+
+**Was tatsächlich ausgeliefert wurde, war dieses Artefakt bisher nicht.** Bei
+`0.3.2` trug die Release-Seite `b90a33a5…`, das CI-Artefakt desselben Tags
+lautete `e8c8e8cc…`; bei `0.3.3` steht `7df1f39b…` (10.400.646 Bytes) auf der
+Seite und im APT-Pool, das CI-Artefakt ist `5915c716…` (10.401.802 Bytes). Die
+Abweichung ist ein Neubau, kein anderer Code: gleiche 42 Dateien im `data.tar`,
+gleicher `control.tar`, identische Versionsnummer; nur die drei Binaries
+unterscheiden sich um wenige hundert Bytes (eingebettete Pfade) — und bei `0.3.3`
+zusätzlich `/usr/share/doc/kodimans-panel/README.md`, weil die VM um 18:28 aus
+einem Stand baute, dessen README noch „Der aktuelle Stand ist 0.3.2“ sagte; der
+README-Nachzug kam erst danach. Folge: die veröffentlichte `0.3.3`-`.deb`
+beschreibt sich in ihrer eigenen Doku als `0.3.2` (CHANGELOG und Binaries sind
+korrekt).
+
+Daraus die Regel für den nächsten Schnitt: **alle inhaltlichen Änderungen —
+auch `README.md` — vor dem Paketbau committen**, und das `.deb` für Release-Seite
+und APT-Pool aus dem CI-Artefakt des Tags nehmen, nicht aus einem Lauf davor. Das
+nachträgliche Ersetzen einer schon veröffentlichten Version im Pool ist keine
+Reparatur: apt-Clients, die die Datei schon geholt haben, laufen danach gegen
+einen anderen Hash in der neu signierten `InRelease`.
 
 ## 5. Nach dem Release
 
