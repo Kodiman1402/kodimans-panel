@@ -301,6 +301,13 @@ Signieren bleibt auf der Maschine mit dem Schlüssel, das `.deb` wandert per
 hat zwar apt, aber `verify-published.sh` braucht es nicht — und der Mac hat den
 Schlüssel, gegen den geprüft wird.
 
+Für Schritt 3 wandert das **ganze** `packaging/`-Verzeichnis mit, nicht nur
+`selftest.sh` und `build-repo.sh`: `build-repo.sh` holt seine Vorlage
+`index.html` aus dem eigenen Verzeichnis und bricht ohne sie mit `missing
+template: …/index.html` ab (die Landing-Page gehört zum veröffentlichten
+Wurzelverzeichnis). Der Zugang zur VM läuft über den hinterlegten Schlüssel
+(`ssh -i ~/.ssh/panel-test-ssh`), nicht über ein Passwort.
+
 `build-repo.sh` kopiert jedes übergebene `.deb` in `pool/main/<prefix>/<name>/`
 (`lib*` → vier Zeichen, sonst der erste Buchstabe, wie Debian), indiziert den
 **ganzen** Pool mit `--multiversion` — alte Versionen bleiben drin, damit ein
