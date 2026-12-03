@@ -279,7 +279,14 @@ APT_GPG_KEY=<fingerprint> \
 APT_GPG_PASSPHRASE_FILE=~/.panel-archive.pass \
   ./packaging/apt/build-repo.sh --export-key --deb dist/kodimans-panel_<version>_amd64.deb
 # 3. Signatur inhaltlich prüfen — braucht apt, also auf der Test-VM.
-./packaging/apt/selftest.sh --deb dist/kodimans-panel_<version>_amd64.deb
+#    Diese Zeilen laufen auf der Release-Maschine: hinüberlegen, dann drüben
+#    starten. Es muss das ganze packaging/ sein (build-repo.sh kopiert seine
+#    index.html), und der Zugang läuft über den Schlüssel.
+ssh kodiman@<vm> 'mkdir -p /tmp/st'
+scp -r packaging kodiman@<vm>:/tmp/st
+scp dist/kodimans-panel_<version>_amd64.deb kodiman@<vm>:/tmp/
+ssh kodiman@<vm> \
+  'cd /tmp/st && bash packaging/apt/selftest.sh --deb /tmp/kodimans-panel_<version>_amd64.deb'
 # 4. Veröffentlichen (Abschnitt „GitHub Pages als Ablage“), dann die echte URL
 #    prüfen — ohne apt, also hier auf der Release-Maschine.
 ./packaging/apt/verify-published.sh \
@@ -300,6 +307,12 @@ Signieren bleibt auf der Maschine mit dem Schlüssel, das `.deb` wandert per
 `scp` dorthin. Schritt 4 läuft umgekehrt nur auf der Release-Maschine: die VM
 hat zwar apt, aber `verify-published.sh` braucht es nicht — und der Mac hat den
 Schlüssel, gegen den geprüft wird.
+
+`<vm>` steht für `benutzer@host` der Test-VM (hier `kodiman@192.168.178.120`);
+die spitzen Klammern sind Platzhalter und gehören nicht in den Befehl — in bash
+würde `<vm>` sonst als Datei-Umleitung gelesen (`-bash: vm: No such file or
+directory`), und ein Aufruf wie `./packaging/apt/selftest.sh` scheitert auf der
+VM, weil dort kein Arbeitsbaum liegt.
 
 Für Schritt 3 wandert das **ganze** `packaging/`-Verzeichnis mit, nicht nur
 `selftest.sh` und `build-repo.sh`: `build-repo.sh` holt seine Vorlage
