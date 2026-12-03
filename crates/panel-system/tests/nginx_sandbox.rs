@@ -152,6 +152,35 @@ fn wait_until<F: Fn() -> bool>(h: &Harness, what: &str, predicate: F) {
     );
 }
 
+/// Polls `request` until `accept` holds and returns the response that passed.
+///
+/// `wait_until` throws the answer away, which is enough to wait for a
+/// behaviour but not to judge it. A reload is asynchronous and replaces every
+/// worker: the first request that sees the *new* config (a hotlink `403`) can
+/// be answered by a new worker while the next connection still lands on an old
+/// one that serves the previous config — a `200` without `Cache-Control:
+/// immutable`. Polling every request on its own removes that race without
+/// weakening the assertion.
+fn poll_response<F, A>(h: &Harness, what: &str, request: F, accept: A) -> String
+where
+    F: Fn() -> String,
+    A: Fn(&str) -> bool,
+{
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut last = String::new();
+    while Instant::now() < deadline {
+        last = request();
+        if accept(&last) {
+            return last;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!(
+        "timed out after 30s waiting for {what}; last response:\n{last}\n--- nginx error log ---\n{}",
+        h.error_log()
+    );
+}
+
 struct Harness {
     // Declared first so nginx is stopped before the temp dir disappears.
     _guard: NginxGuard,
@@ -492,23 +521,42 @@ fn hotlink_protection_answers_403_for_a_foreign_referer() {
     });
 
     // A direct hit (no referer) and the site's own page are allowed …
-    let direct = http_get(h.http_port, "demo.example.com", "/app.css");
+    let direct = poll_response(
+        &h,
+        "a direct hit to answer 200 with the cache header",
+        || http_get(h.http_port, "demo.example.com", "/app.css"),
+        |response| response.contains("200") && response.contains("immutable"),
+    );
     assert!(direct.contains("200"), "got: {direct:?}");
     assert!(direct.contains("immutable"), "got: {direct:?}");
-    let own = http_get_with_referer(
-        h.http_port,
-        "demo.example.com",
-        "/app.css",
-        Some("https://demo.example.com/galerie"),
+    let own = poll_response(
+        &h,
+        "the site's own page to be allowed",
+        || {
+            http_get_with_referer(
+                h.http_port,
+                "demo.example.com",
+                "/app.css",
+                Some("https://demo.example.com/galerie"),
+            )
+        },
+        |response| response.contains("200"),
     );
     assert!(own.contains("200"), "got: {own:?}");
 
     // … a foreign page is not.
-    let stolen = http_get_with_referer(
-        h.http_port,
-        "demo.example.com",
-        "/app.css",
-        Some("https://fremde.example.org/klau"),
+    let stolen = poll_response(
+        &h,
+        "a foreign referer to be denied",
+        || {
+            http_get_with_referer(
+                h.http_port,
+                "demo.example.com",
+                "/app.css",
+                Some("https://fremde.example.org/klau"),
+            )
+        },
+        |response| response.contains("403"),
     );
     assert!(stolen.contains("403"), "got: {stolen:?}");
 }

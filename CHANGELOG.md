@@ -6,6 +6,28 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 
 ## [Unreleased]
 
+## [0.3.2] - 3.12.2026
+
+### Behoben
+
+* **Der nginx-Sandbox-Test `hotlink_protection_answers_403_for_a_foreign_referer`
+  konnte auf einem belasteten Rechner rot werden.** Der erste CI-Lauf des
+  öffentlichen 0.3.1-Stands scheiterte daran: nach dem `403` prüften drei
+  Folgeabfragen die Antwort genau einmal, und ein Reload ersetzt *alle* Worker —
+  die nächste Verbindung kann noch bei einem alten landen, der die vorherige
+  Konfiguration ausliefert (`200` ohne `Cache-Control: immutable`). Jede der drei
+  Prüfungen pollt jetzt selbst (`poll_response`) statt einmal zu messen; die
+  Assertion bleibt dieselbe, der Timeout ebenfalls 30 s.
+* **`acceptance-web.sh` scheiterte in CI an `shellcheck` 0.9 (`SC2015`).** Die
+  Prüfung „Formular zeigt Port und MaxAuthTries" stand als `A && B || die` da;
+  `shellcheck` 0.9.0 (Ubuntu 24.04, alle Stufen) meldet das als `SC2015`, auch
+  wenn `die` abbricht. Jetzt ein `if` über beide Werte. Nachgestellt mit
+  `shellcheck-py` 0.9.0.6: vorher `SC2015`, nachher keine Meldung.
+
+Kein Paketinhalt geändert: Testcode und Proxmox-Werkzeug, keine Datei aus dem
+`.deb`. `0.3.1` bleibt als veröffentlichter Stand stehen; diese Version macht
+den Tag nur CI-grün.
+
 ## [0.3.1] - 3.12.2026
 
 ### Behoben
@@ -1962,7 +1984,8 @@ Erster Stand, der als Paket auf Ubuntu 24.04 installierbar ist.
 <!-- Vergleichslinks: nur für Versionen, die im öffentlichen Repository einen
      Tag haben. 0.1.0/0.1.1 liegen als .deb im APT-Repository, aber ohne Tag;
      0.1.3 bis 0.1.7 und 0.1.10 bis 0.1.12 waren interne Stände. -->
-[Unreleased]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.2.7...v0.3.0
 [0.2.7]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.2.2...v0.2.7

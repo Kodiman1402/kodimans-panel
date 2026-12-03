@@ -544,8 +544,9 @@ welle10_ssh() {
   ok "GET /security/ssh -> 200 with the form"
   port=$(field_text port)
   tries=$(field_text max_auth_tries)
-  [ -n "$port" ] && [ -n "$tries" ] ||
+  if [ -z "$port" ] || [ -z "$tries" ]; then
     die "the SSH form shows no port/max_auth_tries - the page changed"
+  fi
   # The password box is carried over, never set: posting without it would turn
   # PasswordAuthentication off and lock the account out.
   ssh_sent=""

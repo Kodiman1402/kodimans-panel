@@ -63,7 +63,7 @@ Neustart. Fenster 7/30/90, `?format=csv` exportiert genau die Zeilen der Seite.
 Gespeichert werden nur Zähler: die Besucherspalte ist die Mächtigkeit der
 Tages-Hash-Menge aus `sitestats`, weder Adresse noch Hash erreichen Datei oder
 IPC. Ausführliche Begründung (Tages- statt Stundenzeilen, zehn statt einer
-Minute) im [`WORKLOG`](WORKLOG.md).
+Minute) im Betriebstagebuch.
 
 **Abnahme (erfüllt):** zwei Läufe über dasselbe Log ändern die Datei nicht
 (`a_merge_replaces_a_day_instead_of_adding_it_again`); ein rotierter Log

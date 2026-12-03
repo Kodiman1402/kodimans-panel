@@ -29,7 +29,8 @@ Integritätsmanifest; `verify-vm.sh` 44 Prüfungen/0 Fehler mit echten
 `docker inventory`- und `docker df`-Zeilen; `uptime-drill.sh`; anonyme
 Routenprüfung der drei Docker-Seiten). Er fand einen Anzeigefehler — fremde
 `log-opts` wurden beim Lesen von `daemon.json` nicht benannt —, der behoben und
-auf der VM gegengeprüft ist (siehe [`WORKLOG.md`](WORKLOG.md)). Welle 10
+auf der VM gegengeprüft ist (siehe das Betriebstagebuch im internen
+Repository). Welle 10
 (47–51) ist mit `cargo test` abgedeckt, aber noch nicht auf der VM
 durchgespielt; das braucht Traffic, einen `sshd`-Reload und einen Browser.
 Für die drei Abnahmewege, die nur eine angemeldete Sitzung brauchen, gibt es
@@ -56,7 +57,7 @@ der Testregel. Die Web-Abnahme ist damit vollständig: sechs Läufe, der letzte 
 Der Release-Stand **0.3.1** ist auf derselben VM gebaut und installiert
 (Smoke-Test grün inklusive `integrity manifest` und `ssh wiring`, `verify-vm.sh`
 45 Prüfungen/0 Fehler, `uptime-drill.sh` mit `active` → `failed` → `active`);
-Einzelheiten im [`WORKLOG.md`](WORKLOG.md).
+Einzelheiten im Betriebstagebuch.
 Was danach bewusst offen bleibt, steht unten unter „Offen — bewusst
 zurückgestellt“, was gar nicht geplant ist, darunter.
 
@@ -69,7 +70,7 @@ Regeln für alle Punkte:
 * Was schreibt, gehört in `panel-system` (mit Tests), was anzeigt, in
   `routes/` plus `view.rs` (Rendering-Tests).
 * Panel-Konten, `panel.toml` und `panel.db` werden nie ohne ausdrückliche
-  Freigabe angefasst (siehe [`../AGENTS.md`](../AGENTS.md)).
+  Freigabe angefasst (siehe die Betriebsanweisungen des Repositories).
 
 ## Welle 1 — Alltag schließen (0.1.17) — **alle Punkte fertig**
 
@@ -212,7 +213,7 @@ Abnahme: `packaging/proxmox/acceptance-web.sh` ist im sechsten VM-Lauf **68/68
 grün** (`web acceptance passed.`, 3.12.2026). Punkt 49 brauchte dafür eine
 Korrektur am Paket, nicht am Daemon: `ProtectSystem=strict` der Unit machte
 `/etc/ssh` read-only, weil der Pfad in `ReadWritePaths` fehlte — jedes Speichern
-antwortete `422`. Der Weg dorthin steht in [`WORKLOG.md`](WORKLOG.md).
+antwortete `422`. Der Weg dorthin steht im Betriebstagebuch.
 
 | # | Punkt | Umfang | Stand |
 |---|-------|--------|-------|

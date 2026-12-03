@@ -146,7 +146,7 @@ Audit-Eintrag; `cargo test` grün.
 * Schreibendes gehört nach `panel-system` (mit Tests), Anzeige nach `routes/`
   plus `view.rs` (Render-Test).
 * Kein Panel-Konto, keine `panel.toml`, keine `panel.db` ohne ausdrückliche
-  Freigabe (siehe `AGENTS.md`).
+  Freigabe (siehe die Betriebsanweisungen des Repositories).
 * Doku je Punkt: `README.md`, `docs/ARCHITECTURE.md`, bei neuen Schlüsseln
   `panel.toml.example`, Status hier und in `docs/ROADMAP.md`.
 * Abschluss je Punkt: `cargo fmt --check`, `clippy --workspace --all-targets

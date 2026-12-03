@@ -1,12 +1,13 @@
 # Release-Checkliste
 
-Stand: **0.3.1 geschnitten** (Tag `v0.3.1` am 3.12.2026: `ReadWritePaths` der
+Stand: **0.3.1 veröffentlicht** (Tag `v0.3.1` am 3.12.2026: `ReadWritePaths` der
 Unit kannte `/etc/ssh` nicht, jedes Speichern auf `/security/ssh` antwortete
-`422`; davor `0.3.0` vom selben Tag; `0.2.7` vom 2.12.2026
-ist der vorige Schnitt im Archiv-Repository, im öffentlichen Repository noch
-nicht veröffentlicht); die Tags `v0.2.1`
-(`fe18d9f`) und `v0.2.2` (`cb0812f`) liegen im öffentlichen Repository, zuletzt
-veröffentlicht ist `v0.1.16` (1. Dezember 2026).
+`422`; davor `0.3.0` vom selben Tag). Öffentliches Repository auf Commit
+`3a42804`, Release „Kodimans Server Panel 0.3.1" mit `.deb`, Quell-Tarball,
+`.sha256` und `SHA256SUMS`; das APT-Repository führt 14 Versionen, zuletzt
+`0.3.1`. Vorher zuletzt veröffentlicht war `v0.1.15` (1. Dezember 2026); die
+Tags `v0.2.1` (`fe18d9f`) und `v0.2.2` (`cb0812f`) liegen im öffentlichen
+Repository ohne eigene Release-Seite.
 Öffentlich wird ein Einzel-Commit des jeweiligen Stands im Repository
 `Kodiman1402/kodimans-panel`, getaggt als `v0.3.1`; die Entwicklungshistorie und
 das Betriebstagebuch bleiben im internen Repository. Das `.deb` liegt im
