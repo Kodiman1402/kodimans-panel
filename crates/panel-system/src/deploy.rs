@@ -172,6 +172,7 @@ impl Deployer {
         }
 
         self.prune(slug);
+        self.record_manifest(slug, &release);
 
         Ok(DeployOutcome {
             release,
@@ -217,6 +218,7 @@ impl Deployer {
         }
 
         self.prune(slug);
+        self.record_manifest(slug, &release);
 
         Ok(DeployOutcome {
             release,
@@ -300,6 +302,27 @@ impl Deployer {
         }
 
         Ok((files, bytes))
+    }
+
+    /// Hash the new release and store its manifest outside the docroot.
+    ///
+    /// Best effort by design: the release is live at this point, and a site that
+    /// serves is more valuable than a manifest. A failure (too many files, a full
+    /// disk) leaves the page saying "kein Manifest".
+    fn record_manifest(&self, slug: &Slug, release: &Path) {
+        match crate::integrity::record(&self.layout, slug, release) {
+            Ok(path) => tracing::debug!(
+                slug = slug.as_str(),
+                manifest = %path.display(),
+                "integrity manifest recorded"
+            ),
+            Err(err) => tracing::warn!(
+                slug = slug.as_str(),
+                release = %release.display(),
+                error = %err,
+                "integrity manifest not recorded"
+            ),
+        }
     }
 
     /// Drop old releases; failures are logged, never propagated.

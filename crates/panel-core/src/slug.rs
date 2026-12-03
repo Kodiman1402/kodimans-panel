@@ -13,6 +13,10 @@ use crate::MAX_SLUG_LEN;
 const RESERVED_SLUGS: &[&str] = &[
     "panel", "admin", "www", "mail", "api", "assets", "static", "releases", "current", "health",
     "internal", "nginx",
+    // `/databases/slow` is the server's slow-query log page, a static route
+    // that wins against `/databases/{slug}`. Without the entry a site called
+    // "slow" silently loses its database overview page.
+    "slow",
 ];
 
 /// A validated site identifier used for filesystem paths and config names.
@@ -171,6 +175,11 @@ mod tests {
         assert_eq!(
             Slug::parse("current"),
             Err(ValidationError::SlugReserved("current".into()))
+        );
+        // `/databases/slow` is the slow-query log page.
+        assert_eq!(
+            Slug::parse("slow"),
+            Err(ValidationError::SlugReserved("slow".into()))
         );
     }
 

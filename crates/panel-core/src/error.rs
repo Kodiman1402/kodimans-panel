@@ -78,4 +78,10 @@ pub enum ValidationError {
 
     #[error("domain `{0}` is configured twice on the same site")]
     DomainDuplicate(String),
+
+    #[error("{0}")]
+    VhostOptions(String),
+
+    #[error("{0}")]
+    Project(String),
 }

@@ -18,12 +18,31 @@ pub use client::{Client, IpcError};
 pub use error::FrameError;
 pub use protocol::{
     BackupEntry, BackupKind, BackupListReport, CertState, CertificateListReport, CertificateReport,
-    CronJobReport, CronListReport, DatabaseAccessReport, DatabaseStatusReport, DeployReport,
-    DiagnoseReport, FirewallReport, FirewallRuleReport, FirewallUnmanagedReport, GitReport,
-    LogKind, NotifyReport, NotifyTopicReport, OwnershipReport, PathCheck, ReleaseListReport,
-    Request, Response, RpcError, ScannedSite, SiteAppliedReport, SiteLogsReport,
-    SiteRestoredReport, SystemStatsReport, DEFAULT_LOG_LINES, MAX_FRAME_LEN, MAX_LOG_LINES,
-    MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES,
+    CronJobReport, CronListReport, CronRunReport, DatabaseAccessReport, DatabaseDumpReport,
+    DatabaseGrantsReport, DatabaseKilledReport, DatabaseProcessReport, DatabaseProcessesReport,
+    DatabaseQueryReport, DatabaseRestoreReport, DatabaseSlowReport, DatabaseStatusReport,
+    DatabaseTableReport, DatabaseTablesReport, DeployReport, DiagnoseReport, DiskEntry, DiskReport,
+    DockerContainerReport, DockerDaemonReport, DockerDiskReport, DockerImageReport,
+    DockerJobReport, DockerNetworkReport, DockerRegistryEntryReport, DockerRegistryReport,
+    DockerReport, DockerStackReport, DockerTemplateReport, DockerVolumeReport, FileChunkReport,
+    FileEntryReport, FileListingReport, FilePreviewReport, FirewallReport, FirewallRuleReport,
+    FirewallUnmanagedReport, GitReport, HostLogReport, HostLogSource, IntegrityReport, JailReport,
+    JailStatusReport, LogKind, MetricsBucket, MetricsPoint, MetricsReport, MetricsThresholds,
+    NetReport, NotifyReport, NotifyTopicReport, OwnershipReport, PathCheck, PhpReport,
+    PhpSettingsReport, ProcessEntry, ProcessReport, ProjectReport, ProtectReport,
+    ReleaseListReport, RemoteBackupFileReport, RemoteBackupReport, Request, Response, RpcError,
+    ScannedSite, SecurityAdmin, SecurityCheck, SecurityLevel, SecurityReport, ServiceAction,
+    ServiceListReport, ServiceUnitReport, SftpAccountReport, SftpReport, SiteAgentStat,
+    SiteAppliedReport, SiteDayStat, SiteDayVisitors, SiteHistoryDay, SiteLogsReport, SitePathStat,
+    SiteRestoredReport, SiteSourceStat, SiteStatsHistoryReport, SiteStatsReport, SiteUptime,
+    SlowQueryReport, SshKeyReport, SshReport, SshSettingsReport, StackVerb, SystemCronJobReport,
+    SystemCronReport, SystemStatsReport, TemplateSource, UnitHealth, UpdateJobReport,
+    UpdatePackageReport, UpdateReport, UptimeReport, UptimeState, WordPressReport,
+    WordPressUpdateReport, CRITICAL_UNITS, DEFAULT_HOST_LOG_LINES, DEFAULT_LOG_LINES,
+    DEFAULT_PROCESSES, DEFAULT_SITE_HISTORY_DAYS, DEFAULT_SITE_STATS_DAYS, DIRECT_REFERRER,
+    MAX_FRAME_LEN, MAX_HOST_LOG_LINES, MAX_LOG_LINES, MAX_PROCESSES, MAX_SITE_HISTORY_DAYS,
+    MAX_UPLOAD_BYTES, MAX_WORDPRESS_LISTED, RECENT_POINTS, SITE_HISTORY_WINDOWS,
+    SITE_STATS_WINDOWS, UPLOAD_CHUNK_BYTES, UPTIME_FAILURE_THRESHOLD,
 };
 pub use server::{constant_time_eq, Handler, ServeError, Server};
-pub use upload::{decode_upload_chunk, encode_upload_chunk};
+pub use upload::{decode_bytes, decode_upload_chunk, encode_bytes, encode_upload_chunk};

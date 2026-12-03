@@ -12,6 +12,10 @@
 /// Shortest accepted password.
 pub const MIN_PASSWORD_LEN: usize = 12;
 
+/// Absolute floor for a policy that comes from the settings page. Enforced
+/// inside [`validate_password_with`], so no configuration can undercut it.
+pub const MIN_PASSWORD_MIN_FLOOR: usize = 8;
+
 /// Longest accepted password (argon2 hashes it as-is; a cap keeps a pasted
 /// novel out of the request body).
 pub const MAX_PASSWORD_LEN: usize = 256;
@@ -44,13 +48,30 @@ pub fn validate_username(username: &str) -> Result<(), String> {
 /// Password policy: both entries match, length within the limits, it does not
 /// contain the username and none of [`WEAK_FRAGMENTS`].
 pub fn validate_password(username: &str, password: &str, confirm: &str) -> Result<(), String> {
+    validate_password_with(username, password, confirm, MIN_PASSWORD_LEN)
+}
+
+/// Same rules, but with the minimum length the caller decides.
+///
+/// The web UI passes the value from `/settings`, so an operator on a host with
+/// a different policy can raise or lower the floor; the hard ceiling, the
+/// username rule and the wordlist stay in force either way. A value below
+/// [`MIN_PASSWORD_MIN_FLOOR`] is raised to it — a policy of "1 character" would
+/// make every other rule pointless.
+pub fn validate_password_with(
+    username: &str,
+    password: &str,
+    confirm: &str,
+    min_len: usize,
+) -> Result<(), String> {
+    let min_len = min_len.max(MIN_PASSWORD_MIN_FLOOR);
     if password != confirm {
         return Err("Die beiden Passwörter stimmen nicht überein.".into());
     }
     let len = password.chars().count();
-    if len < MIN_PASSWORD_LEN {
+    if len < min_len {
         return Err(format!(
-            "Das Passwort muss mindestens {MIN_PASSWORD_LEN} Zeichen lang sein."
+            "Das Passwort muss mindestens {min_len} Zeichen lang sein."
         ));
     }
     if len > MAX_PASSWORD_LEN {

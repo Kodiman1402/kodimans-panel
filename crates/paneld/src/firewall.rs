@@ -62,7 +62,7 @@ pub fn add(
     runner: &dyn Runner,
     ssh_port: u16,
     action: &str,
-    port: u16,
+    port: Option<u16>,
     proto: &str,
     from: Option<&str>,
 ) -> Response {
@@ -88,7 +88,7 @@ pub fn remove(
     runner: &dyn Runner,
     ssh_port: u16,
     action: &str,
-    port: u16,
+    port: Option<u16>,
     proto: &str,
     from: Option<&str>,
 ) -> Response {
@@ -217,7 +217,7 @@ Apache Full                ALLOW IN    Anywhere
     fn add_validates_before_it_calls_ufw() {
         let fake = Fake::new(OPEN_SSH);
 
-        let Response::Error(error) = add(&fake, 22, "permit", 443, "tcp", None) else {
+        let Response::Error(error) = add(&fake, 22, "permit", Some(443), "tcp", None) else {
             panic!("expected a validation error");
         };
         assert_eq!(error.code, "validation");
@@ -228,7 +228,14 @@ Apache Full                ALLOW IN    Anywhere
     fn add_sends_the_rule_and_answers_with_the_new_state() {
         let fake = Fake::new(OPEN_SSH);
 
-        let report = report_of(add(&fake, 22, "allow", 443, "tcp", Some("203.0.113.0/24")));
+        let report = report_of(add(
+            &fake,
+            22,
+            "allow",
+            Some(443),
+            "tcp",
+            Some("203.0.113.0/24"),
+        ));
         assert!(report.available);
         assert_eq!(
             fake.calls()[0],
@@ -250,7 +257,8 @@ Apache Full                ALLOW IN    Anywhere
     fn add_rejects_a_bad_source() {
         let fake = Fake::new(OPEN_SSH);
 
-        let Response::Error(error) = add(&fake, 22, "allow", 443, "tcp", Some("Anywhere")) else {
+        let Response::Error(error) = add(&fake, 22, "allow", Some(443), "tcp", Some("Anywhere"))
+        else {
             panic!("expected a validation error");
         };
         assert_eq!(error.code, "validation");
@@ -261,7 +269,7 @@ Apache Full                ALLOW IN    Anywhere
     fn remove_refuses_a_rule_that_is_not_there() {
         let fake = Fake::new(OPEN_SSH);
 
-        let Response::Error(error) = remove(&fake, 22, "allow", 443, "tcp", None) else {
+        let Response::Error(error) = remove(&fake, 22, "allow", Some(443), "tcp", None) else {
             panic!("expected a validation error");
         };
         assert_eq!(error.code, "validation");
@@ -303,7 +311,7 @@ Default: deny (incoming), allow (outgoing), disabled (routed)
             &fake,
             22,
             "allow",
-            443,
+            Some(443),
             "tcp",
             Some("203.0.113.7 && rm -rf /"),
         ) else {
@@ -312,7 +320,7 @@ Default: deny (incoming), allow (outgoing), disabled (routed)
         assert_eq!(error.code, "validation");
         assert!(fake.calls().is_empty());
 
-        let rule = Rule::new(Action::Allow, 22, Proto::Tcp, None).unwrap();
+        let rule = Rule::new(Action::Allow, Some(22), Proto::Tcp, None).unwrap();
         assert!(rule.allows_ssh(22));
     }
 }

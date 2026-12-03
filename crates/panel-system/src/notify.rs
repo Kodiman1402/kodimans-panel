@@ -83,6 +83,96 @@ impl Level {
     }
 }
 
+/// One class of event, so the notification page can offer per-class
+/// subscriptions instead of a single on/off switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EventClass {
+    Certificate,
+    Backup,
+    Monitor,
+    Site,
+    Access,
+    /// Everything that carries no known prefix. Always delivered: a message the
+    /// panel cannot classify must not be the one that gets silently dropped.
+    Other,
+}
+
+impl EventClass {
+    pub const ALL: [EventClass; 5] = [
+        EventClass::Certificate,
+        EventClass::Backup,
+        EventClass::Monitor,
+        EventClass::Site,
+        EventClass::Access,
+    ];
+
+    /// Value in `panel.toml`, the form and the audit detail.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EventClass::Certificate => "certificate",
+            EventClass::Backup => "backup",
+            EventClass::Monitor => "monitor",
+            EventClass::Site => "site",
+            EventClass::Access => "access",
+            EventClass::Other => "other",
+        }
+    }
+
+    /// German label for the settings page.
+    pub fn label(&self) -> &'static str {
+        match self {
+            EventClass::Certificate => "Zertifikate",
+            EventClass::Backup => "Backups",
+            EventClass::Monitor => "Ressourcen-Alarme",
+            EventClass::Site => "Sites und Deploys",
+            EventClass::Access => "Anmeldungen und Sperren",
+            EventClass::Other => "Sonstiges",
+        }
+    }
+
+    /// Parse a value from the file or a form; `None` for anything unknown.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "certificate" | "cert" | "certificates" => Some(EventClass::Certificate),
+            "backup" | "backups" => Some(EventClass::Backup),
+            "monitor" | "monitoring" | "resource" => Some(EventClass::Monitor),
+            "site" | "sites" | "deploy" => Some(EventClass::Site),
+            "access" | "login" | "security" => Some(EventClass::Access),
+            "other" => Some(EventClass::Other),
+            _ => None,
+        }
+    }
+
+    /// Class of a topic such as `cert:demo`, `backup-stale`, `disk` or `cpu-high`.
+    ///
+    /// The mapping is prefix-based because the topics are produced by the
+    /// scanners, not by a central list: an unknown prefix becomes
+    /// [`EventClass::Other`] and is therefore always sent.
+    pub fn of_topic(topic: &str) -> Self {
+        let topic = topic.trim().to_ascii_lowercase();
+        if topic.starts_with("cert") {
+            EventClass::Certificate
+        } else if topic.starts_with("backup") || topic.starts_with("restore") {
+            EventClass::Backup
+        } else if ["disk", "cpu", "memory", "load", "monitor", "metrics"]
+            .iter()
+            .any(|prefix| topic.starts_with(prefix))
+        {
+            EventClass::Monitor
+        } else if topic.starts_with("site") || topic.starts_with("deploy") {
+            EventClass::Site
+        } else if ["login", "auth", "fail2ban", "brute", "lockout"]
+            .iter()
+            .any(|prefix| topic.starts_with(prefix))
+        {
+            EventClass::Access
+        } else {
+            EventClass::Other
+        }
+    }
+}
+
 /// One condition worth telling the operator about.
 ///
 /// `topic` is the identity: `backup-stale`, `cert:demo`, `disk`. Two notices
@@ -109,10 +199,33 @@ impl Notice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mail {
     /// `sendmail`-compatible binary; reads the message including the headers
-    /// from stdin with `-t`.
+    /// from stdin with `-t`. Unused when [`Mail::smtp`] is set.
     pub bin: PathBuf,
     pub from: String,
     pub to: String,
+    /// `msmtp` instead of `sendmail`: `msmtp -a <account> -t`.
+    ///
+    /// The account block in `/etc/msmtprc` holds host, user and password; this
+    /// configuration only names it, so a `panel.toml` that is readable for the
+    /// UI user never carries a mail password.
+    pub smtp: Option<Smtp>,
+}
+
+/// One `msmtprc` account, addressed by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Smtp {
+    pub bin: PathBuf,
+    pub account: String,
+}
+
+impl Mail {
+    /// How this target sends, for the page and the daemon log.
+    pub fn route(&self) -> String {
+        match &self.smtp {
+            Some(smtp) => format!("{} -a {}", smtp.bin.display(), smtp.account),
+            None => format!("{} -t", self.bin.display()),
+        }
+    }
 }
 
 /// A configured webhook target, POSTed as JSON by `curl`.
@@ -120,6 +233,37 @@ pub struct Mail {
 pub struct Webhook {
     pub bin: PathBuf,
     pub url: String,
+}
+
+/// A Telegram bot target: `curl` posts `chat_id` and `text` to the Bot API.
+///
+/// The token is part of the URL, so every error message that could echo it is
+/// redacted before it reaches the log or the status page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Telegram {
+    pub bin: PathBuf,
+    pub token: String,
+    pub chat: String,
+}
+
+impl Telegram {
+    /// `bot<id>:…` plus the chat, for logs and the page. The secret half never
+    /// leaves the process.
+    pub fn label(&self) -> String {
+        format!("bot{} chat {}", redact_token(&self.token), self.chat)
+    }
+}
+
+/// `123456:<secret>` becomes `123456:…`; a value without the colon keeps at
+/// most four characters, so no format leaks a whole credential.
+fn redact_token(token: &str) -> String {
+    match token.split_once(':') {
+        Some((id, _)) if !id.is_empty() => format!("{id}:…"),
+        _ => {
+            let head: String = token.chars().take(4).collect();
+            format!("{head}…")
+        }
+    }
 }
 
 /// How a message leaves the host. A trait so that tests can record deliveries
@@ -130,6 +274,8 @@ pub struct Webhook {
 pub trait Transport: Send + Sync {
     fn mail(&self, target: &Mail, subject: &str, body: &str) -> Result<()>;
     fn webhook(&self, target: &Webhook, payload: &str) -> Result<()>;
+    /// Deliver one plain-text message to a Telegram chat.
+    fn telegram(&self, target: &Telegram, text: &str) -> Result<()>;
 }
 
 /// What one [`Notifier::send`] achieved.
@@ -184,7 +330,12 @@ pub struct Notifier {
     state_path: PathBuf,
     mail: Option<Mail>,
     webhook: Option<Webhook>,
+    telegram: Option<Telegram>,
     min_level: Level,
+    /// Classes the operator subscribed to. Empty means "all of them"; a class
+    /// that is not listed is not sent — except [`EventClass::Other`], which is
+    /// always delivered.
+    events: Vec<EventClass>,
     transport: Box<dyn Transport>,
     /// topic -> (level, text) of the last announcement that was sent.
     reported: BTreeMap<String, (Level, String)>,
@@ -194,6 +345,15 @@ impl Notifier {
     /// Build a notifier from `panel.toml`, or `None` when neither channel is
     /// configured.
     pub fn from_config(config: &crate::Config) -> Option<Self> {
+        // `msmtp` needs both halves; `validate` already refuses a half-set pair,
+        // and a config built in a test may not have been through it.
+        let smtp = match (&config.notify_smtp_bin, &config.notify_smtp_account) {
+            (Some(bin), Some(account)) => Some(Smtp {
+                bin: bin.clone(),
+                account: account.clone(),
+            }),
+            _ => None,
+        };
         let mail = config.notify_mail.as_ref().map(|to| Mail {
             bin: config.notify_mail_bin.clone(),
             from: config
@@ -201,12 +361,27 @@ impl Notifier {
                 .clone()
                 .unwrap_or_else(|| format!("panel@{}", hostname())),
             to: to.clone(),
+            smtp,
         });
         let webhook = config.notify_webhook.as_ref().map(|url| Webhook {
             bin: config.notify_webhook_bin.clone(),
             url: url.clone(),
         });
-        if mail.is_none() && webhook.is_none() {
+        // Telegram needs both halves: a token without a chat has no recipient,
+        // a chat without a token no sender. A half-configured pair is ignored
+        // instead of producing a notifier that fails on every message.
+        let telegram = match (
+            config.notify_telegram_token.as_deref(),
+            config.notify_telegram_chat.as_deref(),
+        ) {
+            (Some(token), Some(chat)) if !token.is_empty() && !chat.is_empty() => Some(Telegram {
+                bin: config.notify_telegram_bin.clone(),
+                token: token.to_string(),
+                chat: chat.to_string(),
+            }),
+            _ => None,
+        };
+        if mail.is_none() && webhook.is_none() && telegram.is_none() {
             return None;
         }
 
@@ -216,12 +391,19 @@ impl Notifier {
             .into_iter()
             .map(|(topic, entry)| (topic, (Level::parse(&entry.level), entry.text)))
             .collect();
+        let events = config
+            .notify_events
+            .iter()
+            .filter_map(|raw| EventClass::parse(raw))
+            .collect();
 
         Some(Self {
             state_path,
             mail,
             webhook,
+            telegram,
             min_level: config.notify_min_level,
+            events,
             transport: Box::new(CommandTransport),
             reported,
         })
@@ -248,12 +430,36 @@ impl Notifier {
         self.mail.as_ref().map(|mail| mail.to.as_str())
     }
 
+    /// How the mail channel sends (`sendmail -t` or `msmtp -a <account>`), for
+    /// the page: which program leaves the host is part of the configuration.
+    pub fn mail_route(&self) -> Option<String> {
+        self.mail.as_ref().map(Mail::route)
+    }
+
     /// Webhook URL without its path, so the dashboard and the audit log do not
     /// show a token that is part of the URL.
     pub fn webhook_label(&self) -> Option<String> {
         self.webhook
             .as_ref()
             .map(|webhook| redact_url(&webhook.url))
+    }
+
+    /// Telegram target without the bot secret.
+    pub fn telegram_label(&self) -> Option<String> {
+        self.telegram.as_ref().map(Telegram::label)
+    }
+
+    /// Whether `topic` belongs to a class the operator subscribed to.
+    ///
+    /// An empty subscription list means "everything"; `Other` is always
+    /// included, so a topic with an unknown prefix cannot disappear because
+    /// nobody ticked a box for it.
+    pub fn subscribed(&self, topic: &str) -> bool {
+        if self.events.is_empty() {
+            return true;
+        }
+        let class = EventClass::of_topic(topic);
+        class == EventClass::Other || self.events.contains(&class)
     }
 
     /// Topics that are currently announced, most severe first. Reads the state
@@ -299,7 +505,9 @@ impl Notifier {
         let opened = current
             .values()
             .filter(|notice| {
-                notice.level >= self.min_level && !self.reported.contains_key(&notice.topic)
+                notice.level >= self.min_level
+                    && self.subscribed(&notice.topic)
+                    && !self.reported.contains_key(&notice.topic)
             })
             .map(|notice| (*notice).clone())
             .collect();
@@ -352,6 +560,14 @@ impl Notifier {
             match self.transport.webhook(webhook, &payload) {
                 Ok(()) => report.delivered += 1,
                 Err(err) => report.failures.push(format!("webhook: {err}")),
+            }
+        }
+        if let Some(telegram) = &self.telegram {
+            match self.transport.telegram(telegram, &body) {
+                Ok(()) => report.delivered += 1,
+                Err(err) => report
+                    .failures
+                    .push(format!("telegram {}: {err}", telegram.label())),
             }
         }
 
@@ -544,12 +760,22 @@ pub struct CommandTransport;
 impl Transport for CommandTransport {
     fn mail(&self, target: &Mail, subject: &str, body: &str) -> Result<()> {
         let message = build_mail(target, subject, body);
-        run_with_stdin(
-            &target.bin,
-            &["-t"],
-            &message,
-            &format!("{} -t", target.bin.display()),
-        )
+        // `msmtp` takes the account from argv and the recipients from `To:`,
+        // just like `sendmail -t`; only the binary and the account differ.
+        match &target.smtp {
+            Some(smtp) => run_with_stdin(
+                &smtp.bin,
+                &["-a", smtp.account.as_str(), "-t"],
+                &message,
+                &format!("{} -a {} -t", smtp.bin.display(), smtp.account),
+            ),
+            None => run_with_stdin(
+                &target.bin,
+                &["-t"],
+                &message,
+                &format!("{} -t", target.bin.display()),
+            ),
+        }
     }
 
     fn webhook(&self, target: &Webhook, payload: &str) -> Result<()> {
@@ -572,6 +798,33 @@ impl Transport for CommandTransport {
             payload,
             &format!("{} (webhook)", target.bin.display()),
         )
+    }
+
+    fn telegram(&self, target: &Telegram, text: &str) -> Result<()> {
+        let url = format!("https://api.telegram.org/bot{}/sendMessage", target.token);
+        let chat = format!("chat_id={}", target.chat);
+        run_with_stdin(
+            &target.bin,
+            &[
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "10",
+                "--data-urlencode",
+                &chat,
+                // `text@-` reads the message from stdin, so a long text or one
+                // with `&` and `%` cannot break the form encoding.
+                "--data-urlencode",
+                "text@-",
+                &url,
+            ],
+            text,
+            &format!("{} (telegram)", target.bin.display()),
+        )
+        // The token is part of the URL; a curl error that echoes the request
+        // must not put it into the log.
+        .map_err(|err| SystemError::Other(err.to_string().replace(&target.token, "<token>")))
     }
 }
 
@@ -649,6 +902,7 @@ mod tests {
     struct Recorder {
         mail: Arc<Mutex<Vec<(String, String)>>>,
         webhook: Arc<Mutex<Vec<String>>>,
+        telegram: Arc<Mutex<Vec<String>>>,
         fail: bool,
     }
 
@@ -669,6 +923,14 @@ mod tests {
                 return Err(SystemError::Other("curl fehlgeschlagen".into()));
             }
             self.webhook.lock().unwrap().push(payload.to_string());
+            Ok(())
+        }
+
+        fn telegram(&self, _target: &Telegram, text: &str) -> Result<()> {
+            if self.fail {
+                return Err(SystemError::Other("telegram fehlgeschlagen".into()));
+            }
+            self.telegram.lock().unwrap().push(text.to_string());
             Ok(())
         }
     }
@@ -890,6 +1152,7 @@ mod tests {
             bin: stub,
             from: "panel@example.com".into(),
             to: "admin@example.com".into(),
+            smtp: None,
         };
         CommandTransport
             .mail(&target, "[kodimans-panel] warning: disk", "Zeile eins")
@@ -930,10 +1193,196 @@ mod tests {
             bin: PathBuf::from("/nonexistent/sendmail"),
             from: "panel@example.com".into(),
             to: "admin@example.com".into(),
+            smtp: None,
         };
         let err = CommandTransport
             .mail(&target, "s", "b")
             .expect_err("missing binary");
         assert!(err.to_string().contains("/nonexistent/sendmail"), "{err}");
+    }
+
+    /// `msmtp` is addressed by account: the account comes from `panel.toml`, the
+    /// password never does — it lives in `msmtprc`.
+    #[test]
+    fn command_transport_calls_msmtp_with_the_configured_account() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let captured = dir.path().join("captured.txt");
+        let recorded = dir.path().join("args.txt");
+        let stub = dir.path().join("msmtp");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\n",
+                recorded.display(),
+                captured.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target = Mail {
+            // The sendmail path is deliberately bogus: with SMTP configured it
+            // must not be touched at all.
+            bin: PathBuf::from("/nonexistent/sendmail"),
+            from: "panel@example.com".into(),
+            to: "admin@example.com".into(),
+            smtp: Some(Smtp {
+                bin: stub.clone(),
+                account: "kodimans".into(),
+            }),
+        };
+        assert_eq!(
+            target.route(),
+            format!("{} -a kodimans", stub.display()),
+            "the page names the program that leaves the host"
+        );
+
+        CommandTransport
+            .mail(&target, "[kodimans-panel] warning: disk", "Zeile eins")
+            .expect("stub exits 0");
+
+        assert_eq!(
+            std::fs::read_to_string(&recorded).unwrap(),
+            "-a\nkodimans\n-t\n",
+            "the account is an argument, the recipients come from `To:`"
+        );
+        let message = std::fs::read_to_string(&captured).unwrap();
+        assert!(message.contains("To: admin@example.com"), "{message}");
+        assert!(message.contains("\n\nZeile eins\n"), "{message}");
+    }
+
+    /// The account name is the only thing `panel.toml` knows about the mailbox.
+    #[test]
+    fn smtp_from_the_config_reaches_the_notifier() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+        config.notify_smtp_bin = Some(PathBuf::from("/usr/bin/msmtp"));
+        config.notify_smtp_account = Some("kodimans".into());
+
+        let notifier = Notifier::from_config(&config).expect("a recipient is set");
+        assert_eq!(
+            notifier.mail_route().as_deref(),
+            Some("/usr/bin/msmtp -a kodimans")
+        );
+
+        // Without the pair the mail channel keeps using `sendmail`.
+        config.notify_smtp_bin = None;
+        config.notify_smtp_account = None;
+        let notifier = Notifier::from_config(&config).expect("a recipient is set");
+        assert_eq!(
+            notifier.mail_route().as_deref(),
+            Some(format!("{} -t", config.notify_mail_bin.display()).as_str())
+        );
+    }
+
+    // ------------------------------------------------------ telegram + abos --
+
+    fn telegram_config(dir: &Path) -> Config {
+        let mut config = config(dir);
+        config.notify_telegram_token = Some("123456:geheim".into());
+        config.notify_telegram_chat = Some("-100987".into());
+        config
+    }
+
+    #[test]
+    fn a_half_configured_telegram_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+        config.notify_mail = None;
+        config.notify_webhook = None;
+        config.notify_telegram_token = Some("123:abc".into());
+        // No chat: nothing to deliver to, so the notifier must not exist.
+        assert!(Notifier::from_config(&config).is_none());
+
+        config.notify_telegram_chat = Some("-100".into());
+        assert!(Notifier::from_config(&config).is_some());
+    }
+
+    #[test]
+    fn telegram_receives_the_plain_text_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::default();
+        let config = telegram_config(dir.path());
+        let notifier = notifier(&config, &recorder);
+
+        let report = notifier
+            .send(
+                &Notice::new(Level::Critical, "disk", "Nur noch 4 % frei"),
+                false,
+            )
+            .expect("delivery");
+
+        // Mail and webhook are configured in `config()` too.
+        assert_eq!(report.delivered, 3);
+        let sent = recorder.telegram.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("Nur noch 4 % frei"), "{}", sent[0]);
+    }
+
+    #[test]
+    fn the_telegram_label_never_shows_the_secret() {
+        let telegram = Telegram {
+            bin: PathBuf::from("curl"),
+            token: "123456:geheim".into(),
+            chat: "-100".into(),
+        };
+        let label = telegram.label();
+        assert!(!label.contains("geheim"), "{label}");
+        assert!(label.contains("-100"), "{label}");
+    }
+
+    #[test]
+    fn topics_map_to_classes_by_prefix() {
+        assert_eq!(EventClass::of_topic("cert:demo"), EventClass::Certificate);
+        assert_eq!(EventClass::of_topic("backup-stale"), EventClass::Backup);
+        assert_eq!(EventClass::of_topic("disk"), EventClass::Monitor);
+        assert_eq!(EventClass::of_topic("cpu-high"), EventClass::Monitor);
+        assert_eq!(EventClass::of_topic("site-down"), EventClass::Site);
+        assert_eq!(EventClass::of_topic("site-down:demo"), EventClass::Site);
+        assert_eq!(EventClass::of_topic("login-brute"), EventClass::Access);
+        // A failed unit is deliberately `Other`: an operator who unsubscribed
+        // from "Sites und Deploys" must still hear that nginx is gone.
+        assert_eq!(EventClass::of_topic("unit-failed:nginx"), EventClass::Other);
+        assert_eq!(EventClass::of_topic("irgendwas"), EventClass::Other);
+    }
+
+    #[test]
+    fn subscriptions_drop_the_classes_that_are_not_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::default();
+        let mut config = config(dir.path());
+        config.notify_events = vec!["certificate".into(), "backup".into()];
+        let mut notifier = notifier(&config, &recorder);
+
+        let plan = notifier.plan(&[
+            Notice::new(Level::Warning, "cert:demo", "läuft ab"),
+            Notice::new(Level::Warning, "disk", "voll"),
+            Notice::new(Level::Warning, "unbekannt", "etwas anderes"),
+        ]);
+
+        let topics: Vec<&str> = plan.opened.iter().map(|n| n.topic.as_str()).collect();
+        assert!(topics.contains(&"cert:demo"), "{topics:?}");
+        assert!(!topics.contains(&"disk"), "not subscribed: {topics:?}");
+        // Unclassified topics are always delivered.
+        assert!(topics.contains(&"unbekannt"), "{topics:?}");
+
+        for notice in &plan.opened {
+            notifier.send(notice, false).expect("delivery");
+        }
+        notifier.commit(&plan).expect("commit");
+    }
+
+    #[test]
+    fn an_empty_subscription_list_sends_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::default();
+        let config = config(dir.path());
+        let notifier = notifier(&config, &recorder);
+
+        for topic in ["cert:demo", "disk", "site-down", "login-brute", "x"] {
+            assert!(notifier.subscribed(topic), "{topic}");
+        }
     }
 }

@@ -280,9 +280,11 @@ Zertifikat festnageln würde.
 
 Die Header stehen im `server`-Block, nicht in `nginx.conf`: In Produktion
 gehört das `http`-Kontext-File dem Paket der Distribution, und das Panel
-schreibt es nicht. Ein site-weites `limit_req` ist aus demselben Grund keine
-Panel-Einstellung — `limit_req_zone` muss in den `http`-Block, siehe
-`docs/INSTALL-UBUNTU.md` (Abschnitt 4.4 für die UI, Sites nach eigenem Bedarf).
+schreibt es nicht. Ein site-weites `limit_req` schreibt es seit Welle 7
+dennoch — aber **nicht** dort: `paneld` legt die Zonen in eine eigene Datei
+`conf.d/kodimans-limits.conf` (generiert aus `<paneld>/limits/<slug>.conf`) und
+verweigert das Speichern mit Pfad im Fehler, wenn die Installation `conf.d`
+nicht einbindet. Eine fremde Datei in `nginx.conf` wird nie angefasst.
 
 ## Bekannte, bewusste Einschränkungen
 
@@ -299,6 +301,13 @@ Panel-Einstellung — `limit_req_zone` muss in den `http`-Block, siehe
   sollte die veröffentlichte `SHA256SUMS` prüfen — sonst schützt ihn nichts vor
   einer ersetzten Datei.
 * Kein Rate-Limit pro IP auf der Webhook-Route; jeder Versuch wird auditiert.
+* Die **SQL-Konsole** (`/databases/{slug}/sql`) ist bewusst nur lesend und nur
+  für `admin`/`operator` — derselbe Kreis sieht auch die Zugangsdaten der
+  Datenbank. Der Guard lehnt ein zweites Statement, Kommentare,
+  `OUTFILE`/`DUMPFILE`, `FOR UPDATE` und **jeden Backslash** ab (der
+  `mysql`-Client führt `\!` als Shell-Befehl aus, und `paneld` ist root),
+  begrenzt auf 200 Zeilen, 128 KiB und zehn Sekunden und schreibt die gekürzte
+  Abfrage ins Audit-Log. Wer schreiben will, schreibt in die Anwendung.
 * Die Log-Ansicht (`/sites/{slug}/logs`) ist bewusst **lesend für jede Rolle**
   offen, `viewer` eingeschlossen: die Site-Liste zeigt Docroot, Domains und
   Upstream ohnehin, und ein Betreiber, der einen Fehler sucht, soll nicht erst
@@ -331,3 +340,64 @@ Panel-Einstellung — `limit_req_zone` muss in den `http`-Block, siehe
   Anzahl und Akteur `system`; ein Eintrag dieses Laufs ist immer neuer als die
   Grenze und bleibt erhalten. Wer `audit_keep_days` setzt, verkürzt bewusst die
   Nachvollziehbarkeit — die Seite `/audit` zeigt die Frist deshalb an.
+* **Docker ist root-äquivalent und kein Bestandteil des Pakets.** Die `.deb`
+  hängt nicht davon ab, `postinst` fasst es nicht an, und ohne Daemon zeigt
+  `/docker` nur einen Hinweis. Wer `docker.io` nachinstalliert, gibt jedem
+  Prozess mit Zugriff auf `docker.sock` root — auch dem Panel: `paneld` läuft
+  als root und spricht den Socket. Deshalb sind die Verben auf `start`, `stop`,
+  `restart` und `rm` beschränkt, `exec` und `run` aus freier Eingabe gibt es
+  nicht, gelöscht wird nur ein gestoppter Container (kein `--force`, der Daemon
+  lehnt einen laufenden ab, bevor docker aufgerufen wird), und ohne
+  `docker_allowed_prefixes` ist die Seite nur lesend. Jede Aktion läuft durch
+  CSRF-Prüfung und Audit (`docker_action`, `docker_remove`). Veröffentlichte
+  Ports (`-p 8080:80`) schreibt Docker in die eigene iptables-Kette und damit
+  **an `ufw` vorbei**; die Firewall-Seite sieht und blockt sie nicht. Wer
+  Container mit Ports betreibt, bindet sie an `127.0.0.1` oder regelt es mit
+  `ufw-docker` — nicht über das Panel.
+* **Anlegen nur aus einer Vorlage.** `docker_templates` und der mitgelieferte
+  Katalog (`panel-system::catalog`) sind die einzigen Wege, einen Container zu
+  erzeugen: das Formular sendet Vorlage, Name und Tag, alles andere (Image,
+  Ports, Umgebung, Container-Pfade) steht in `panel.toml` — nur root schreibbar,
+  beim Start von `paneld` geprüft — oder im Katalog, der im Binary liegt und in
+  `cargo test` durch dieselben Prüfungen läuft. Damit gibt es kein Feld, in das
+  ein Angreifer ein Image oder `-v /:/host` schreiben könnte; die Host-Seite der
+  Verzeichnisse leitet der Daemon aus dem Containernamen ab
+  (`<root>/docker/<name>/<n>`) und legt sie selbst an. Ports müssen an
+  `127.0.0.1` binden, der Name muss mit einem Präfix aus
+  `docker_allowed_prefixes` beginnen — sonst könnte das Panel den gerade
+  erzeugten Container nicht mehr starten oder stoppen. Fehlt der Name, leitet
+  der Daemon ihn aus Präfix und Vorlage ab; das ist derselbe geprüfte Weg, kein
+  Sonderfall für den Knopf. Jede Anfrage läuft durch CSRF-Prüfung und Audit
+  (`docker_create`, mit Name und Vorlage).
+* **Images und Compose-Stapel sind Admin-Sache.** Ein Image gehört dem Host,
+  nicht einem Konto, und der Docker-Store hat keine Allowlist: `pull` und `rmi`
+  sind deshalb auf `admin` beschränkt (Audit `docker_image_pull`,
+  `docker_image_remove`), `rmi` läuft nie mit `--force` und wird abgelehnt,
+  solange ein Container das Image benutzt. Der Pull startet `docker pull` in
+  einer transienten Unit; die Referenz wird vorher gegen `valid_reference`
+  geprüft, ein Slug entsteht daraus, und der Unit-Name ist systemweit eindeutig
+  — zwei Pulls derselben Referenz laufen nicht nebeneinander.
+* **Compose führt keine Datei aus dem Browser aus.** `docker_stacks` in
+  `panel.toml` (root-schreibbar, beim Start geprüft) ist die einzige Quelle;
+  `paneld` erzeugt daraus `<root>/compose/<stapel>/docker-compose.yml`. Damit
+  gibt es kein Feld für `privileged`, `network_mode: host`, `cap_add`,
+  `devices` oder einen Bind-Mount auf `/` — die Klasse Fehler, die ein
+  YAML-Editor in einem root-ähnlichen Panel eröffnet, existiert nicht. Ports
+  müssen an `127.0.0.1` binden, Container-Pfade sind absolut ohne `..`, und die
+  Host-Seite eines Verzeichnisses ist immer relativ zum Projektverzeichnis und
+  wird vom Daemon angelegt. Die drei Verben (`up`, `down`, `restart`) sind
+  Admin-only und auditiert (`docker_stack_action`); vor `up` prüft
+  `docker compose config --quiet` die erzeugte Datei.
+* **Selbst-Update über apt — abgekoppelt und ohne Browser-Eingabe.** `/update`
+  startet `apt-get install -y [--only-upgrade] <paket>` in einer **eigenen**
+  transienten systemd-Unit (`kodimans-update-panel` bzw. `-docker`). Der Grund
+  ist nicht Bequemlichkeit: ein Panel-Upgrade startet `paneld` neu, ein
+  synchroner Aufruf stürbe mit der Anfrage, die ihn ausgelöst hat. Der Befehl
+  läuft als Argumentvektor (keine Shell), non-interaktiv
+  (`DEBIAN_FRONTEND=noninteractive`, `NEEDRESTART_MODE=a`) und für das Panel mit
+  `--only-upgrade`; das Formular sendet nur `panel` oder `docker`, die
+  Paketnamen sind Konstanten im Daemon. Nur Admins (der Lauf braucht root und
+  startet Dienste neu), CSRF-geschützt, Audit `update_start` mit Ziel. Ein
+  zweiter Start während eines Laufs wird abgelehnt; der Fortschritt steht im
+  Journal (`journalctl -u 'kodimans-update-*'`), also in derselben Quelle, die
+  die Seite zeigt — kein zweiter Kanal, der etwas anderes behaupten könnte.

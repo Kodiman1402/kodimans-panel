@@ -296,6 +296,60 @@ Range-Scan statt eines Full Scans.
 Konsequenz: Ein fehlerhafter Vhost kann die laufende Konfiguration nicht
 zerstören — nginx testet die *gesamte* Konfiguration, nicht nur die neue Datei.
 
+**Vhost-Optionen.** Was der Vhost außer Domains und TLS noch braucht, steht in
+`panel_core::VhostOptions` — ein Objekt, das als JSON in `sites.vhost` liegt
+(Migration 0009), als ein Feld über IPC geht und genau eine `validate` hat:
+`websocket` (Upgrade-Header; **Vorgabe an**, weil die zwei Header für einen
+Upstream ohne WebSocket harmlos sind und ein vergessenes Häkchen jede
+Live-Aktualisierung bricht), `assets_cache` (`expires 7d` +
+`Cache-Control: immutable` für Fingerprint-Assets; aus, weil ein Deploy, das
+`app.css` an Ort und Stelle überschreibt, sonst die alte Datei aus dem
+Browser-Cache zeigt), `max_body_mb` (`client_max_body_size`, 1–4096),
+`timeout_secs` (`proxy_read_timeout`/`proxy_send_timeout`, 5–3600) und
+`rate_limit` (`RateLimit{rps,burst,conns}`). Eine NULL-Spalte oder kaputtes JSON
+fällt auf die Vorgaben zurück: eine Site muss auch nach einer misslungenen
+Migration bearbeitbar bleiben.
+
+**Rate-Limits und die `http`-Ebene.** `limit_req` gehört in den `server`-Block,
+die **Zone** (`limit_req_zone`) aber in `http` — und den besitzt das
+Distributionspaket. `paneld` schreibt deshalb nie in `nginx.conf`, sondern legt
+je Site ein Fragment `<root>/limits/<slug>.conf` mit den beiden
+`limit_*_zone`-Zeilen ab und generiert daraus `conf.d/kodimans-limits.conf`,
+die dort geladen wird, wo das Paket `conf.d` schon einbindet
+(`/etc/nginx/conf.d` in Produktion, `<conf>/conf.d` in der Sandbox; die
+Sandbox-Root-Conf schreibt das Panel selbst und bekommt das `include` mit).
+Zonen heißen `kodimans_<slug>_req`/`_conn`: eine Zone trägt genau eine Rate,
+zwei Sites dürfen sie also nicht teilen. `SiteRemove` löscht das Fragment mit,
+und weil `apply` die Datei **vor** `nginx -t` schreibt, merkt sich der Aufruf
+den vorherigen Inhalt und stellt ihn bei einem Fehlschlag byteweise zurück.
+
+**Pfadregeln.** `SiteSpec::routes` (eine eigene Spalte `sites.proxy_routes`,
+Migration 0011) rendert je Regel ein `location <pfad>` **vor** dem Catch-all:
+nginx wählt den längsten passenden Prefix, die Reihenfolge in der Datei
+dokumentiert also nur die Absicht. `proxy_pass` trägt keinen URI-Teil, damit der
+Pfad beim Upstream ankommt; Header, WebSocket-Upgrade und Timeouts sind
+dieselben wie beim Hauptziel (`proxy_location`). Ein Path muss mit `/` beginnen
+und enden — sonst würde `/api` auch `/apix` fangen.
+
+**Website-Schutz (`Protection`).** Drei Kategorien, jede ein Schalter in
+`VhostOptions.protection` (`Option`, damit „nichts an“ und „Feld fehlt“ derselbe
+Vhost sind):
+
+| Schalter | Rendering | Antwort |
+| --- | --- | --- |
+| `methods` | `if ($request_method !~ ^(GET\|HEAD\|POST\|OPTIONS)$)` | `405` |
+| `guard_paths` | `location ~* /(?:wp-config\.php\|.*\.(?:sql\|bak\|old\|orig\|swp\|zip\|tar\.gz\|tgz))$` | `403` |
+| `block_scanners` | `map $http_user_agent $kodimans_scanner_<slug>` + `if ($…)` | `403` |
+
+`if` wird ausschließlich mit `return` benutzt (Rewrite-Phase, kein
+Dateizugriff). Die `map`-Definition ist ein `http`-Kontext und reist deshalb im
+bestehenden Fragment `<root>/limits/<slug>.conf` mit; `sync_limit_zones`
+schreibt es, wenn `block_scanners` an ist, und löscht das Fragment, wenn weder
+Limit noch Schutz übrig ist. Kein Freitext-Regex, keine externe Regelliste,
+kein ModSecurity — und bewusst keine globale Referrer-Sperre (das leistet
+`hotlink` für Assets). `444` wäre kürzer, hinterlässt aber keine Log-Zeile und
+damit keinen Anhaltspunkt bei einem Fehlalarm.
+
 ## PHP-FPM-Pipeline
 
 `PhpInstaller::apply` läuft in `paneld::apply_site` **vor** `NginxInstaller::apply`,
@@ -352,6 +406,38 @@ Seite rendert „—“ und keine Nullen. Die View rechnet Prozente aus Bytes, d
 kein `f64` über den IPC-Draht muss; `human_uptime` und `human_bytes` sind
 unit-getestet.
 
+### Verlauf (`Request::MetricsHistory`)
+
+`SystemStats` ist ein Blitzlicht. Für den Verlauf schreibt `paneld` jede Minute
+einen Messpunkt (`panel_system::monitor::collect`) und hält dreißig Tage in
+`<root>/metrics.log`:
+
+* **Datei statt Datenbank.** Eine Zeile je Minute ist 1 440 Zeilen am Tag und
+  43 200 im Aufbewahrungsfenster — rund 2 MiB. Gelesen wird per Zeilenfilter;
+  ein linearer Scan von 2 MiB ist billiger als der Socket-Rundlauf, durch den
+  die Antwort ohnehin muss. SQLite hätte in `paneld` einen C-Build und ein
+  Schema zu migrieren bedeutet, für eine Abfrage, die ein Filter ist.
+* **Zeilenformat** `ts load cpu mem_used mem_total disk_used disk_total`, `-`
+  für unbekannt. Kein Header, feste Feldzahl: ein Parser, der eine kaputte
+  Zeile überspringt statt die ganze Seite scheitern zu lassen.
+* **Prunen per Rewrite**: `<datei>.tmp` schreiben, dann `rename` — ein Leser
+  sieht die alte oder die neue Datei, nie eine halbe. Läuft stündlich im
+  Sampler, nicht bei jedem Aufruf.
+* **Aggregation im Daemon**: `monitor::buckets` mittelt auf höchstens 360
+  Punkte je Graph (bei 1 h bleibt es bei Minutenwerten, bei 30 Tagen sind es
+  Zweistundenschnitte). Leere Eimer fehlen — ein Ausfall bleibt eine Lücke und
+  wird nicht als Nullinie gezeichnet.
+* **Alarme** sind reine Funktionen über die letzten drei Messungen:
+  `open_notices` öffnet `cpu-high`/`memory-high`/`load-high`, `cleared_topics`
+  schließt sie erst unterhalb der Grenze minus fünf Prozentpunkte (Hysterese;
+  sonst flattert ein Host an der Grenze). Die Last wird pro Kern gemessen. Der
+  Sampler legt die Topics in `DaemonState::events`, der bestehende
+  Zehn-Minuten-Scan versendet sie über `notify` — ein Versandweg, ein Zustand.
+
+Die Seite `/monitoring` ist serverseitig gerendert: vier `<polyline>`-Graphen
+mit gestrichelter Grenzlinie, KPI-Karten und eine Tabelle der letzten 30
+Minuten. Das Zeitfenster ist eine Whitelist (`1|24|168|720` Stunden).
+
 Warnkacheln entstehen im Web-Layer aus drei Quellen: `warnings` der Diagnose
 (Sites im Status `error`, fehlende Pfade), `CertificateList` (≤ 30 Tage, auch
 abgelaufene) und `BackupList` (jüngste Kopie > 48 h alt, oder gar keine).
@@ -363,13 +449,31 @@ zu ersetzen.
 Panel. Die Anleitung dort (`docs/INSTALL-UBUNTU.md`, Abschnitt 4.4) zeigt die
 Bremse vor dem Login der UI; für Sites ist sie eine Host-Entscheidung.
 
+**Erreichbarkeit ist ein Cache, kein Graph.** `crates/paneld/src/uptime.rs`
+prüft in einem eigenen Thread (`spawn`, 20 s nach dem Start, dann alle 60 s)
+je Site `http://127.0.0.1:<port>/` mit `Host: <domain>` und je Unit des
+Dienst-Katalogs `systemctl is-failed`. Das Ergebnis liegt als
+`Mutex<uptime::Health>` in `DaemonState`; `Request::Uptime` liest ihn nur aus.
+Kein Request-Pfad öffnet je einen Socket zu einer Site — eine Seite, die auf
+einen hängenden Upstream wartet, wäre der Fehler, den sie melden soll. Je Lauf
+werden höchstens acht Sites geprüft (Round-Robin-Cursor), damit ein Timeout
+nicht den ganzen Lauf verlängert. `UptimeState` ist dreiwertig (`up`, `pending`,
+`down`): `pending` heißt „noch nicht geprüft“ und wird auf beiden Seiten als
+solches beschriftet, nie als „erreichbar“. Erreichbarkeit ist bewusst
+**orthogonal** zum nginx-Zustand:
+„geladen“ sagt nichts darüber, ob die Site antwortet (ein 502 ist geladen).
+Einen Verlauf gibt es in V1 nicht; `metrics.log` bleibt der einzige Zeitreihen-
+Speicher, und der kennt Sites nicht.
+
 ## Benachrichtigungen
 
 `panel_system::notify` ist die halbe Seite, die nicht die Oberfläche ist: Wer
 nicht hinsieht, erfährt von einem vollen Speicher nichts. `paneld` scannt alle
 zehn Minuten (`crates/paneld/src/alerts.rs`) Backup-Alter, Zertifikate,
-Speicherplatz, Firewall-Zustand und ACME-Fehler und vergleicht das Ergebnis mit
-dem Zustand in `<root>/notify.json`.
+Speicherplatz, Firewall-Zustand, ACME-Fehler sowie den Erreichbarkeits-Cache
+(`site-down:<slug>` ab drei Fehlschlägen, `unit-failed:<unit>` aus
+`systemctl is-failed`) und vergleicht das Ergebnis mit dem Zustand in
+`<root>/notify.json`.
 
 Die Buchhaltung ist pro **Thema**, nicht pro Lauf: ein neues Thema wird einmal
 gemeldet (ab `notify_min_level`), ein verschwundenes einmal als erledigt. Ohne
@@ -377,12 +481,502 @@ diesen Vergleich ergäbe ein voller Speicher 144 Mails am Tag und würde nach
 einer Woche gefiltert. Nach einer fehlgeschlagenen Zustellung wird das Thema
 *nicht* als gemeldet vermerkt — der nächste Lauf versucht es erneut.
 
-Zustellung ist ein Prozess, keine Bibliothek: `sendmail -t` (Header im Body)
-beziehungsweise `curl --data-binary @-`. Beide Pfade sind konfigurierbar und in
-Tests durch Stubs ersetzt; ein kaputter Kanal macht höchstens die Benachrichtigung
-kaputt, nie den Daemon. Die Weboberfläche liest `notify.json` direkt (der
-Daemon hält beim Senden keinen Lock, den die Statusseite braucht) und bietet
-einen auditierten Testknopf.
+Zustellung ist ein Prozess, keine Bibliothek: `sendmail -t` (Header im Body),
+`curl --data-binary @-` für den Webhook und `curl --data-urlencode text@-` für
+**Telegram** (`chat_id` + `text` als Formularfelder; der Bot-Token steckt in der
+URL, deshalb ersetzt jede Fehlermeldung ihn durch `<token>`). Alle drei Pfade
+sind konfigurierbar und in Tests durch Stubs ersetzt; ein kaputter Kanal macht
+höchstens die Benachrichtigung kaputt, nie den Daemon. Die Weboberfläche liest
+`notify.json` direkt (der Daemon hält beim Senden keinen Lock, den die
+Statusseite braucht) und bietet einen auditierten Testknopf.
+
+**SMTP ohne MTA.** Mit `notify_smtp_bin` + `notify_smtp_account` geht dieselbe
+Nachricht über `msmtp -a <account> -t` statt über `sendmail`: dieselbe Kopfzeilen
+(`To:`, `Subject:`, `Content-Type: text/plain`), dieselbe Pipe auf stdin, nur ein
+anderes Binary. Der Grund ist die Credential-Frage — Host, Benutzer und Passwort
+stehen in `/etc/msmtprc` (`0600 root`), `panel.toml` (für die UI lesbar) nennt
+nur den Kontonamen, und das Panel liest die Datei nie. Die beiden Schlüssel
+gelten nur zusammen (`validate` verweigert eine Hälfte), und der Kontoname wird
+vor dem Start geprüft: `msmtp -a` liest ihn aus argv, ein führendes `-` wäre
+eine Option. Ohne die beiden Schlüssel bleibt `sendmail` der Weg — eine
+bestehende Installation ändert sich nicht, weil das Panel einen Kanal
+dazugelernt hat.
+
+**Abos je Ereignisklasse.** `EventClass::{Certificate, Backup, Monitor, Site,
+Access, Other}` wird aus dem Thema abgeleitet (`cert:<slug>` → Certificate,
+`backup-*` → Backup, `disk`/`cpu-high` → Monitor, `site-*`/`deploy-*` → Site,
+`login-*`/`fail2ban-*` → Access, `unit-failed:<unit>` → Other).
+`notify_events` leer heißt „alles“; eine
+nicht abonnierte Klasse wird schon in `plan` verworfen, damit sie nicht als
+gemeldet gilt und später nachgeliefert wird. `Other` geht **immer** raus: eine
+Meldung, die das Panel nicht einordnen kann, darf nicht die sein, die
+verschwindet.
+
+**Ohne Neustart.** `/notifications` rendert die Schlüssel über
+`panel_system::NotifySettings` in das `panel.toml`-Dokument (Kommentare bleiben),
+schickt das Ergebnis als `Request::ConfigWrite` an den Daemon und danach
+`Request::NotifyReload`; der Daemon baut nur den `Notifier` neu, nicht die
+übrige `Config` — nginx-Pfade, Ports und Socket sind unter laufenden Anfragen
+nicht tauschbar. Der Zustand in `notify.json` bleibt, ein Reload meldet ein
+offenes Thema also nicht erneut. Ist der Daemon nicht erreichbar, bleibt die
+Datei unverändert und die Seite sagt das, statt `stored` zu melden.
+
+## Panel-Einstellungen
+
+`/settings` ist die einzige Stelle, an der `panel.toml` aus der Oberfläche
+geändert wird — geschrieben wird sie aber nicht von der UI. `panel-web` läuft als
+`panelweb`, und `ProtectSystem=strict` macht `/etc` für diese Unit read-only;
+`/etc/kodimans` in ihre `ReadWritePaths` aufzunehmen wäre der falsche Weg, weil
+ein kompromittiertes Frontend dann `profile`, `root`, `sites_enabled` oder
+`php_etc` umlenken könnte — Werte, die der Daemon beim nächsten Start als root
+auflöst. Deshalb rendert `panel-web` das Dokument (`Settings::render`) und
+schickt es als `Request::ConfigWrite` an `paneld`; nur `paneld.service` darf
+`/etc/kodimans` schreiben. 0.2.x hatte es umgekehrt, und jeder Speichervorgang
+auf einem echten Host endete mit „I/O error on
+/etc/kodimans/panel.toml.tmp: Read-only file system (os error 30)“.
+
+`panel_system::settings` bearbeitet `panel.toml` mit `toml_edit`: nur die
+verwalteten Schlüssel werden gesetzt oder entfernt, Kommentare und fremde
+Schlüssel bleiben stehen. Der Daemon prüft das zugesandte Dokument vor dem
+Schreiben (`write_config` lehnt ab, was ohne `profile` auf `local-nginx`
+zurückfiele) und schreibt atomar (`<datei>.toml.tmp` + `rename`, Modus `0640`).
+Jeder Wert wird vor dem Schreiben *und* beim nächsten `Config::load` geprüft;
+ein handgeschriebener Unsinn in der Datei wird damit nicht zur Laufzeit zum
+Rätsel.
+
+Drei Werte wirken sofort, weil sie in `AppState.policy` (`RwLock<Policy>`)
+liegen: die Sitzungsdauer (Cookie-`Max-Age` und `sessions.expires_at`), die
+Passwort-Mindestlänge (`panel_core::validate_password_with`; die harte
+Untergrenze 8 und die Wortliste bleiben) und der Adressfilter. `listen`,
+`audit_keep_days` und `timezone` brauchen einen Neustart — die Seite schreibt
+das an jedes Feld, statt es zu verschweigen; `TZ` und `tzset()` werden beim
+Start gesetzt.
+
+Der **Adressfilter** ist eine Middleware, keine Prüfung in `guard_*`: auch
+`/login` und jede Leseseite sind ohne Sitzung erreichbar. Eine leere Liste
+erlaubt alles; ist eine gesetzt, wird eine unbekannte Peer-Adresse abgelehnt
+(„konnte ich nicht lesen“ darf nicht „erlaubt“ heißen). `/healthz` bleibt offen,
+weil ein Proxy auf demselben Host aus Loopback prüft — genau der Adresse, die
+ein externer Filter ausschließt.
+
+## API-Tokens
+
+Ein Token ist ein zweiter Weg, dieselben Rechte zu bekommen — ohne das
+Panel-Passwort in ein Skript zu schreiben. Migration 0008 legt
+`api_tokens` an; gespeichert ist nur der **SHA-256** des Geheimnisses, der Token
+selbst (`kp_` + 256 Bit) erscheint genau einmal in der Antwort, die ihn erzeugt.
+Ein verlorener Token wird ersetzt, nie wiederhergestellt.
+
+`state::session` liest zuerst `Authorization: Bearer` und dann das Cookie; der
+Header gewinnt, damit ein Client nicht versehentlich mit gemischten Rechten
+läuft. Die Sitzung trägt `Option<TokenAuth>` mit ihren Scopes, und `can_write`
+/`is_admin` prüfen Scope **und** Rolle — ein `admin`-Scope auf dem Token eines
+`viewer`-Kontos bleibt ein `viewer`. Beim Anlegen klemmt `Scope::ceiling(role)`
+die Auswahl (`read` ist immer dabei); die Laufzeit ist optional.
+
+CSRF entfällt für Bearer-Aufrufe: ein Token wird explizit mitgeschickt, keine
+fremde Seite kann es für einen Browser unterschieben. Unbekannte, abgelaufene
+und widerrufene Tokens antworten einem Maschinen-Client mit `401` statt mit
+einem Redirect auf eine HTML-Anmeldung, die er nicht befolgen kann.
+`last_used_at` wird bei jedem Aufruf gestempelt, damit ein vergessener Token
+auffällt; Admins sehen alle Tokens und können fremde widerrufen.
+
+## Projekte (Node, Python, Go)
+
+Eine Site kann eine Anwendung sein. `panel_core::AppProject` beschreibt sie —
+Laufzeit, Version, Startbefehl, Umgebung, Port — und liegt als JSON in
+`sites.project` (Migration 0010), aus demselben Grund wie `sites.vhost`: ein
+Objekt, ein Formular, eine `validate`, die der Daemon erneut ausführt.
+
+`panel_system::project::ProjectInstaller::apply` schreibt
+`<units>/kodimans-<slug>.service` atomar, ruft `systemctl daemon-reload`,
+`enable` und `restart` und stellt bei einem Fehler die vorherige Datei byte-genau
+wieder her. `<units>` ist in Produktion `/etc/systemd/system` (nur dort liest
+systemd) und in der Sandbox `<root>/units`; dort wird die Datei geschrieben und
+der Bericht sagt `written`, statt einen Reload zu behaupten.
+
+Was in der Unit steht, ist Absicht:
+
+* `WorkingDirectory` ist das aktive Release, `ExecStart` der Befehl des
+  Betreibers. `ExecStart` ist keine Shell — systemd zerlegt die Zeile selbst —,
+  trotzdem lässt `AppProject::validate` nur druckbares ASCII ohne `%` zu, weil
+  `%` ein systemd-Specifier ist und ein Zeilenumbruch eine zweite Direktive wäre.
+* `User`/`Group` sind `web_user` (das Release gehört ihm), ohne `web_user` —
+  das ist der Dev-Sandbox — `DynamicUser=yes`. Ein dynamischer Benutzer könnte
+  ein Release, das nicht world-readable ist, nicht lesen.
+* `ProtectSystem=strict` mit `ReadWritePaths=<site_root>`: das Site-Verzeichnis
+  ist der einzige Ort, an den die Anwendung schreiben darf. Dazu
+  `NoNewPrivileges`, `PrivateTmp`, `PrivateDevices`, `ProtectHome`,
+  `ProtectKernel*`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`,
+  `RestrictNamespaces`, `CapabilityBoundingSet=` (leer),
+  `SystemCallFilter=@system-service`.
+* `MemoryDenyWriteExecute` fehlt **bewusst**: V8 und PyPy legen ausführbaren
+  Speicher an, die Direktive würde jedes Node-Projekt brechen.
+
+`PORT` kommt aus dem Portfeld (1024–65535 — ein Projekt bindet keinen
+privilegierten Port); eine zweite Definition über die Umgebung lehnt die
+Validierung ab. Der Status (`Request::ProjectStatus`) liest den Port aus der
+gerenderten Datei zurück und probiert ihn: „läuft“ und „antwortet“ sind zwei
+verschiedene Aussagen.
+
+**Verdrahtung.** Speichern macht zwei Schritte in dieser Reihenfolge: Unit
+(`ProjectApply`), dann Vhost (`SiteApply` mit `SiteKind::ReverseProxy` auf
+`127.0.0.1:<port>`). Andersherum stünde ein Vhost auf einen Port, an dem noch
+nichts lauscht. Scheitert der zweite Schritt, bleibt das Projekt gespeichert,
+die Site steht auf `error` und die Seite sagt, welche Hälfte fehlt. Jeder Deploy
+(`DeployCommit`, `GitPull`, `SiteRestore`) startet die Unit neu, und `SiteRemove`
+löscht sie mit — eine Unit, die ihre Site überlebt, würde ein Programm ohne
+Release weiterstarten.
+
+## Container (Docker)
+
+`/docker` ist bewusst Beiwerk: auf einem Webhosting-Panel laufen die Sites in
+nginx, nicht in Containern. Was die Seite kann, ist wenig und absichtlich so:
+
+* **Lesen.** `docker ps -a` mit einer Pipe-getrennten `--format`-Zeile.
+  Kaputte Zeilen, Namen außerhalb `[A-Za-z0-9][A-Za-z0-9_.-]*` und IDs, die
+  nicht hexadezimal sind, werden übersprungen — ein Container-Name kommt aus
+  einem Image und ist damit Fremdeingabe, auch wenn er kein Pfad wird.
+* **Log.** `docker logs --tail <n>` für **einen** Container, geöffnet über
+  `?id=`; der Daemon klemmt auf 500 Zeilen.
+* **Vier Verben.** `start`, `stop`, `restart`, `rm`. Gelöscht wird nur, was
+  gestoppt ist: `--force` gibt es nicht, damit ein Doppelklick nicht den
+  laufenden Container trifft — der Daemon verweigert ihn, bevor docker
+  überhaupt aufgerufen wird. Kein `exec`, kein `run` aus freier Eingabe.
+  `reload` gibt es für einen Container nicht und wird abgelehnt.
+* **Images.** `docker images` mit derselben Pipe-Form (ID, Repository, Tag,
+  Größe, Alter), dazu `pull` und `rmi`. Beide sind Admin-Sache: ein Image
+  gehört dem Host, und keine Allowlist grenzt den Docker-Store ein. `rmi` läuft
+  **nie** mit `--force` und wird abgelehnt, solange ein Container das Image
+  benutzt — ein Container, dessen Image verschwindet, ist eine Seite, die über
+  ihren Inhalt lügt. Ein Pull kann Minuten auf eine Registry warten und läuft
+  deshalb in einer eigenen transienten Unit (`kodimans-docker-pull-<slug>`,
+  `systemd-run --collect`); die Seite liest danach `ActiveState` und den
+  Journal-Tail, genau wie `/update` es für `apt-get` tut. Ohne systemd gibt es
+  keinen Pull — der Knopf fehlt dann nicht, die Fehlermeldung nennt den Grund.
+* **Compose-Stapel.** `docker_stacks` in `panel.toml` beschreibt einen Stapel
+  als Liste von Diensten (Name, Image, Tag, Ports, Container-Pfade, `KEY=value`).
+  Die `docker-compose.yml` **erzeugt** der Daemon daraus unter
+  `<root>/compose/<stapel>/docker-compose.yml`; ein YAML-Dokument aus dem
+  Browser gibt es nicht, weil jede Zeile davon (`privileged`,
+  `network_mode: host`, `cap_add`, Bind-Mounts) ein Weg zu root ist. Die
+  Werte laufen durch dieselben Prüfungen wie eine Vorlage, die Host-Seite
+  eines Verzeichnisses ist relativ (`./<dienst>/<n>`) und entsteht vorher. Die
+  drei Verben sind `up -d`, `down` (Volumes bleiben) und `restart`; jeder Lauf
+  geht als `kodimans-compose-<stapel>` an `systemd-run`, weil `up` Images
+  ziehen darf. Vor dem Start prüft `docker compose config --quiet` die
+  erzeugte Datei — ein Handedit wird zur Meldung, nicht zu einem halb
+  gestarteten Stapel. Fehlt das Compose-Plugin (auf Debian
+  `docker-compose-v2`), sagt die Karte das und bietet keine Knöpfe.
+* **Anlegen aus einer Vorlage.** Es gibt zwei Quellen, einen Weg: eine
+  `[[docker_templates]]`-Zeile in `panel.toml` und den Katalog, den das Panel
+  mitbringt (`panel-system::catalog`: nginx, redis, adminer, whoami). Beide
+  beschreiben Image, Tag, Ports, Umgebung und Container-Pfade; das Formular
+  sendet nur Vorlage, Name und Tag (`DockerCreate`). Kein Feld der Seite kann
+  ein Image oder einen Host-Pfad setzen: Ports müssen an `127.0.0.1` binden, und
+  die Host-Seite eines Verzeichnisses leitet `paneld` aus dem Containernamen ab
+  (`<root>/docker/<name>/<n>`, angelegt vor `docker run`). Bleibt der Name leer,
+  leitet der Daemon `<präfix><vorlage>-1` ab und zählt bis zur ersten freien
+  Nummer — geprüft, bevor ein Verzeichnis entsteht. Eine konfigurierte Vorlage
+  gewinnt gegen den Katalog-Eintrag desselben Namens; der Katalog enthält nur
+  zustandslose Images ohne Zugangsdaten (Datenbanken brauchen ein Passwort und
+  gehören in `panel.toml`). Die Vorlagen prüft `Config::validate` beim Start;
+  der Katalog ist Code, also prüft ihn `cargo test` mit denselben Funktionen —
+  eine Vorlage oder ein Katalog-Eintrag, den docker ablehnen würde, wäre ein
+  Knopf, der immer scheitert.
+* **Allowlist.** Adressierbar ist nur, was in der aktuellen `ps`-Liste steht
+  **und** dessen Name mit einem Präfix aus `docker_allowed_prefixes` beginnt.
+  Ohne Präfix ist die Seite schreibgeschützt — und ohne Präfix gibt es auch
+  keine Vorlagen, weil das Panel den eben erzeugten Container nicht starten
+  könnte. Ein veralteter Seitenaufruf kann keinen Container treffen, der nicht
+  mehr existiert. Die Adresse ist die 12-stellige Kennung aus `docker ps`, aber
+  jeder Präfix davon wird akzeptiert, solange er genau einen Container trifft
+  (`panelctl docker remove` mit der 64-stelligen ID aus `docker inspect` ist
+  derselbe Aufruf); mehrdeutige Eingaben werden abgelehnt statt geraten.
+
+Ein fehlender Daemon (oder ein falscher `docker_bin`) ist ein Zustand:
+`available: false` plus die Meldung von docker, keine Ausnahme. Die Seite zeigt
+dann den Hinweis statt einer leeren Tabelle, und `/services` bleibt der Ort für
+den Dienst selbst.
+
+Das Panel **hängt nicht von Docker ab**: die `.deb` nennt es nicht, `postinst`
+fasst es nicht an, und ohne Daemon zeigt `/docker` nur einen Hinweis. Wer den
+Daemon will, kann ihn über `/update` installieren (`docker.io`, oder `docker-ce`
+aus Dockers Repository, wenn es eingetragen ist) — das ist ein Knopf mit
+Bestätigung, kein Automatismus beim Paket-Upgrade. Zwei Dinge, die dabei leicht
+übersehen werden: `docker.sock` ist root-äquivalent (siehe `SECURITY.md`), und
+veröffentlichte Ports schreibt Docker in die eigene iptables-Kette — an `ufw`
+vorbei.
+
+**Auslastung und Inventar sind Zugaben, keine Voraussetzung.** `report()` fragt
+nach `ps` und `images` zusätzlich `docker stats --no-stream`, `docker volume ls`
+und `docker network ls`. Jeder dieser drei Aufrufe darf scheitern, ohne dass die
+Seite scheitert: der Fehler wird zu einem Satz in `inventory_note`, die
+Container-Liste bleibt stehen. `--no-stream` ist der teuerste Aufruf
+(ungefähr eine Sekunde, weil docker zwei Messpunkte braucht) und wird deshalb
+nur für die Container-Tabelle verwendet; ein gestoppter Container hat keinen
+Messpunkt und zeigt `—`. Volumes und Netzwerke sind auf `MAX_INVENTORY = 50`
+gekappt — ein Host mit 400 Volumes bekommt eine Zahl, keine 400 Tabellenzeilen.
+
+**Speicherbelegung (`docker system df`).** Die Karte liest die *Tabelle* des
+Befehls, nicht `--format`: das Flag gibt es für `system df` erst ab Docker 25,
+und die Tabelle druckt seit 1.x dieselben vier Zeilen. Gelesen wird von rechts
+(`TOTAL`, `ACTIVE`, `SIZE`, `RECLAIMABLE`, davor der Typ), weil nur `TYPE`
+Leerzeichen enthält (`Local Volumes`, `Build Cache`); die Prozent-Angabe wird in
+beiden Formen akzeptiert (`800MB (66%)` und eine eigene Spalte). Größen bleiben
+dockers Strings — sie in Bytes umzurechnen würde eine Genauigkeit erfinden, die
+der Befehl nicht hat. Die Karte hat **keinen** Prune-Knopf: `docker system prune`
+löscht jedes Image, das kein Container benutzt, und das ist eine Entscheidung,
+keine Aufräumgeste. `panelctl docker df` und `verify-vm.sh` drucken dieselben
+Zeilen.
+
+**Registry-Anmeldungen (41).** Das Panel speichert kein Registry-Passwort. Die
+Seite zeigt die Server aus `<docker config dir>/config.json` (nur den Namen und
+„hat Zugangsdaten“ — das `auth`-Feld ist `base64(user:password)` und wird nie
+gelesen) und schickt das Formular an `docker login --username … \
+--password-stdin`; das Passwort reist über stdin, nicht über die Kommandozeile,
+und landet ausschließlich in dockers eigener Datei (`0600`). Ein zweiter
+Speicherort wäre ein neues Geheimnis mit eigener Rotation — genau das vermeidet
+dieser Zuschnitt. `docker logout <server>` entfernt den Eintrag wieder. Nutzt
+der Host einen `credsStore`/`credHelpers`, sagt die Seite das, weil die Liste
+dann unvollständig aussieht, obwohl die Anmeldungen funktionieren.
+
+**`daemon.json` (42) ist die eine Ausnahme mit Neustart.** Die Datei entscheidet
+über jeden Container auf dem Host, also gilt ein Wartungsfenster-Muster statt
+„schreiben und hoffen“: `panel_system::dockerdaemon` liest die Datei, merged nur
+die modellierten Schlüssel (fremde Schlüssel und fremde `log-opts` bleiben, und
+die Seite nennt sie), schreibt über `…tmp` + `rename`, startet
+`systemctl restart docker` und fragt `docker version`. Antwortet der Daemon
+nicht, wird die vorherige Datei zurückgeschrieben und erneut gestartet — ohne
+diesen Schritt bräuchte ein Tippfehler Konsolenzugang, weil `dockerd` mit einer
+kaputten Datei nicht mehr startet. Ohne Änderung passiert nichts: ein Neustart
+ohne Grund stoppt nur Container. Der CLI-Befehl `panelctl docker daemon` liest
+nur, weil Speichern alle Container trifft und die Warnung dazugehört.
+
+Geschrieben wird in diesem Bereich sonst **nichts**: `docker volume rm`/`prune`
+löscht Daten, die danach keine Seite mehr zeigen kann. Das bleibt der Shell.
+
+## Paket-Updates (`/update`)
+
+Zwei Dinge altern auf einem Panel-Host: das Panel selbst und — wenn es läuft —
+Docker. `/update` zeigt für beide die installierte Version und den Kandidaten
+von apt (`apt-cache policy`) und startet das Upgrade auf Knopfdruck. Drei
+Entscheidungen prägen `panel_system::update`:
+
+* **Der Lauf ist abgekoppelt.** `apt-get install kodimans-panel` startet
+  `paneld` aus seinem Maintainer-Skript neu. Ein synchroner Aufruf würde von
+  genau dem Upgrade beendet, das er angefordert hat, und die Seite zeigte einen
+  abgebrochenen Request statt ein Ergebnis. `Updater::start` übergibt den Befehl
+  deshalb an `systemd-run` (transiente Unit `kodimans-update-panel` bzw.
+  `kodimans-update-docker`) und antwortet sofort; die Seite liest danach
+  `ActiveState` der Unit und den Journal-Tail (`journalctl -u`). Die Unit landet
+  in `system.slice`, nicht unter `paneld.service` — sonst risse der Neustart des
+  Daemons sie mit, und `KillMode=mixed` würde genau den Lauf beenden, der den
+  Neustart ausgelöst hat. Die Unit läuft mit `--collect`, damit keine
+  Unit-Leichen bleiben — das Journal behält den Namen, also bleibt der letzte
+  Lauf lesbar.
+* **Nichts aus dem Browser erreicht apt.** `target` ist `panel` oder `docker`
+  (geschlossene Liste, im Daemon erneut geprüft); Paketnamen, Flags und
+  Unit-Namen sind Konstanten. `kodimans-panel` wird mit `--only-upgrade`
+  aktualisiert (ein Update-Knopf darf kein verstecktes „installiere mich“ sein),
+  Docker mit einem normalen `install -y` — dort *ist* die Installation das Ziel.
+* **Der Index wird bewusst aufgefrischt.** `apt-cache policy` antwortet aus den
+  Listen, die `apt-get update` zuletzt geschrieben hat. Listen von vor einer
+  Woche heißen: die Seite zeigt eine Version, die es nicht mehr gibt, und
+  verschweigt die, die es gibt. Deshalb läuft `apt-get update` als
+  `ExecStartPre` in jeder Update-Unit — ein `--property=ExecStartPre=…` mit
+  einem Argumentvektor, weiter ohne Shell — und `Updater::refresh`
+  (`Request::UpdateRefresh`, Knopf „Index aktualisieren“, `panelctl update
+  refresh`) tut nichts anderes: eine eigene transiente Unit
+  `kodimans-update-index`, die keine Installation anstößt. Ohne diesen Weg
+  bliebe der Fall „nichts wird angeboten, obwohl es etwas gibt“ eine Sackgasse,
+  weil ohne Angebot auch kein Knopf erscheint. Läuft schon ein Lauf, lehnen
+  Refresh und Upgrade einander ab, statt um den dpkg-Lock zu konkurrieren.
+
+Docker ist der Sonderfall: ein Host mit Dockers eigenem Repository hat
+`docker-ce`, alle anderen `docker.io`, und beide Pakete stellen
+`/usr/bin/docker` bereit. `Target::state` nimmt deshalb das **installierte**
+Paket und fällt nur dann auf „installierbar“ zurück, wenn keines installiert
+ist — sonst legte das Panel das zweite Paket über das erste.
+
+apt läuft non-interaktiv (`DEBIAN_FRONTEND=noninteractive`,
+`NEEDRESTART_MODE=a`, `APT_LISTCHANGES_FRONTEND=none`) und wartet bis zu 120
+Sekunden auf den dpkg-Lock, weil `unattended-upgrades` ihn morgens hält. Läuft
+bereits eine Unit, wird ein zweiter Start abgelehnt; ist das Ziel aktuell, sagt
+die Seite das, statt apt sinnlos zu starten. Ein Host ohne `apt-get` ist ein
+Zustand (`available: false` plus Hinweis), kein Fehler.
+
+Dieselben drei Anfragen (`UpdateStatus`, `UpdateStart`, `UpdateRefresh`) gehen
+auch über die Konsole: `panelctl update status`, `panelctl update start
+panel|docker`, `panelctl update refresh`. Das ist
+kein zweiter Weg an der Prüfung vorbei — es sind dieselben IPC-Aufrufe, die die
+Seite auslöst (Prüfungen, Ablehnungen und Unit-Anlage eingeschlossen), nur ohne
+Browsersitzung. Der Nachweis auf der Test-VM läuft so, weil dort niemand ein
+Passwort in ein Formular tippt und ein Passwort-Reset ein Konto anfassen würde.
+
+## Remote-Backups
+
+Ein Backup, das nur auf der Maschine liegt, die es schützt, ist keines.
+`/backups/remote` kopiert das lokale Backup-Verzeichnis auf einen zweiten Host —
+über **`rclone`**, nicht über einen eigenen S3-Client. `rclone` spricht S3,
+SFTP, WebDAV und ein Dutzend weiterer Backends, wiederholt Fehlversuche selbst
+und wird vom Betreiber in `rclone.conf` konfiguriert. `panel.toml` trägt nur das
+Ziel (`remote_backup_target`, `remote:pfad`), die Aufbewahrung
+(`remote_backup_keep`, 1–365, Vorgabe 7) und den Pfad zum Binary. Credentials
+stehen nie in `panel.toml` und damit nie in einem Panel-Backup.
+
+Was das Panel selbst besitzt, ist der Teil, der root und das lokale Verzeichnis
+braucht:
+
+* **Ziel validieren.** Kein Leerzeichen, kein Steuerzeichen, kein `..` als
+  Pfadkomponente, kein führendes `-` (das wäre eine Option). Das Ziel wird als
+  *ein* Argument übergeben; die Prüfung verhindert trotzdem, dass ein Tippfehler
+  in `panel.toml` beim nächsten Lauf zum Rätsel wird.
+* **Dateinamen sind keine Pfade.** Nur `[A-Za-z0-9._-]`, kein führender Punkt,
+  höchstens 128 Zeichen — und für `download`/`delete` zusätzlich das Muster,
+  das das Panel selbst vergibt (`panel-…`, `paneld-etc-…`, `nginx-sites-…`,
+  `www-…`). Ein Name aus einem fremden Bucket kann so nicht zu einem Pfad
+  werden.
+* **Erst kopieren, dann prunen.** `RemoteBackupUpload` nimmt die neueste lokale
+  Kopie, lädt sie hoch und wendet danach die Aufbewahrung an. Schlüge der Upload
+  fehl, wäre nichts gelöscht.
+* **Fremdes bleibt liegen.** Gepruned werden nur Dateien mit dem Panel-Muster;
+  ein geteiltes Prefix (`s3:bucket/kodimans`) kann auch etwas anderes enthalten,
+  und „alles im Prefix löschen“ wäre ein Unfall.
+* **Download landet lokal.** `RemoteBackupDownload` legt die Kopie in das lokale
+  Backup-Verzeichnis; von dort greift der bestehende `SiteRestore`-Weg. Das
+  Panel baut keine zweite Wiederherstellung.
+
+Der Bericht ist ein Zustand, kein Fehler: ohne Ziel (`configured: false`), ohne
+`rclone` oder bei unlesbarem Ziel steht der Grund in `note`, und die Seite
+erklärt, welche zwei Schlüssel das ändern. Jede Aktion steht im Audit
+(`backup_remote_upload`, `_prune`, `_download`, `_delete`).
+
+## SFTP-Konten
+
+`/sites/{slug}/sftp` gibt einer Site Dateizugriff ohne FTP-Daemon: `sshd` ist
+schon da, ist auditiert, und sein `Match`-Block ist die einzige Konfiguration,
+die ein Betreiber am nächsten Tag auf der Shell wiedererkennt.
+
+Je Konto entsteht ein Systembenutzer `kd_<slug>_<name>` (lange Slugs bekommen
+einen FNV-1a-Suffix, weil `LOGIN_NAME_MAX` 32 Zeichen ist), ein Home
+`<site_root>/sftp/<name>` und ein `Match`-Block in
+`<sshd_config.d>/kodimans-sftp-<slug>.conf`. Das Chroot ist
+`<site_root>/sftp` — **nicht** das Release: dort liegen `.env`, Deploy-Keys und
+`protect/htpasswd`, und ein SFTP-Konto hat darin nichts zu suchen. Das
+Chroot-Verzeichnis gehört root und ist `0755`; sshd verweigert ein Verzeichnis,
+in das der eingesperrte Benutzer schreiben kann.
+
+Ein Block sieht so aus:
+
+```
+Match User kd_demo_anna
+    ChrootDirectory "/var/www/demo/sftp"
+    ForceCommand internal-sftp
+    AuthorizedKeysFile "/var/www/demo/sftp/anna/.ssh/authorized_keys"
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    PermitTTY no
+    AllowAgentForwarding no
+    AllowTcpForwarding no
+    X11Forwarding no
+```
+
+**Nur öffentliche Schlüssel.** Ein Passwort müsste durch den IPC-Rahmen und in
+`chpasswd`; ein Schlüssel ist eine Textzeile, die man löschen kann.
+`authorized_keys` und `.ssh` gehören **root** (`0600`/`0700`) — gehörten sie dem
+Konto, könnte es sich einen Schlüssel nachlegen und ein Entfernen überleben.
+`PublicKey::parse` akzeptiert nur `TYPE BLOB [COMMENT]`: ein `options`-Feld
+davor (`command="…"`) würde aus einem Key eine Remote-Shell machen und wird
+verworfen. Höchstens fünf Schlüssel je Konto, zehn Konten je Site.
+
+Die Kontenliste für das neu gerenderte `sshd`-File kommt aus `getent passwd`,
+nicht aus dem Request — das System ist die Wahrheit, und eine Datei, die ein
+Konto doppelt oder gar nicht nennt, wäre schlimmer als ein fehlgeschlagener
+Reload. Danach `systemctl reload ssh` (Fallback `sshd`). Fehlt das `Include`
+für `sshd_config.d` oder fehlt `useradd`, ist das ein Zustand:
+`available: false` plus Grund, keine Ausnahme.
+
+Entfernen löscht Benutzer, `Match`-Block und `.ssh`; die Dateien im Home bleiben
+liegen. Daten zu löschen ist eine eigene Entscheidung, die die Seite dem
+Betreiber nicht abnimmt.
+
+## Host-SSH-Einstellungen (`/security/ssh`)
+
+Vier globale Direktiven in `<sshd_dir>/kodimans-ssh.conf`: `Port`,
+`PasswordAuthentication`, `PermitRootLogin`, `MaxAuthTries`. `sshd_config`
+selbst bleibt unberührt — es gehört dem Paket, und ein Distributions-Update
+würde eine Änderung dort überschreiben. Die `Match`-Blöcke der SFTP-Konten
+liegen in eigenen Dateien, damit ein globaler Schalter sie nicht verschiebt.
+
+Reihenfolge in [`panel_system::ssh::Ssh::save`]:
+
+1. Werte prüfen (`Port` 1–65535 ohne 80/443, `MaxAuthTries` 1–10).
+2. Vorherigen Inhalt lesen; sind die Werte schon gespeichert, endet der Aufruf
+   ohne Schreiben, ohne `sshd -t` und ohne Reload.
+3. Datei schreiben (`write_atomic`).
+4. `sshd -t` über die **gesamte** Konfiguration. Fehler ⇒ alten Inhalt
+   zurückschreiben (bzw. die Datei löschen, wenn es keine gab) und den
+   sshd-Text als Fehler zurückgeben.
+5. `systemctl reload ssh` (bzw. `sshd`); `Ok(false)` auf einem Host ohne Unit.
+
+Die Antwort `SshReport` trägt beide Sichten: `settings` (was das Panel schrieb)
+und `effective` (aus `sshd -T`). Sie dürfen sich unterscheiden — eine früher
+alphabetisch sortierte Drop-in-Datei der Distribution gewinnt — und die Seite
+sagt das. Autorisierten Schlüssel von root werden als Typ und Kommentar gelesen
+(`<root>/root-ssh/authorized_keys` in der Sandbox,
+`/root/.ssh/authorized_keys` in Produktion), nie als Körper; geschrieben wird
+dort nichts. Ein Host ohne `sshd` (Dev, Container) antwortet
+`available: false` mit `note`, schreibt die Datei aber trotzdem.
+
+## WordPress light
+
+`/sites/{slug}/wordpress` beantwortet drei Fragen: Läuft hier WordPress, welche
+Version, und ist etwas veraltet? Die Antwort kommt aus dem **kanonisierten
+aktiven Release** — dieselbe Jail wie der Dateibrowser
+(`files::root`), damit ein `current`-Link, der aus dem Site-Verzeichnis zeigt,
+verweigert statt verfolgt wird.
+
+Ohne wp-cli ist die Seite ehrlich beschränkt: Version aus
+`wp-includes/version.php` (`$wp_version`), `wp-config.php` vorhanden,
+Plugin- und Theme-Verzeichnisse (Dateien wie `hello.php` sind keine Plugins,
+Namen auf 50 gekürzt, Gesamtzahl vollständig). Über Updates sagt sie dann
+nichts, statt „aktuell“ zu behaupten.
+
+**wp-cli ist opt-in** (`wordpress_wp_bin`). Der Grund ist die Ausführung: `wp`
+startet PHP aus dem Docroot der Site, als root. Deshalb gilt für jeden Aufruf
+`--allow-root --skip-plugins --skip-themes --no-color` (kein Site-Code außer
+dem Kern, der geprüft wird), `env_clear()` mit einem festen `PATH`, das
+Arbeitsverzeichnis ist das Release, und nach 30 Sekunden wird der Prozess
+gekillt. Vier Fragen: `core version`, `core check-update`,
+`plugin/theme list --update=available` (JSON, `update_version` zählt — ein
+Eintrag ohne Version ist kein Update) und `core verify-checksums`. Dessen
+Exit-Code **ist** das Ergebnis: `false` heißt „Kern verändert“, nicht „Aufruf
+gescheitert“. Fehlgeschlagene Aufrufe landen als Notiz auf der Seite, der Rest
+bleibt sichtbar.
+
+Installiert wird nichts: ein Update schreibt ins Release, und das gehört in
+einen Deploy (`SiteRestore` oder ein neues ZIP), damit Rollback und
+Besitzrechte denselben Weg gehen wie jede andere Änderung am Docroot.
+
+**Härtung kommt aus dem Preset.** Eine statische Site mit PHP und dem Preset
+`wordpress` bekommt beim Rendern vier Regeln (`nginx::wordpress_hardening`):
+
+| Regel | Rendering | Antwort |
+| --- | --- | --- |
+| XML-RPC | `location = /xmlrpc.php` | `403` |
+| Konfiguration | `location = /wp-config.php`, `/readme.html`, `/license.txt` | `403` |
+| Uploads | `location ~* ^/wp-content/uploads/.*\.php$` | `403` |
+| Login-Bremse | `location = /wp-login.php` + `limit_req zone=kodimans_<slug>_login burst=10 nodelay` | `429` |
+
+Der exakte Match gewinnt gegen `location ~ \.php$` und bringt deshalb den
+FastCGI-Block selbst mit (`FASTCGI_PARAMS`, dieselbe Konstante wie
+`php_location`). Die Zone definiert `sync_limit_zones` im `http`-Kontext, unter
+derselben Bedingung (`needs_login_zone`: statisch, Preset `wordpress`, PHP
+gesetzt) — eine Referenz ohne Definition würde `nginx -t` scheitern lassen. Es
+gibt **kein** zweites Flag: das Preset ist die Entscheidung, der Vhost die
+einzige Quelle, und ein Deploy kann die Regeln nicht überschreiben, weil keine
+Datei dazugehört. Ohne PHP bleibt es bei `\.php$` → `404`.
 
 ## Besitzrechte
 
@@ -406,6 +1000,237 @@ aus — ein Request kann keine fremde Datenbank benennen. Passwörter erzeugt de
 OS-CSPRNG (24 Zeichen, ohne `0/O/1/l/I`), die UI speichert sie, der Daemon nicht.
 `/run/mysqld` steht in `ReadWritePaths`; Debian authentifiziert `root` über den
 Socket, deshalb gibt es kein Datenbank-Passwort in `panel.toml`.
+
+**Einblick.** `/databases/{slug}` zeigt zwei Dinge, die der Client beantwortet:
+`information_schema.TABLES` (Name, geschätzte Zeilen, Daten- und Indexbytes) und
+`information_schema.PROCESSLIST` — **alle** Verbindungen des Servers, nicht nur
+die der Site, weil eine blockierte Abfrage meist auf eine Sperre wartet, die
+anderswo gehalten wird. Beide Antworten sind auf das Nötige reduziert; der
+Parser arbeitet auf dem `--batch`-TSV des Clients und überspringt Zeilen, die er
+nicht versteht, statt an ihnen zu scheitern.
+
+**Dump.** `Request::DatabaseDump` ruft `mysqldump --single-transaction
+--skip-lock-tables --no-tablespaces` (ein laufender Shop darf nicht für die
+Dauer des Dumps sperren) über `database_dump_bin` und gibt das Skript als
+UTF-8 zurück; die Web-Schicht macht daraus einen Download (`<db>.sql`). Über
+16 MiB antwortet der Daemon mit einer Meldung und dem Shell-Befehl, statt eine
+abgeschnittene Datei zu liefern, die wie ein Backup aussieht. Jeder Download
+steht als `database_dump` im Audit-Log: „wer hat eine Kopie der Daten gezogen“
+ist die Frage, die ein Audit beantworten muss.
+
+**Einspielen.** `Request::DatabaseRestore{site, upload}` setzt voraus, was ein
+ZIP-Deploy schon hinterlässt: eine Datei unter `<root>/uploads`, die der Daemon
+über `DeployBegin`/`DeployChunk` geschrieben hat. Das Web prüft deshalb das
+CSRF-Feld **vor** der Datei — ohne gültiges Token wird kein Byte weitergegeben
+— und schickt am Ende `DatabaseRestore` statt `DeployCommit`; der Staging-Pfad
+heißt `<id>.upload`, weil ihn beide Wege teilen. Der Daemon importiert nicht
+sofort, sondern sichert zuerst: `Runner::dump_to` streamt `mysqldump` in
+`<root>/dumps/<db>-restore-<unix>.sql` (`create_new`, Modus `0600` im selben
+`open`, damit die Datei nie lesbar ist, bevor sie es sein darf) und löscht die
+Datei bei jedem Fehler wieder. Diese Sicherung ist keine Bequemlichkeit, sondern
+die Bedingung: ohne Rückweg wird kein Datenbestand ersetzt. Sie läuft bewusst
+**nicht** über den 16-MiB-Pfad des Downloads — eine Produktionsdatenbank ist
+größer als eine Webseite, und `paneld` ist ein kleiner Root-Daemon, der keine
+Gigabytes SQL im Speicher halten soll. Zwei Restores in derselben Sekunde
+bekommen ein Suffix (`<…>-2.sql`), weil `create_new` die ältere Kopie nicht
+überschreiben darf. Der Import selbst geht über stdin an `mysql <db>`
+(Fehlerausgabe auf 2 KiB geklemmt); argv bleibt frei von Daten, weil es in `ps`
+für jeden lokalen Benutzer lesbar ist.
+
+**Rechte.** `Request::DatabaseGrants{site}` liest `SHOW GRANTS FOR
+'<account>'@'localhost'` und wertet das Ergebnis aus, statt zu glauben, was das
+Panel einmal vergeben hat — ein von Hand geändertes Konto ist genau der Fall, für
+den die Seite da ist. Gezählt werden nur Zeilen, deren `ON`-Klausel die
+Site-Datenbank deckt (`*.*` deckt sie auch, ein fremdes Schema nicht), `USAGE`
+heißt „keine Rechte“, `ALL PRIVILEGES` hakt die ganze Liste an. Die Liste selbst
+ist ein geschlossenes Enum in `panel_system::database::Privilege`: `TRIGGER`,
+`EXECUTE`, `CREATE USER` und `GRANT OPTION` lassen sich damit nicht ausdrücken,
+und `REVOKE … ON *.*` ist nicht Teil des Skripts. `DatabaseGrantSave` schreibt in
+**einem** Lauf: `GRANT USAGE ON db.*` (legt die Datenbank-Zeile an, die das
+folgende `REVOKE` sonst nicht findet), `REVOKE ALL PRIVILEGES ON db.*`,
+`GRANT <Liste> ON db.*`, `FLUSH PRIVILEGES`. Ein Zwischenstand „keine Rechte“ kann
+so nicht entstehen, eine leere Liste wird abgelehnt statt still alles zu
+entziehen, und `create_script` bleibt bei `ALL PRIVILEGES` — eine bestehende Site
+darf sich nicht ändern, weil das Panel ein Formular dazugelernt hat.
+
+**Beenden.** `DatabaseProcesses` liefert zu jeder Verbindung auch `INFO` (die
+laufende Abfrage; `--batch` maskiert Tabs und Zeilenumbrüche, also bleibt eine
+Verbindung eine Zeile) und ein Flag `panel_database`. Das Flag setzt der Daemon
+über [`is_panel_database`] — nicht die Seite: `mysql`, `information_schema` und
+von Hand angelegte Schemata sind nicht Sache des Panels, und zwei Meinungen
+darüber wären eine zu viel. `/databases/{slug}/kill?id=N` ist die Bestätigung
+(Abfrage, Dauer, Host, Benutzer) und der **einzige** Weg zu
+`Request::DatabaseKill{id}`; die Verbindung wird zweistufig beendet, weil ein
+`KILL` nicht zurückzunehmen ist. Der Daemon liest die Prozessliste **erneut**,
+bevor er killt: eine ID aus einer Seite von vor zehn Sekunden kann inzwischen
+einer anderen Sitzung gehören, und ein `KILL` auf die falsche Verbindung wäre
+schlimmer als keiner. Danach geht genau ein `KILL <id>;` an MariaDB — die ID ist
+ein `u64` aus der Prozessliste, es gibt nichts zu quoten. Jeder Kill steht als
+`database_kill` im Audit-Log.
+
+**Langsame Abfragen.** `/databases/slow` ist die einzige Datenbankseite ohne
+Site: eine langsame Abfrage gehört dem Server, und der Operator sucht meistens
+die, die *alles* ausbremst. Das Panel besitzt genau **eine** Datei in MariaDBs
+Konfigurationsbaum, `<mysql_etc>/conf.d/kodimans-slow.cnf`
+(`panel_system::slowlog` rendert sie, `0644`, weil MariaDB sie als eigener
+Benutzer liest); `my.cnf` wird nur gelesen, und zwar auf genau eine Frage hin:
+Steht dort `!includedir <conf.d>` (oder `!include`)? Wenn nicht, ist das ein
+Zustand — `available: false` mit Grund und den drei Pfaden, und die Seite zeigt
+**kein** Formular. Ein Schalter, dessen Datei nie gelesen wird, wäre eine Lüge.
+
+Gespeichert wird zweifach, und die Reihenfolge ist die Aussage: erst die Datei
+(sie gilt ab dem nächsten Start), dann **ein** `SET GLOBAL`-Skript mit
+`slow_query_log` und `long_query_time` (es gilt sofort) — beim Einschalten
+zusätzlich `slow_query_log_file`, denn MariaDB öffnet den Pfad beim Setzen und
+ein Host ohne Log-Verzeichnis soll das Ausschalten nicht verweigern.
+Kein Reload: der würde jede Verbindung jeder Site trennen, und eine
+Log-Einstellung ist das nicht wert. Scheitert `SET GLOBAL`, bleibt die Datei
+stehen und die Meldung sagt es — der Wert greift dann beim nächsten Start.
+`long_query_time` reist als Hundertstel durch die IPC (10–6000, also 0,1–60 s):
+eine Fließkommazahl im JSON würde nur Rundungsfragen einladen.
+
+Gelesen wird das **Ende** der Logdatei (letzte 256 KiB, höchstens 20 Einträge):
+ein Slow-Log wächst, bis jemand es kürzt, und `paneld` soll nicht so viel
+Speicher brauchen, wie eine Site langsam ist. Der Parser erwartet MariaDBs
+Format (`# Time:`, `# User@Host:`, `# Query_time:` …, dann das Statement) und
+verwirft einen Eintrag ohne Kopf — ein abgeschnittenes Ende der Datei ist der
+Normalfall, kein Fehler.
+
+**SQL-Konsole.** `/databases/{slug}/sql` ist die einzige Stelle, an der ein
+Browser freien Text an `mysql` gibt, und `paneld` läuft als root — der Guard
+(`check_read_only_query`) ist deshalb konservativ und die eigentliche Arbeit
+dieses Features:
+
+* genau ein Statement (kein `;` im Text), höchstens 8 KiB,
+* keine Kommentare (`/*`, `--`, `#`): sie könnten den Anfang verschleiern, den
+  dieser Check liest, während der Server weiterliest,
+* **kein Backslash**: der Client interpretiert `\` am Zeilenanfang als
+  Client-Kommando, und `\!` startet eine Shell,
+* erlaubt sind `SELECT`, `SHOW`, `DESCRIBE`/`DESC`, `EXPLAIN`, `TABLE` und
+  `WITH … SELECT` (ein `WITH … DELETE` wird abgelehnt),
+* `OUTFILE`/`DUMPFILE` (ein `SELECT`, das Dateien schreibt) und `FOR UPDATE`
+  (ein Lesen, das Schreibsperren nimmt) sind verboten.
+
+Die Tokens entstehen mit übersprungenen String-Literalen, damit
+`WHERE action = 'delete'` kein `DELETE` ist. Ausgeführt wird
+`timeout 10s mysql --batch <db>`; das Statement geht über **stdin**, die
+Datenbank über `argv` (ein `SqlId`), die Ausgabe wird bei 200 Zeilen und
+128 KiB gekürzt (an der letzten vollen Zeile, `truncated` sagt es). Exit 124
+bedeutet „Zeitlimit“, jeder andere Fehler kommt als Meldung des Clients. Die
+Seite escapt jede Zelle und lässt `NULL` als `NULL` stehen; der Audit-Eintrag
+`database_query` trägt die gekürzte Abfrage (200 Zeichen), nicht das Ergebnis.
+
+## Firewall (`ufw`)
+
+`panel_system::firewall` spricht ausschließlich mit `ufw`; `/etc/ufw/*` wird
+weder gelesen noch geschrieben, und die Seite rendert immer, was
+`ufw status verbose` gerade sagt — eine Regel von der Konsole erscheint also im
+Panel, und eine im Panel hinzugefügte ist nach `ufw delete` wieder weg. Regeln,
+die das Modell nicht abbilden kann (Anwendungsprofile, Portlisten,
+Weiterleitungen), werden als *nicht verwaltet* gezeigt statt verschluckt.
+
+Zwei Regeln schützen den Betreiber: die Firewall lässt sich nur aktivieren,
+solange eine Regel den SSH-Port von überall erlaubt, und die letzte solche Regel
+lässt sich nicht löschen, solange die Firewall aktiv ist. Beide Prüfungen lesen
+den **Live**-Zustand; für eine ausgeschaltete Firewall, die in `ufw status`
+keine Tabelle druckt, kommt `ufw show added` dazu — sonst ließe sich eine von
+dieser Seite deaktivierte Firewall nie wieder einschalten.
+
+**Portlos heißt „überall“ (Punkt 43).** `Rule::port` ist `Option<u16>`: ohne
+Port gilt die Regel für alle Ports einer Quelle (`ufw deny from 203.0.113.7`),
+was eine Adresse in einer Zeile sperrt statt portweise. Ohne Port sind eine
+Quelle und „TCP+UDP“ Pflicht — `ufw deny` ohne beides sperrt den ganzen Host,
+`ufw allow` ohne beides öffnet ihn; beides ist kein Knopf, den eine Seite
+anbieten sollte. Port 0 bleibt ein Fehler. `ufw status` druckt solche Regeln mit
+`Anywhere` im Ziel; der Parser erkennt das, die Tabelle schreibt „alle Ports“,
+und `ufw delete deny from …` baut dieselbe Zeile wieder ab. ICMP und DNAT bleiben
+zurückgestellt (Punkt 52): das eine nimmt jedem `ping`-Debug den Boden weg, das
+andere ist eine zweite Regeltabelle, die `ufw status` nicht zeigt.
+
+## Fail2ban
+
+`panel_system::fail2ban` spricht ausschließlich mit `fail2ban-client`; keine
+Datei unter `/etc/fail2ban` wird geschrieben. Zwei Quellen ergeben die
+Jail-Liste: die Konfiguration (`jail.conf`, dann `jail.local`, dann
+`jail.d/*.conf` alphabetisch — spätere Dateien gewinnen, genau wie bei
+fail2ban) und der laufende Dienst (`fail2ban-client status`). Dadurch bleibt
+ein Jail sichtbar, das gerade ausgeschaltet ist, und ein von Hand gestartetes
+Jail taucht trotz fehlender Konfigurationszeile auf. Nur `[name]`-Sektionen
+zählen; `[DEFAULT]` und `[INCLUDES]` sind keine Jails, und ohne
+`enabled = true` bleibt ein Jail aus (fail2bans eigener Default).
+
+Zähler und Adressen kommen aus `fail2ban-client status <jail>`. Die
+`Banned IP list` wird bei 200 Einträgen gekürzt (`MAX_BANNED_IPS`); der
+Zähler daneben bleibt vollständig, und die Seite sagt, dass gekürzt wurde.
+Scheitert der Detailaufruf, verschwand das Jail zwischen den beiden Aufrufen:
+es gilt dann als aus, und die Seite zeigt den Grund statt einer Nullzeile.
+
+Mutationen (`JailBan`, `JailUnban`, `JailToggle`) prüfen den Jail-Namen gegen
+genau diese Liste (Zeichen `[A-Za-z0-9._-]`, kein führendes `-`, damit ein Name
+nie als Option gelesen wird) und die Adresse per `IpAddr`-Parser — nur einzelne
+IPv4/IPv6-Adressen, keine CIDR-Bereiche, weil `unbanip` einen Bereich nicht
+trifft. Jede Antwort ist der frisch gelesene Bericht. `start`/`stop <jail>`
+gilt nur bis zum nächsten Neustart von fail2ban; die Seite sagt das, statt zu
+behaupten, sie habe die Konfiguration geändert. Fehlt der Client oder
+antwortet der Dienst nicht, ist das ein Zustand (`available: false` plus
+Grund), kein Fehler — `fail2ban` ist optional.
+
+## Härtungs-Check (`/security`)
+
+`Request::SecurityAudit` beantwortet zwölf Prüfungen, die alle nur lesen:
+`sshd -T`, die geladene `panel.toml`, die Rechte von `panel.toml` und
+`panel.db`, die Zertifikate der Sites aus `sites-enabled`, `ufw`,
+`fail2ban-client`, den Update-Bericht, das Sicherungsverzeichnis, die
+PHP-Verzeichnisse und die Admin-Konten. Jede Prüfung ist eine reine Funktion
+über den Fakten, die sie braucht (`ssh_password_auth(Option<&str>)`,
+`firewall_active(Option<&FirewallReport>)`, …), damit sie ohne Host getestet
+werden kann; nur die Sammelfunktion im Daemon liest die Quellen.
+
+Zwei Regeln machen den Bericht brauchbar: **eine Prüfung, die nicht laufen
+konnte, ist eine Warnung** (nicht bestanden ist nicht dasselbe wie in Ordnung),
+und **`critical` ist selten** — es steht für ein Zertifikat, das fehlt,
+abgelaufen oder unlesbar ist, weil dann eine Site für Besucher nicht erreichbar
+ist. Alles andere ist `warn` mit Frist oder Entscheidung.
+
+Die Konten liegen in `panel.db`, die `paneld` nie öffnet: `panel-web` schickt
+Name und bestätigten zweiten Faktor im Request mit, der Daemon bewertet nur.
+Der Bericht enthält keine Geheimnisse — Rechte, Ports, Namen, Fristen.
+
+Die elf Host-Prüfungen werden im Daemon eine Minute zwischengespeichert
+(`security::CACHE_SECS`), damit die Zählerkarte auf `/` nicht bei jedem Aufruf
+`sshd -T` und ein `openssl` je Site startet; die Kontenprüfung wird immer
+frisch gerechnet. Die Seite ändert nichts — kein Formular, kein POST, kein
+Auto-Fix.
+
+## Cron
+
+Zwei Dateien, zwei Rechte-Ebenen. Der **Site-Cron** gehört einer Site
+(`/etc/cron.d/kodimans-<slug>`, `0644 root`, Jobs laufen als `web_user` in
+`current`) und wird von `panel_system::cron` gerendert, geparst und validiert:
+Name, fünf Felder (kein `@daily`, keine Monatsnamen) und Befehl ohne
+Zeilenumbruch oder `%`. Der **System-Cron** ist eine einzige Datei
+(`/etc/cron.d/kodimans-system`, Jobs als `root`) und lebt in
+`panel_system::systemcron`; er ist die Heimat für Arbeit, die eine Site nicht
+darf: ein `mysqldump` über MariaDBs Socket, das Starten von
+`panel-backup.service`, oder ein Wartungsbefehl des Betreibers.
+
+Ein System-Job ist ein **Typ** statt freier SQL: `shell` (validierter Befehl),
+`dump` (Site-Slug; der Datenbankname kommt aus `database::names_for`, das Ziel
+ist `<root>/dumps/<db>-$(date +\%F).sql`) oder `backup` (die Unit). Die
+Metadaten stehen als Kommentar über der Zeile (`# job:`, `# kind:`,
+`# target:`), die Zeile selbst bleibt eine ausführbare `cron.d`-Zeile;
+`parse(render(jobs)) == jobs` ist ein Test, und eine Zeile ohne Metadaten
+erscheint nicht als editierbarer Job.
+
+**Letzte Läufe.** Cron mailt nur Ausgaben, es protokolliert keinen Exit-Code.
+Jede gerenderte Zeile endet deshalb mit
+`; echo "kodimans-exit=$? $(date -u +\%Y-…Z) <name>" >> <log>` — `\%` ist in
+einer `cron.d`-Datei ein escaptes Prozentzeichen, cron gibt `%` an die Shell
+zurück. `cron::runs`/`systemcron::runs` lesen diese Zeilen (höchstens 50, älteste
+zuerst) und die Seite zeigt sie unter der Tabelle; ein Job aus einer älteren
+Panel-Version hat einfach noch keine Zeile, was „noch kein Lauf“ heißt und nicht
+„nie gelaufen“. Der Schreibzugriff auf den System-Cron ist admin-only, weil die
+Jobs als `root` laufen.
 
 ## TLS und ACME (Let's Encrypt)
 
@@ -489,10 +1314,12 @@ auseinanderlaufen.
 | Vhosts | `<prefix>/conf/sites-available` | `/etc/nginx/sites-available` |
 | aktiv | `<prefix>/conf/sites-enabled` | `/etc/nginx/sites-enabled` |
 | Logs | `<prefix>/logs` | `/var/log/nginx` (über nginx) |
+| Host-Logs (`auth.log`, `syslog`, fail2ban) | `<root>/host-log` | `/var/log` (nur lesend) |
 | Docroots | `<root>/www/<slug>/current` | `/var/www/<slug>/current` |
 | Zertifikate | `<root>/certs/<slug>` (0700) | `/etc/paneld/ssl/<slug>` |
 | Runtime | `<root>/run` (0700, mit `group` 0750) | `/run/paneld` |
 | SSH-Deploy-Keys | `<root>/git` (0711, `keys/<slug>` 0600, `known_hosts` 0644) | `/var/lib/paneld/git` |
+| Statistik-Verlauf | `<root>/stats/<slug>.log` (Verzeichnis 0700, Datei 0600) | `/var/lib/paneld/stats` |
 | DB | `<root>/panel.db` | `/var/lib/paneld/panel.db` (Paket: `db = …` → `/var/lib/kodimans-panel-web/panel.db`) |
 
 `db` in `panel.toml` überschreibt den DB-Pfad für alle drei Binaries
@@ -737,6 +1564,262 @@ die Rechte sind also nicht größer als beim bestehenden Upload.
    ältesten Zeilen (mit gesetztem `truncated`), statt einen Frame zu bauen, der
    das Limit überschreitet: der Client bekäme sonst gar keine Antwort.
 
+### Host-Logs (`HostLog`)
+
+1. `GET /logs?source=…&lines=…` ist die zweite rein lesende Daemon-Anfrage. Die
+   Quellen stehen in `panel_system::hostlog::Source`: `paneld` und `panel-web`
+   über `journalctl`, dazu `nginx`, `auth`, `syslog` und `fail2ban` aus Dateien.
+2. Ein unbekannter Quellenname ist **kein** Rückfall auf einen Standard: der
+   Daemon antwortet mit `validation`, die Seite zeigt den Grund und einen Link
+   auf die erste Quelle. Sonst würde ein Tippfehler in einem Lesezeichen
+   irgendeine andere Datei öffnen.
+3. Debian und RHEL benennen die Dateien unterschiedlich (`auth.log` vs
+   `secure`, `syslog` vs `messages`). Jede Quelle trägt deshalb eine
+   Kandidatenliste, der erste vorhandene Pfad gewinnt; fehlt keiner, ist das
+   `missing` und kein Fehler — ein Host ohne fail2ban hat kein fail2ban-Log.
+   Die Kandidaten entstehen aus `Layout::host_logs` (`/var/log` in Produktion,
+   `<root>/host-log` im Sandkasten): ein Test, der fest auf `/var/log` zeigt,
+   beantwortet die Frage „fehlt die Datei?“ mit der Maschine statt mit dem Code
+   (Ubuntu 26.04 hat ein `auth.log`, 24.04 nicht).
+4. `journalctl` läuft hinter dem Trait `Journal`, damit Tests nie das Journal
+   des Hosts aufrufen. Ein fehlendes `journalctl` (macOS, Container) ist
+   `Ok(None)` → `missing`; ein FehlerExit dagegen ein `Command`-Fehler mit
+   stderr, den die Seite zitiert.
+5. Gelesen wird mit demselben `logs::tail`-Fenster wie bei den Site-Logs
+   (256 KiB, `MAX_HOST_LOG_LINES` = 2000 Zeilen, `0` heißt
+   `DEFAULT_HOST_LOG_LINES`). Die Antwort `HostLogReport` enthält zusätzlich
+   die Quellenliste, damit der Umschalter aus der Antwort des Daemons entsteht
+   und nicht aus einer Konstante im Web — eine Quelle, die es auf diesem Host
+   nicht gibt, wird so gar nicht erst als Link angeboten.
+
+### Statistik je Site (`SiteStats`)
+
+1. `GET /sites/<slug>/stats?days=1|7|30` zählt das Access-Log derselben Site.
+   Das Panel führt **keinen eigenen Zähler**: was auf der Seite steht, steht
+   auch im Log, und eine Rotation kann die Zahlen nicht von der Datei
+   wegdriften lassen.
+2. Gelesen wird über `logs::tail_window` (letzte 8 MiB, höchstens 200 000
+   Zeilen) — dieselbe Begrenzung wie beim Log-Tail, damit ein 2-GB-Log den
+   Daemon nicht blockiert. `skipped` zählt Zeilen, die nicht dem
+   Combined-Format entsprechen (etwa die am Fensterrand angeschnittene); sie
+   werden nicht geraten.
+3. **Der Anker ist der jüngste Tag im Log, nicht `now`.** Eine Site, die seit
+   zwei Wochen nichts mehr hatte, zeigt ihr letztes aktives 30-Tage-Fenster
+   statt einer Nulllinie; `window_days` steht im Bericht, damit die Seite
+   sagen kann, worauf sie sich bezieht. `truncated` ist gesetzt, wenn das
+   Tail-Fenster oder der Tagesfilter Zeilen weggeworfen hat.
+4. `days` ist im Web eine Whitelist (`SITE_STATS_WINDOWS`), alles andere fällt
+   auf `DEFAULT_SITE_STATS_DAYS` = 30 zurück — auch ein nicht-numerischer Wert
+   (`?days=abc`), damit ein Tippfehler im Lesezeichen keine Fehlerseite ergibt.
+   Der Daemon klemmt zusätzlich auf `1..=3650`, ist aber nicht die Prüfinstanz:
+   die Seite soll gar nicht erst nach einem Fenster fragen, das sie nicht
+   anbietet.
+5. Gezählt werden Requests, 4xx, 5xx, Bytes, Statusklassen
+   (`status_classes`, Index 0 = 1xx … 4 = 5xx), die Top-Pfade (Query-String
+   abgeschnitten, Länge begrenzt), die Top-Referrer, die Top-Clients und die
+   Top-404. Jede Liste bleibt bei zehn Zeilen, sortiert nach Treffern, dann
+   alphabetisch — zwei Läufe über dieselbe Datei ergeben dieselbe Reihenfolge.
+   Ein `Referer` wird von `normalize_referrer` auf seinen Host gekürzt
+   (`https://example.com/suche` und `http://example.com/` sind eine Quelle);
+   ein Request ohne `Referer` heißt `(direkt)`. `agent_label` macht aus einem
+   `User-Agent` einen Namen (`Chrome`, `curl`, `Googlebot`, …), das Flag
+   `crawler` kommt aus derselben Tabelle, und `crawler_share` rechnet daraus den
+   Anteil der Crawler an allen Requests.
+6. **Unique Visitors ohne Adressspeicherung:** je Tag ein FNV-1a-Hash über
+   `slug + Tag + Adresse` (`visitor_hash`). Gezählt wird nur die Mächtigkeit
+   der Menge — weder die Adresse noch der Hash verlassen den Daemon, im Bericht
+   steht eine Zahl je Tag. Der Slug salzt den Hash, damit dieselbe Adresse auf
+   zwei Sites zwei Besucher sind.
+7. Pfade, Referrer und Client-Namen sind fremde Eingabe (ein Besucher kann
+   `<script>` in die URL schreiben). Sie werden im View escaped; der Balken je
+   Zeile ist ein CSS-`width`, keine Grafik und kein JavaScript.
+8. `?format=csv` gibt die Tages-Tabelle als Datei aus
+   (`crates/panel-web/src/csv.rs`: RFC 4180, CRLF, Formel-Neutralisierung,
+   `Content-Disposition: attachment`, `Cache-Control: no-store`). Der Export
+   läuft durch denselben `Request::SiteStats` wie die Seite, damit die Zahlen
+   nicht auseinanderlaufen; ein anderer `format`-Wert rendert die Seite.
+
+### Statistik-Verlauf (`SiteStatsHistory`)
+
+Die Live-Statistik zählt ein **Fenster** der Datei; nach einem `logrotate` ist
+das Fenster leer. Der Verlauf ist der einzige Ort, an dem eine Zahl eine
+Rotation überlebt — und der einzige Zähler, den das Panel selbst führt.
+
+1. `paneld` startet neben dem Host-Sampler und der Uptime-Probe einen dritten:
+   `crate::stathistory` rechnet alle `INTERVAL_SECS` = 600 Sekunden für jede
+   Site die letzten `WINDOW_DAYS` = 8 Tage des Access-Logs nach
+   (`sitestats::count_days_for`, dieselbe 8-MiB-Grenze wie die Seite) und
+   **merged** das Ergebnis in `<root>/stats/<slug>.log`.
+2. **Idempotent statt buchhalterisch.** Es gibt keinen gemerkten
+   `(inode, offset)`: ein zweiter Lauf über dasselbe Log ersetzt dieselben Tage
+   mit denselben Zahlen. Damit ist ein Neustart, ein abgebrochener Lauf oder
+   ein `copytruncate` kein Sonderfall, und es kann keinen doppelten Tag geben.
+   Geschrieben wird nur, wenn sich die Menge der Zeilen unterscheidet
+   (`merge` vergleicht vor und nach dem Zusammenführen).
+3. Eine Zeile je Tag, Tabulator-getrennt, mit `#`-Kopf:
+   `Tag, Requests, Bytes, 4xx, 5xx, Besucher, Crawler-Zugriffe`. Nur Tage mit
+   Requests werden gespeichert; die Aufbewahrung (`RETENTION_DAYS` = 90) wird
+   vom **neuesten gespeicherten Tag** abgezogen, nicht von der Wanduhr — eine
+   Site ohne Traffic behält ihre letzten neunzig aktiven Tage.
+4. Die Datei gehört dem Daemon: `<root>/stats` ist `0700`, die Datei `0600`,
+   ein Rewrite geht über `…tmp` + `rename`. Das Web liest sie nie; es fragt
+   `Request::SiteStatsHistory { slug, days }`.
+5. **Nur Zähler.** Die Besucherspalte ist die Mächtigkeit der Tages-Hash-Menge
+   aus `sitestats`; weder Adresse noch Hash werden geschrieben. Ein Backup
+   dieser Datei ist ein Betriebsdatum, kein personenbezogenes.
+6. Das Fenster ist im Web eine Whitelist (`SITE_HISTORY_WINDOWS` = 7/30/90),
+   alles andere fällt auf `DEFAULT_SITE_HISTORY_DAYS` = 30; der Daemon klemmt
+   zusätzlich auf `1..=90`, damit ein handgeschriebenes `days=3650` nicht mehr
+   verspricht, als die Datei halten kann.
+7. Die Seite `/sites/<slug>/stats/history` zeigt sieben KPI-Karten (Requests, Ø
+   pro aktivem Tag, Besucher als Summe der Tageswerte, Fehlerquote, Crawler,
+   Bytes, bester Tag) und die Tages-Tabelle mit Balken; `missing`, ein leeres
+   Fenster und ein Lesefehler sind drei verschiedene Aussagen. `?format=csv`
+   exportiert exakt die Zeilen der Seite über `csv::history`.
+
+
+### Dateien einer Site (`SiteFiles`, `SiteFilePreview`, `SiteFileChunk`)
+
+1. `GET /sites/<slug>/files?path=…` listet **ein** Verzeichnis des aktiven
+   Releases. Der Pfad ist relativ zum Docroot; der Daemon prüft ihn in drei
+   Stufen (`panel_system::files`): `normalize` wirft absolute Pfade, `..` und
+   Leerkomponenten weg, `root` canonicalisiert Site-Root **und** Docroot und
+   verlangt, dass der Docroot im Site-Verzeichnis liegt (ein `current`-Symlink
+   auf `/etc` fliegt hier raus), `walk` prüft danach jede Komponente per
+   `symlink_metadata`, bevor sie angehängt wird.
+2. Symlinks werden mit ihrem Ziel gelistet, aber nicht verfolgt: weder Vorschau
+   noch Download lösen sie auf. Ein Link auf `/etc` wäre sonst ein Leseloch,
+   das die Jail-Prüfung umgeht. Dieselbe Entscheidung wie bei den Site-Logs.
+3. `MAX_ENTRIES` = 2000 begrenzt die Liste, `MAX_PREVIEW_BYTES` = 256 KiB die
+   Vorschau. Die Vorschau erkennt Binärdateien am ersten KiB (NUL-Byte) und
+   liefert dann nur die Größe — ein `.png` soll nicht als Mojibake im Browser
+   landen.
+4. Ein Download ist eine Schleife: das Web fragt `SiteFileChunk { offset }`, die
+   Antwort sagt `eof` und liefert einen Block bis `MAX_CHUNK_BYTES` = 512 KiB.
+   Das Panel sammelt ihn im Speicher und bricht bei `MAX_DOWNLOAD_BYTES` (=
+   `MAX_UPLOAD_BYTES`) ab, weil die Datei vor dem Senden vollständig vorliegen
+   muss. Der Dateiname im `Content-Disposition` wird bereinigt, der Body ist
+   immer `application/octet-stream` mit `Cache-Control: no-store`.
+5. Die Seiten sind nur für `admin` und `operator` offen: ein Release enthält
+   `.env`, Schlüssel und Backups. Geschrieben wird dort nichts — was im Release
+   liegt, hat ein Deploy erzeugt.
+6. Vier Schreiboperationen gibt es trotzdem, jede über denselben Jail und jede
+   im Audit: leere Datei (`SiteFileWrite`), ein Verzeichnis (`SiteFileMkdir`),
+   Textdatei bis 256 KiB (`SiteFileWrite` mit `text`), umbenennen
+   (`SiteFileRename`) und löschen (`SiteFileDelete`, nie rekursiv).
+7. `SiteFileMode` setzt die Rechte einer Datei oder eines Verzeichnisses,
+   `0o000`–`0o777`. Alles darüber (`setuid`/`setgid`/`sticky`) lehnt der Daemon
+   ab, ein Symlink wird abgelehnt statt verfolgt (sein Ziel gehört jemand
+   anderem) und das Release-Wurzelverzeichnis bleibt unberührt
+   (`files::set_mode`, `files::MAX_MODE`). Das Web parst die Oktalzahl und
+   schickt nur gültige Werte; der Daemon prüft dieselbe Grenze erneut.
+8. Ein **Upload** ist die Umkehrung des Downloads, in vier Schritten
+   (`SiteFileUploadBegin/Chunk/Commit/Abort`). Das Web streamt den
+   `multipart/form-data`-Body in 512-KiB-Blöcke; `Begin` validiert das Ziel
+   durch denselben Jail wie der Browser (`files::upload_target`) **bevor** ein
+   Byte gestaged wird — ein belegter Name oder ein `..` kostet keine
+   Übertragung. Der Daemon schreibt in eine private Staging-Datei unter
+   `<root>/uploads` (root-only, beim Start geleert) und veröffentlicht beim
+   Commit über eine Scratch-Datei im Zielverzeichnis: `0644`, Eigentümer des
+   Verzeichnisses, danach `hard_link` unter den Zielnamen. `hard_link` legt die
+   Datei an oder scheitert; `rename` würde ein in der Zwischenzeit entstandenes
+   Ziel ersetzen, und ein Upload soll nichts überschreiben. Ein Fehler, ein
+   Verbindungsabbruch und ein Limit-Treffer räumen die Staging-Datei über
+   `Abort`; das Limit ist 64 MiB (`files::MAX_UPLOAD_BYTES` =
+   `panel_ipc::MAX_UPLOAD_BYTES` = `client_max_body_size`). Der Dateiname kommt
+   aus dem Multipart-Header und wird auf den Basisnamen reduziert; `check_name`
+   prüft ihn erneut.
+9. Die Seite `/sites/<slug>/integrity` vergleicht den aktiven Release mit dem
+   Manifest, das der Deploy geschrieben hat (nächster Abschnitt).
+
+### Integritätsmanifest je Release (`SiteIntegrity`, `IntegrityAccept`)
+
+1. Jeder erfolgreiche Deploy (ZIP, Git, Restore — alles läuft durch
+   `Deployer::deploy_from`/`deploy_tree` und damit durch `publish`) schreibt
+   `<site_root>/manifests/<release>.json`: SHA-256, Größe und relativer Pfad
+   jeder regulären Datei, sortiert, `0644`. Das Verzeichnis liegt **neben**
+   `releases/`, nicht darin — ein Manifest ist eine Karte des Releases und darf
+   nie ausgeliefert werden. Geschrieben wird über `…json.tmp` + `rename`, damit
+   ein Absturz keine halbe Datei hinterlässt, die `load` für immer ablehnen
+   würde. Wird ein Release gelöscht (einzeln oder über `prune`), verschwindet
+   sein Manifest mit (`ReleaseManager::forget_manifest`) — eine Karte eines
+   Verzeichnisses, das es nicht mehr gibt, hilft niemandem.
+2. Die Aufnahme ist **best effort**: der Release ist zu diesem Zeitpunkt live,
+   und eine Site, die ausliefert, ist mehr wert als ein Manifest. Ein Fehler
+   (zu groß, Platte voll) landet im Journal; die Seite sagt dann „kein
+   Manifest“.
+3. Symlinks werden weder gehasht noch gelistet — `symlink_metadata` entscheidet
+   pro Eintrag, und ein Link wird übersprungen, nicht verfolgt. Ein Deploy
+   schreibt nie einen Link, also ist einer im Release schon ein Fund; er
+   erscheint im Dateibrowser, nicht im Vergleich. Sockets und Geräte werden
+   aus demselben Grund übersprungen.
+4. `compare` läuft durch [`files::root`], also durch dieselbe Jail-Prüfung wie
+   der Dateibrowser: ein manipuliertes `current`, das aus der Site zeigt, wird
+   abgelehnt statt gehasht. Die Größe eines Eintrags stammt aus den gelesenen
+   Bytes, nicht aus dem Metadatum — Hash und Größe passen damit auch dann
+   zusammen, wenn eine Datei während des Lesens wächst.
+5. Grenzen: 20 000 Dateien und 512 MiB. Darüber antwortet `compare` mit
+   `available: false` und dem Grund, statt den Alarm-Lauf minutenlang zu
+   blockieren. Die Listen der Abweichungen sind auf 200 Einträge gekürzt, die
+   Zähler bleiben vollständig (`Report::{added,modified,missing}_count`).
+6. „Manifest neu aufnehmen“ (`IntegrityAccept`) schreibt den aktiven Stand neu
+   und ist der einzige Schreibvorgang dieses Features: `admin`-only und als
+   `integrity_accept` im Audit. Ohne diesen Knopf wäre jede Änderung sofort
+   „erlaubt“ und der Vergleich wertlos.
+7. Der Alarm `integrity:<slug>` läuft in einem **eigenen** Lauf alle sechs
+   Stunden (`alerts::INTEGRITY_INTERVAL`), nicht im Zehn-Minuten-Scan: Hashen
+   ist die teuerste Prüfung im Panel. Geprüft werden nur Sites mit einem
+   `manifests/`-Verzeichnis; ein Release ohne Manifest ist ein Zustand, kein
+   Alarm. Ein Abweichungs-Topic pro Site, wie `site-down:<slug>` — eine
+   Erholung schließt genau eine Nachricht.
+8. `panelctl integrity <slug>` gibt dieselben Zeilen aus und endet mit `0`
+   (unverändert oder kein Manifest) bzw. `2` (Abweichung), damit ein Timer den
+   Exit-Code lesen kann.
+
+
+### PHP-Pool einer Site (`PhpSettings`, `PhpSave`)
+
+1. `GET /sites/<slug>/php` liest die Pool-Datei, `POST` schreibt sie. Sechs
+   Werte sind einstellbar: `memory_limit`, `upload_max_filesize`,
+   `post_max_size`, `max_execution_time`, `pm.max_children` und
+   `display_errors`. `open_basedir`, `disable_functions` und der Socket bleiben
+   generiert (siehe [`php.rs`](#php-fpm-pipeline)) — sie sind die Isolation der
+   Site, kein Tunable.
+2. Die Grenzen (`PhpSettings::MEMORY_MIN_MB` … `CHILDREN_MAX`) stehen als
+   `pub const` in `panel-system` und werden von `view.rs` für `min`/`max` der
+   Eingabefelder gelesen, damit HTML und Prüfung nicht auseinanderlaufen. Das
+   Web prüft nur „ist eine ganze Zahl"; die Bereiche prüft der Daemon, der die
+   Datei auch schreiben muss.
+3. Eine unparsbare Zahl erreicht den Daemon **nicht**: die Seite kommt mit `422`
+   und den getippten Werten zurück. Eine Ablehnung des Daemons (Bereich
+   verletzt) wird genauso mit `422`, dem Entwurf und der Daemon-Meldung
+   gerendert — ein Tippfehler soll nicht das ganze Formular kosten.
+4. Erfolg ist ein `303` auf `?ok=saved` plus ein Audit-Eintrag `php_save` mit
+   den geschriebenen Zahlen und der Angabe, ob `php-fpm` neu geladen wurde. Das
+   Passwort-Äquivalent gibt es hier nicht: die Werte sind Betriebsdaten.
+
+### Verzeichnisschutz (`ProtectStatus`, `ProtectEnable`, `ProtectDisable`, `ProtectUser`, `ProtectRemoveUser`)
+
+1. `GET /sites/<slug>/protect` zeigt Realm, Schalter und Benutzernamen.
+   Geschrieben wird über vier getrennte POSTs; **jede** Antwort trägt den
+   vollen Zustand (`ProtectReport`), damit die Seite zeigt, was in der Datei
+   steht, statt zu raten, was ein Klick bewirkt hat.
+2. Der Daemon hält `auth_basic`-Include und `htpasswd` (`0600`, bcrypt mit
+   Kosten 12) je Site. Grenzen: 8–72 Zeichen Passwort, 32 Zeichen Name, 32
+   Benutzer, 64 Zeichen Realm. Der letzte Benutzer lässt sich nicht entfernen —
+   ein eingeschalteter Schutz ohne Benutzer wäre eine Aussperrung.
+3. Passwörter gehen **einmal** über den Draht: sie werden weder auditiert noch
+   geloggt noch zurückgerendert. Im Audit stehen nur Name und Realm
+   (`protect_user`, `protect_remove_user`, `protect_enable`,
+   `protect_disable`).
+4. Eine Ablehnung wird nicht als Erfolg verbucht: der Helfer `mutated()` in
+   `routes/protect.rs` rendert die Seite bei `DaemonError::Remote` mit `422` und
+   der Meldung neu (Audit bleibt aus), statt auf `?ok=…` umzuleiten.
+5. `Protector::clear` räumt Include und `htpasswd` beim Löschen der Site mit ab;
+   `paneld` ruft es in `remove_site()` neben dem PHP-Pool-Aufräumen auf, best
+   effort mit Warnung — eine übrig gebliebene Include-Datei würde einen
+   Passwort-Dialog vor einen vhost hängen, den es nicht mehr gibt.
+
 ### Zertifikate ansehen (`CertificateStatus`, `CertificateList`)
 
 1. `GET /certificates` fragt einmal `CertificateList`, `GET /sites/<slug>/certificate`
@@ -898,7 +1981,7 @@ Units, `sysusers.d`-Definition, Conffile `/etc/kodimans/panel.toml`, die Helfer
 
 | Baustein | Wert |
 | --- | --- |
-| `paneld.service` | `User=root`, `RuntimeDirectory=paneld`, `StateDirectory=paneld`, `Environment=TMPDIR=/run/paneld` (ufw schreibt seine Regeldateien über `mkstemp` und braucht ein schreibbares Temp-Verzeichnis), `ProtectSystem=strict`, `CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL CAP_NET_ADMIN`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK` (Netlink für `iptables`/`nft`), `ReadWritePaths` nur `/etc/nginx`, `/etc/paneld`, `/etc/php`, `/var/www`, `/var/lib/paneld`, `/var/lib/nginx`, `/var/log/nginx`, `/run/paneld`, `/etc/ufw`, `/etc/cron.d`, `/var/log/kodimans` und `-/var/backups/kodimans-panel`, `-/run/ufw.lock`, `-/run/mysqld` (ein führendes `-` hält die Unit startfähig, solange es den Pfad noch nicht gibt; `/etc/cron.d` und `/var/log/kodimans` legt `postinst` an, der Smoke-Test liest die Liste aus der laufenden Unit zurück) |
+| `paneld.service` | `User=root`, `RuntimeDirectory=paneld`, `StateDirectory=paneld`, `Environment=TMPDIR=/run/paneld` (ufw schreibt seine Regeldateien über `mkstemp` und braucht ein schreibbares Temp-Verzeichnis), `ProtectSystem=strict`, `CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL CAP_NET_ADMIN`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK` (Netlink für `iptables`/`nft`), `ReadWritePaths` nur `/etc/nginx`, `/etc/paneld`, `/etc/php`, `/var/www`, `/var/lib/paneld`, `/var/lib/nginx`, `/var/log/nginx`, `/run/paneld`, `/etc/ufw`, `/etc/cron.d`, `/var/log/kodimans`, `/etc/mysql`, `/var/log/mysql` und `-/var/backups/kodimans-panel`, `-/run/ufw.lock`, `-/run/mysqld` (ein führendes `-` hält die Unit startfähig, solange es den Pfad noch nicht gibt; `/etc/cron.d`, `/var/log/kodimans` und — sofern MariaDB installiert ist — `/var/log/mysql` legt `postinst` an, der Smoke-Test liest die Liste aus der laufenden Unit zurück; `/etc/mysql` und `/var/log/mysql` fehlten noch in 0.2.1, der erste Slow-Log-Speichervorgang scheiterte deshalb mit „Read-only file system") |
 | `panel-web.service` | `User=panelweb`, `Group=kodimans`, `StateDirectory=kodimans-panel-web`, `CapabilityBoundingSet=` (leer), `PrivateTmp=yes`, `ReadOnlyPaths=-/run/paneld -/var/lib/paneld` |
 | `panel-backup.service` / `.timer` | `Type=oneshot`, `ProtectSystem=strict` mit `ReadWritePaths=/var/backups`, `NoNewPrivileges`, `PrivateDevices`; Timer täglich 03:15, `Persistent=true`, `WakeSystem=false`, vom Paket **nicht** aktiviert |
 | `panel-cert-check.service` / `.timer` | `Type=oneshot`, Härtung wie `panel-backup` inklusive `CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH`, schreibt nichts und braucht kein Netz; Timer täglich 06:17, `Persistent=true`, vom Paket **nicht** aktiviert. Prüft das UI-Zertifikat mit `openssl x509 -checkend` (Pfad `PANEL_CERT_FILE`, Schwelle `PANEL_CERT_WARN_DAYS`, Vorgabe 30 Tage) und endet sonst mit Exit 1 — der einzige Wächter für die Erneuerung, die allein der Cron-Eintrag von `acme.sh` macht |

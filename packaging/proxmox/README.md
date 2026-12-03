@@ -22,7 +22,9 @@ destroy-vm.sh ──qm──▶ VM + Snippet löschen
 | `create-vm.sh` | Proxmox-Host (root) | Cloud-Image laden/prüfen, VM anlegen, cloud-init-Snippet rendern, VM starten, IP auslesen |
 | `push-and-test.sh` | Workstation | Payload (`.deb` oder Quell-Tarball) kopieren, Installation anstoßen, Log mitschreiben, optional Snapshot/Rollback |
 | `vm-bootstrap.sh` | in der VM (root) | Abhängigkeiten, ggf. Rust-Toolchain + Paketbau, Installation, Unit-Start, Smoke-Test |
-| `verify-vm.sh` | in der VM (root) | Zustandsbericht: Package/Binaries, Units enabled+aktiv, failed Units, Rechte, UI hinter nginx, Timer, Firewall — Exit 1 bei Fehlern |
+| `verify-vm.sh` | in der VM (root) | Zustandsbericht: Package/Binaries, Units enabled+aktiv, failed Units, Rechte, UI hinter nginx, Timer, Firewall, `panelctl uptime` — Exit 1 bei Fehlern |
+| `uptime-drill.sh` | in der VM (root) | **zerstört absichtlich**: killt eine Unit (Default `nginx.service`), wartet bis `panelctl uptime` sie als `failed` meldet, startet sie wieder und wartet auf `active`; `trap` stellt die Unit auch bei Abbruch wieder her |
+| `acceptance-web.sh` | in der VM (oder von außen) | spielt die drei Wege, die eine angemeldete Sitzung brauchen: Registry-Login/-Logout, Daemon-Einstellungen mit und ohne Änderung, Firewall-Regel ohne Port. Passwort aus einer Datei (`0600`), nie als Argument; ohne `--firewall` ändert es nichts |
 | `destroy-vm.sh` | Proxmox-Host (root) | VM inklusive Disks und Snippet entfernen |
 | `cloud-init/user-data.tmpl` | – | Vorlage: User `ubuntu`, SSH-Keys, Pakete, `qemu-guest-agent` |
 
@@ -167,6 +169,7 @@ Sinnvolle Runden danach:
 | Audit-Export | `/audit` → „Als CSV herunterladen“, Datei öffnen (Kopfzeile `id,at,…`) |
 | Audit-Retention | `audit_keep_days = 1` in `/etc/kodimans/panel.toml`, `systemctl restart panel-web` → Eintrag `audit_prune` unter `/audit`, Hinweis mit der Frist im Fuß |
 | Härtung | `systemd-analyze security paneld.service panel-web.service` |
+| Ein-Klick-Vorlagen | `/docker` → Karte „Katalog des Panels“, „Installieren“ ohne Namen drücken → Container `<präfix><vorlage>-1` läuft, Host-Verzeichnis unter `/var/lib/kodimans-panel/docker/<name>/1`; ohne Browser `sudo panelctl docker create --template redis` (Name wird abgeleitet) |
 | Upgrade + Purge | `VERSION=0.1.9 ./packaging/build-deb.sh`, dann `sudo ./packaging/lifecycle-test.sh --upgrade dist/…` — vergleicht Upgrade und purged am Ende (DB danach weg, Websites bleiben) |
 
 ## 6. Wiederholen und aufräumen
@@ -205,7 +208,32 @@ Geprüft wird: dpkg-Zustand und Übereinstimmung von Paket- und Binary-Version,
 `nginx`/`paneld`/`panel-web` (enabled + active), failed Units samt Journal-
 Auszug, Socket/Token/DB mit Besitzer und Modus, `/healthz` auf `8443`,
 `nginx -t`, die UI über Port 80 (Weiterleitung auf `/login` oder `/setup`, Ziel
-200, `/healthz` durch den Proxy), der nächste Timer-Termin und die Firewall.
+200, `/healthz` durch den Proxy), der nächste Timer-Termin, `panelctl uptime`,
+das Docker-Inventar (`panelctl docker inventory`, ohne docker nur eine Notiz)
+und die Firewall.
+
+## 8. Ausfall-Nachweis (Uptime)
+
+`panelctl uptime` zeigt, was der Daemon über Sites und Dienste weiß. Dass er es
+auch merkt, wenn etwas ausfällt, beweist `uptime-drill.sh` — **es killt dafür
+absichtlich eine Unit**:
+
+```bash
+sudo ./packaging/proxmox/uptime-drill.sh --unit nginx.service
+```
+
+Der Ablauf: prüfen, dass die Unit `active` ist und als `active` gemeldet wird →
+`systemctl kill -s KILL --kill-who=all` → bis zu `DRILL_WAIT` (180 s) warten,
+bis `panelctl uptime` sie als `failed` zeigt → `systemctl start` → wieder warten
+auf `active`. Ein `trap` startet die Unit auch bei Strg-C oder einem Abbruch;
+das Skript endet mit 1, wenn eine der Wartephasen abläuft. `--yes` überspringt
+die Rückfrage.
+
+Zwei Dinge, die der Drill **nicht** zeigt: den Versand der Benachrichtigung (der
+läuft im Zehn-Minuten-Scan gegen die Kanäle aus `/notifications`) und die
+Site-Seite (`kill -STOP` auf nginx fror früher die Prozesse ein, ohne dass
+systemd das sieht — das meldet die HTTP-Probe als `site-down:<slug>`, siehe
+`docs/WORKLOG.md`).
 
 Terminiert ein Vhost TLS, antwortet Port 80 mit `301 https://…`; das Skript
 erkennt das, meldet `(TLS front)` und prüft den Rest gegen 443 — es scheitert
@@ -213,12 +241,14 @@ also nicht an der richtigen Konfiguration. Nur ein selbstsigniertes Zertifikat
 braucht `--insecure`, und die Fehlermeldung sagt das auch:
 `self-signed? pass --insecure`.
 
-`push-and-test.sh` ruft das Skript nach dem Smoke-Test automatisch auf
-(`--skip-verify` schaltet es ab) — sonst würde es nur beim Reboot-Test benutzt
-und dort verrotten. Auf einer VM mit aktivem TLS-Vhost (Vorlage
-`kodimans-panel-ui-tls.conf`, siehe `docs/INSTALL-UBUNTU.md` 4.1) genügt
-`--insecure`, solange das Zertifikat selbstsigniert ist; mit einem echten
-Zertifikat läuft es ohne Zusatzoption durch.
+`push-and-test.sh` ruft das Skript nach dem Smoke-Test und `verify-vm.sh`
+automatisch auf (`--skip-drill` schaltet es ab) — sonst würde es nur beim
+Reboot-Test benutzt und dort verrotten. Es läuft **zuletzt**, damit keine
+spätere Prüfung einen Host mit gestoppter UI sieht. Auf einer VM mit aktivem
+TLS-Vhost (Vorlage `kodimans-panel-ui-tls.conf`, siehe `docs/INSTALL-UBUNTU.md`
+4.1) genügt für `verify-vm.sh` `--insecure`, solange das Zertifikat
+selbstsigniert ist; mit einem echten Zertifikat läuft es ohne Zusatzoption
+durch. Der Drill selbst fragt kein HTTP ab, nur `systemctl is-failed`.
 
 Der Reboot selbst gehört auf den Proxmox-Host:
 
@@ -251,6 +281,8 @@ ssh -i ~/.ssh/panel-test-key deploy@<vm-ip> \
 | `paneld` startet nicht | `journalctl -u paneld -b`; meist fehlender `include` in `/etc/nginx/nginx.conf` |
 | `qm snapshot` schlägt fehl | Storage ohne Snapshot-Support → `--no-snapshot` |
 | `qm cloudinit update` meldet Fehler | `qm cloudinit dump 902 user \| head`, Snippet-Storage prüfen |
+| `ssh` bleibt nach `VM test passed` offen (Kanal hängt) | Bis 3.12.2026 hielt ein Enkelprozess das Schreibende von `exec > >(tee …)` in `vm-bootstrap.sh`, `ssh` wartete auf EOF. Seit dem Fix schließt ein `EXIT`-Trap die eigene Pipe und beendet den `tee` nach 1 s. Bei einem älteren Stand: Lauf von Hand beenden, dann im Gast `sudo tail -n 20 /var/log/kodimans-vm-test.log` (endet mit `VM test passed`) und `sudo bash /tmp/verify-vm.sh` separat starten |
+| Das lokale Log bleibt minutenlang bei wenigen Bytes stehen, der Gast arbeitet aber weiter | Pufferung, nicht Stillstand: eine Pipe puffert die stdio des Gasts blockweise. `push-and-test.sh` fordert seit 3.12.2026 ein PTY (`ssh -tt`, `tr -d '\r'`) und bekommt jede Zeile sofort; der Lauf im Gast ist unabhängig davon die Wahrheit (`/var/log/kodimans-vm-test.log`). Ein früherer Ansatz (zeilenweises `read -t` auf einer Pipe) half nicht — der Puffer liegt im Gast. Mit PTY gehört `sudo -n` dazu, sonst wartet ein unkonfiguriertes `sudo` auf ein Passwort |
 
 ## Grenzen
 

@@ -49,6 +49,9 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 # Reads the IPC token and connects to the socket, writes its own database.
 # A leading `-` keeps the unit startable while paneld is down (setup wizard).
+# `panel.toml` is read here but never written: the two pages that edit it
+# (`/settings`, `/notifications`) render the file and let paneld store it
+# (`Request::ConfigWrite`), because `/etc/kodimans` stays root-owned.
 ReadOnlyPaths=-/run/paneld -/var/lib/paneld
 ReadWritePaths=/var/lib/kodimans-panel-web
 

@@ -313,12 +313,28 @@ pub fn render(layout: &Layout, slug: &Slug, user: &str, jobs: &[CronJob]) -> Str
     for job in jobs {
         out.push_str(&format!("\n# job: {}\n", job.name));
         out.push_str(&format!(
-            "{} {} cd {} && {} >> {} 2>&1\n",
-            job.schedule, user, dir, job.command, log
+            "{} {} cd {} && {} >> {} 2>&1{}\n",
+            job.schedule,
+            user,
+            dir,
+            job.command,
+            log,
+            exit_suffix(&log, &job.name)
         ));
     }
 
     out
+}
+
+/// `; echo "kodimans-exit=$? <stamp> <name>" >> <log>`
+///
+/// The exit code is the status of the command that just ran, so the page can
+/// show whether a job succeeded — cron itself only mails output. `\%` is an
+/// escaped `%`: cron turns it back before the shell parses the line.
+fn exit_suffix(log: &str, name: &str) -> String {
+    format!(
+        "; echo \"kodimans-exit=$? $(date -u +\\%Y-\\%m-\\%dT\\%H:\\%M:\\%SZ) {name}\" >> {log}"
+    )
 }
 
 /// Split `line` into `count` whitespace-separated fields and return the rest
@@ -386,6 +402,13 @@ pub fn parse(layout: &Layout, slug: &Slug, content: &str) -> Vec<CronJob> {
             continue;
         };
         let schedule = fields[..5].join(" ");
+        // The rendered line ends with the exit marker; the command is what
+        // comes before it (see `exit_suffix`).
+        let rest = rest
+            .split("; echo \"kodimans-exit=$? ")
+            .next()
+            .unwrap_or(rest)
+            .trim();
         let command = rest.strip_suffix(&redirect).unwrap_or(rest).trim();
         let command = command.strip_prefix(&prefix).unwrap_or(command).trim();
         if command.is_empty() {
@@ -417,6 +440,27 @@ pub fn load(layout: &Layout, slug: &Slug) -> Result<Vec<CronJob>> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(err) => Err(SystemError::io(&path, err)),
     }
+}
+
+/// The last `limit` runs of this site's jobs, oldest first.
+///
+/// Cron itself only mails output; the rendered line appends one
+/// `kodimans-exit=<code> <stamp> <name>` line per run (see [`render`]), and this
+/// function reads them back. A job written by an older panel version has no
+/// such lines, which simply means "no runs recorded yet".
+pub fn runs(layout: &Layout, slug: &Slug, limit: usize) -> Vec<crate::systemcron::Run> {
+    let Ok(content) = std::fs::read_to_string(layout.cron_log(slug)) else {
+        return Vec::new();
+    };
+
+    let mut runs: Vec<crate::systemcron::Run> = content
+        .lines()
+        .filter_map(crate::systemcron::parse_run)
+        .collect();
+    if runs.len() > limit {
+        runs.drain(..runs.len() - limit);
+    }
+    runs
 }
 
 /// Write the job list, or delete the file when the list is empty.

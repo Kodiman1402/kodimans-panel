@@ -67,9 +67,60 @@ trust_proxy = true
 # notify_min_level = "warning"            # info | warning | critical
 # notify_mail_bin = "/usr/sbin/sendmail"
 # notify_webhook_bin = "/usr/bin/curl"
+#
+# SMTP without an MTA on the host: `msmtp -a <account> -t` instead of
+# `sendmail`. The host, the user and the password live in /etc/msmtprc
+# (0600 root) — panel.toml only names the account block, so it never carries a
+# mail credential. Both keys are set together or not at all; without them the
+# mail channel keeps using notify_mail_bin above.
+#   /etc/msmtprc:
+#     account kodimans
+#     host smtp.example.com
+#     port 587
+#     auth on
+#     user panel@example.com
+#     password <app-password>
+#     tls on
+#     tls_starttls on
+#   chmod 600 /etc/msmtprc   &&   chown root:root /etc/msmtprc
+# notify_smtp_bin = "/usr/bin/msmtp"
+# notify_smtp_account = "kodimans"
 
 # MariaDB per site. Debian authenticates root@localhost over the unix socket,
 # so no credentials belong here; `mariadb-server` and `mariadb-client` provide
 # the socket and the client. The unit grants /run/mysqld.
 # database_bin = "/usr/bin/mysql"
 # database_socket = "/run/mysqld/mysqld.sock"
+#
+# Slow-query log (/databases/slow). The panel writes exactly one file in the
+# tree below — conf.d/kodimans-slow.cnf — and reads my.cnf only to check for the
+# `!includedir` line the Debian package ships. Without that line the page says
+# so and offers no switch.
+# database_etc = "/etc/mysql"
+# database_slow_log = "/var/log/mysql/kodimans-slow.log"
+
+# Docker (/docker). Ohne die beiden Schlüssel unten ist die Seite rein lesend:
+# Start, Stopp, Neustart und Löschen betreffen nur Container, deren Name mit
+# einem Präfix aus `docker_allowed_prefixes` beginnt, und ein Anlege-Formular
+# gibt es nur, wenn eine Vorlage ein Image beisteuern kann. Fehlt eines von
+# beidem, sagt die Seite das (und nennt diesen Schlüssel) — statt einen Knopf
+# zu verstecken. Nichts davon ist voreingestellt.
+# docker_allowed_prefixes = ["web-"]
+#
+# Eine Vorlage ist der einzige Weg, auf dem der Browser einen Container anlegen
+# kann: sie trägt Image, Ports, Umgebung und Container-Pfade. Alles
+# Privilegierte bleibt in dieser Datei, damit aus einem Operator kein
+# `docker run --privileged -v /:/host` wird. Ports müssen an 127.0.0.1 binden
+# (Docker veröffentlicht an ufw vorbei); die Host-Seite eines Verzeichnisses
+# leitet der Daemon aus dem Containernamen ab (<root>/docker/<name>/<n>) und
+# legt sie vor `docker run` an. `Config::validate` prüft jede Vorlage beim
+# Start — eine Vorlage, die docker ablehnen würde, wäre ein Knopf, der immer
+# scheitert.
+#[[docker_templates]]
+#name = "nginx"
+#image = "nginx"
+#tag = "alpine"
+#ports = ["127.0.0.1:8080:80"]
+#volumes = ["/usr/share/nginx/html", "/etc/nginx/conf.d"]
+#env = ["TZ=Europe/Berlin"]
+

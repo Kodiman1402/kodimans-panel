@@ -45,7 +45,16 @@ pub struct LogTail {
 /// refused — a log is a plain file, and following a link would let a
 /// misconfiguration point the panel at an arbitrary file.
 pub fn tail(path: &Path, lines: usize) -> Result<LogTail> {
+    tail_window(path, lines, MAX_TAIL_BYTES)
+}
+
+/// Like [`tail`], with an explicit read window.
+///
+/// The statistics page counts a whole window instead of showing a few lines, so
+/// it asks for more bytes than [`MAX_TAIL_BYTES`]. The line cap still applies.
+pub fn tail_window(path: &Path, lines: usize, window: u64) -> Result<LogTail> {
     let requested = lines.max(1);
+    let window = window.max(1);
 
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -74,13 +83,13 @@ pub fn tail(path: &Path, lines: usize) -> Result<LogTail> {
     }
 
     let bytes = meta.len();
-    let start = bytes.saturating_sub(MAX_TAIL_BYTES);
+    let start = bytes.saturating_sub(window);
 
     let mut file = File::open(path).map_err(|err| SystemError::io(path, err))?;
     file.seek(SeekFrom::Start(start))
         .map_err(|err| SystemError::io(path, err))?;
     let mut buf = Vec::new();
-    file.take(MAX_TAIL_BYTES)
+    file.take(window)
         .read_to_end(&mut buf)
         .map_err(|err| SystemError::io(path, err))?;
 

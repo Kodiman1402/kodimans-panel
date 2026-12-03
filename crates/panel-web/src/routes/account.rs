@@ -102,7 +102,7 @@ pub async fn setup_submit(
 
     let username = form.username.trim();
     if let Err(message) = auth::validate_username(username)
-        .and_then(|()| auth::validate_password(username, &form.password, &form.password_confirm))
+        .and_then(|()| state.validate_password(username, &form.password, &form.password_confirm))
     {
         return setup_error(&state, &headers, username, &message);
     }
@@ -672,7 +672,7 @@ pub async fn change_password(
         .await;
     }
 
-    if let Err(message) = auth::validate_password(
+    if let Err(message) = state.validate_password(
         &session.user.username,
         &form.new_password,
         &form.new_password_confirm,

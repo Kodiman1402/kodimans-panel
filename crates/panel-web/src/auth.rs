@@ -27,9 +27,10 @@ pub const SESSION_TTL_SECS: i64 = 12 * 60 * 60;
 pub const CSRF_TTL_SECS: i64 = 15 * 60;
 
 /// The account rules live in `panel-core`, so `panelctl account password` checks
-/// exactly what the forms check. Re-exported here because every caller in this
-/// crate already goes through `auth::`.
-pub use panel_core::{validate_password, validate_username};
+/// exactly what the forms check. Only the user name rule is re-exported here:
+/// the password floor is configurable (`/settings`), so the handlers call
+/// [`crate::state::AppState::validate_password`] instead.
+pub use panel_core::validate_username;
 
 /// Lowercase hex, used for tokens, hashes and CSRF values.
 pub fn hex(bytes: &[u8]) -> String {
@@ -58,6 +59,21 @@ pub fn new_token() -> String {
 
 /// What actually goes into the `sessions.id` column.
 pub fn session_id_for(token: &str) -> String {
+    hex(&Sha256::digest(token.as_bytes()))
+}
+
+/// Prefix of every API token. Visible on purpose: a token that turns up in a
+/// log or a repository is recognisable, and a secret scanner can match it.
+pub const API_TOKEN_PREFIX: &str = "kp_";
+
+/// A fresh API token: `kp_` plus 256 bits, hex encoded.
+pub fn new_api_token() -> String {
+    format!("{API_TOKEN_PREFIX}{}", new_token())
+}
+
+/// What `api_tokens.hash` stores. Only the hash is kept, so a lost token is
+/// replaced, never recovered.
+pub fn api_token_hash(token: &str) -> String {
     hex(&Sha256::digest(token.as_bytes()))
 }
 
@@ -106,13 +122,20 @@ pub fn cookie_value(header: Option<&str>, name: &str) -> Option<String> {
     })
 }
 
-/// `Set-Cookie` for a fresh session. `secure` adds `Secure`, which is required
-/// as soon as the browser talks TLS (directly or via the reverse proxy).
+/// `Set-Cookie` for a fresh session with the default lifetime. `secure` adds
+/// `Secure`, which is required as soon as the browser talks TLS (directly or
+/// via the reverse proxy).
+#[cfg(test)]
 pub fn session_cookie(token: &str, secure: bool) -> String {
+    session_cookie_for(token, secure, SESSION_TTL_SECS)
+}
+
+/// Same cookie, with the lifetime the settings page configured.
+pub fn session_cookie_for(token: &str, secure: bool, ttl: i64) -> String {
     let secure = if secure { "; Secure" } else { "" };
     format!(
         "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; \
-         Max-Age={SESSION_TTL_SECS}{secure}"
+         Max-Age={ttl}{secure}"
     )
 }
 
@@ -321,30 +344,38 @@ mod tests {
 
     #[test]
     fn password_policy_rejects_weak_choices() {
-        assert!(validate_password("admin", "kurz", "kurz").is_err());
-        assert!(validate_password("admin", "lang genug aber anders", "abweichend").is_err());
-        assert!(validate_password(
+        assert!(panel_core::validate_password("admin", "kurz", "kurz").is_err());
+        assert!(
+            panel_core::validate_password("admin", "lang genug aber anders", "abweichend").is_err()
+        );
+        assert!(panel_core::validate_password(
             "admin",
             "admin-ist-mein-passwort",
             "admin-ist-mein-passwort"
         )
         .is_err());
-        assert!(validate_password("admin", "mein-passwort-123", "mein-passwort-123").is_err());
-        assert!(validate_password(
+        assert!(
+            panel_core::validate_password("admin", "mein-passwort-123", "mein-passwort-123")
+                .is_err()
+        );
+        assert!(panel_core::validate_password(
             "admin",
             "Kodimans-Server-Panel-2024",
             "Kodimans-Server-Panel-2024"
         )
         .is_err());
-        assert!(
-            validate_password("admin", "Korrekt-Pferd-Batterie", "Korrekt-Pferd-Batterie").is_ok()
-        );
+        assert!(panel_core::validate_password(
+            "admin",
+            "Korrekt-Pferd-Batterie",
+            "Korrekt-Pferd-Batterie"
+        )
+        .is_ok());
     }
 
     #[test]
     fn password_policy_enforces_bounds() {
         let long = "x".repeat(panel_core::password::MAX_PASSWORD_LEN + 1);
-        assert!(validate_password("admin", &long, &long).is_err());
+        assert!(panel_core::validate_password("admin", &long, &long).is_err());
     }
 
     #[test]

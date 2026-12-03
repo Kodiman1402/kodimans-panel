@@ -152,7 +152,7 @@ pub async fn create(
 
     let username = form.username.trim();
     if let Err(message) = auth::validate_username(username)
-        .and_then(|()| auth::validate_password(username, &form.password, &form.password_confirm))
+        .and_then(|()| state.validate_password(username, &form.password, &form.password_confirm))
     {
         return render(
             &state,

@@ -1,4 +1,5 @@
-//! `panelctl` — administrative CLI (doctor, ping, render, sites, deploys).
+//! `panelctl` — administrative CLI (doctor, ping, render, sites, deploys,
+//! updates).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -7,9 +8,11 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use panel_core::{PhpVersion, RewritePreset, SiteKind, SiteSpec, TlsState, Upstream};
 use panel_ipc::{
-    encode_upload_chunk, Client, Request, Response, MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES,
+    encode_upload_chunk, Client, DockerContainerReport, DockerDaemonReport, DockerJobReport,
+    DockerReport, Request, Response, ServiceAction, StackVerb, UptimeState, MAX_UPLOAD_BYTES,
+    UPLOAD_CHUNK_BYTES,
 };
-use panel_system::{Config, NginxInstaller};
+use panel_system::{local_stamp, Config, NginxInstaller};
 
 mod accounts;
 mod gitkeys;
@@ -35,6 +38,8 @@ enum Command {
     Doctor,
     /// Send a ping to paneld
     Ping,
+    /// Show site reachability and the health of the service catalog's units
+    Uptime,
     /// Print the effective configuration as JSON
     Config,
     /// Run `nginx -t` on the managed configuration
@@ -87,6 +92,26 @@ enum Command {
     Git {
         #[command(subcommand)]
         action: GitAction,
+    },
+    /// Show and start package updates for the panel and Docker
+    Update {
+        #[command(subcommand)]
+        action: UpdateAction,
+    },
+    /// List containers and remove a stopped one (no browser needed)
+    Docker {
+        #[command(subcommand)]
+        action: DockerCliAction,
+    },
+    /// Show and control the units of the service catalog (`/services`)
+    Service {
+        #[command(subcommand)]
+        action: ServiceCliAction,
+    },
+    /// Compare a site's active release with its integrity manifest
+    Integrity {
+        /// Site slug
+        slug: String,
     },
 }
 
@@ -227,7 +252,116 @@ enum ReleaseAction {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum UpdateAction {
+    /// Show installed and offered versions plus the last detached run
+    Status,
+    /// Start the apt run for one target (panel or docker), detached
+    Start {
+        /// panel | docker — the form value of the /update page
+        target: String,
+    },
+    /// Refresh the package index (`apt-get update`) without installing anything
+    Refresh,
+}
+
+#[derive(Debug, Subcommand)]
+enum DockerCliAction {
+    /// List the containers the daemon sees, with their state
+    List,
+    /// Show usage, volumes and networks (the `/docker` page without a browser)
+    ///
+    /// The container list stays `docker list`; this adds the three samples the
+    /// page shows as a column and a card (`docker stats`, `volume ls`,
+    /// `network ls`). A host without a reachable docker says so.
+    Inventory,
+    /// Show what the daemon's images, containers, volumes and build cache take
+    /// up (`docker system df`)
+    ///
+    /// One line per object type with size and the part a prune could free.
+    /// Read-only on purpose: `prune` stays on the shell, exactly like on the
+    /// page.
+    Df,
+    /// Show the modelled keys of `/etc/docker/daemon.json`
+    ///
+    /// Read-only: saving restarts the daemon for every container on the host,
+    /// so that stays on `/docker/daemon` where the warning is.
+    Daemon,
+    /// Create one container from a `docker_templates` entry in panel.toml or
+    /// from an app the panel ships
+    Create {
+        /// Template name as shown in `docker list` … and on `/docker`
+        #[arg(long)]
+        template: String,
+        /// Container name; it must start with a prefix from `docker_allowed_prefixes`.
+        /// Without it the daemon derives `<prefix><template>-<n>` — the same
+        /// one-click path the button on `/docker` takes
+        #[arg(long, default_value = "")]
+        name: String,
+        /// Image tag; without it the template's tag applies, then `latest`
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// Remove one stopped container from the allowlist (`docker rm`, no --force)
+    Remove {
+        /// Container id as shown by `docker list` (the 12-character short id
+        /// is enough — the daemon wants hex, not a name)
+        id: String,
+    },
+    /// List the images the daemon has, with their size
+    Images,
+    /// Pull one image in its own systemd unit and print the unit
+    Pull {
+        /// Image reference (`nginx:alpine`, `ghcr.io/example/app:1.2`)
+        reference: String,
+    },
+    /// Remove one image no container uses (`docker rmi`, no --force)
+    Rmi {
+        /// Image reference (`nginx:alpine`) or its 12-character id
+        reference: String,
+    },
+    /// Compose stacks from `docker_stacks` in panel.toml
+    Compose {
+        #[command(subcommand)]
+        action: ComposeCliAction,
+    },
+}
+
+/// The stack verbs `/docker` offers, for a console session.
+///
+/// `save` and `rm` are missing on purpose: the file below `<root>/compose` is
+/// generated from `panel.toml`, and a stack is removed by deleting its entry
+/// there and taking it down first.
+#[derive(Debug, Subcommand)]
+enum ComposeCliAction {
+    /// List the stacks with their file, services and container counts
+    List,
+    /// `docker compose up -d`, detached
+    Up { name: String },
+    /// `docker compose down` — containers and networks go, volumes stay
+    Down { name: String },
+    /// `docker compose restart`
+    Restart { name: String },
+}
+
+/// `/services` from the console. `unit` is checked by the daemon against its
+/// own catalog, so a wrong name is refused there and not here.
+#[derive(Debug, Subcommand)]
+enum ServiceCliAction {
+    /// List the units of the catalog and their state
+    List,
+    /// Start one unit
+    Start { unit: String },
+    /// Stop one unit
+    Stop { unit: String },
+    /// Restart one unit
+    Restart { unit: String },
+    /// Reload one unit
+    Reload { unit: String },
+}
+
 fn main() -> Result<()> {
+    restore_sigpipe();
     let cli = Cli::parse();
 
     let config = match &cli.config {
@@ -239,6 +373,7 @@ fn main() -> Result<()> {
         Command::Config => print_config(config),
         Command::Doctor => doctor(config),
         Command::Ping => runtime()?.block_on(ping(config)),
+        Command::Uptime => runtime()?.block_on(uptime(config)),
         Command::NginxTest => {
             let installer = NginxInstaller::new(config);
             println!("OK: {}", installer.test()?);
@@ -267,8 +402,714 @@ fn main() -> Result<()> {
             GitAction::Trust { host, yes } => gitkeys::trust(&config, &host, yes),
             GitAction::Show => gitkeys::show(&config),
         },
+        Command::Update { action } => runtime()?.block_on(update(config, action)),
+        Command::Docker { action } => runtime()?.block_on(docker(config, action)),
+        Command::Service { action } => runtime()?.block_on(service(config, action)),
+        Command::Integrity { slug } => runtime()?.block_on(integrity(config, slug)),
     }
 }
+
+/// `panelctl integrity <slug>`: the `/sites/{slug}/integrity` page as text.
+///
+/// Exit 0 when the release matches its manifest, 2 when it deviates (the same
+/// convention as `panelctl uptime`), so a timer or a monitoring check only has
+/// to look at the exit code. A site without a manifest is a state, not a
+/// failure: the command explains it and exits 0.
+async fn integrity(config: Config, slug: String) -> Result<()> {
+    let mut client = connect(&config).await?;
+    let response = client.call(&Request::SiteIntegrity { slug }).await?;
+    let Response::Integrity(report) = response else {
+        bail!("unexpected answer to SiteIntegrity: {response:?}");
+    };
+
+    println!(
+        "{}  release {}",
+        report.slug,
+        if report.release.is_empty() {
+            "-"
+        } else {
+            &report.release
+        }
+    );
+
+    if !report.available {
+        println!(
+            "  {}",
+            report
+                .reason
+                .unwrap_or_else(|| "nothing to compare".to_string())
+        );
+        return Ok(());
+    }
+
+    let created = report
+        .manifest_created
+        .and_then(local_stamp)
+        .unwrap_or_else(|| "-".to_string());
+    println!(
+        "  manifest {created} · {} files · {}",
+        report.manifest_files,
+        human(report.manifest_bytes)
+    );
+
+    if report.added_count + report.modified_count + report.missing_count == 0 {
+        println!("  clean");
+        return Ok(());
+    }
+
+    println!(
+        "  {} added, {} modified, {} missing",
+        report.added_count, report.modified_count, report.missing_count
+    );
+    for path in &report.added {
+        println!("  + {path}");
+    }
+    for path in &report.modified {
+        println!("  ~ {path}");
+    }
+    for path in &report.missing {
+        println!("  - {path}");
+    }
+    if report.truncated {
+        println!(
+            "  (lists are cut at {} entries; the counters are complete)",
+            panel_system::integrity::MAX_REPORT_ROWS
+        );
+    }
+
+    std::process::exit(2);
+}
+
+/// Bytes in the unit an operator reads, one decimal for KiB and above.
+fn human(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// `service list` / `service start <unit>`: the `/services` page from a shell.
+///
+/// The unit catalog lives in `paneld`; this only sends the name, so `paneld`
+/// still refuses `paneld`/`panel-web` and anything outside the catalog.
+async fn service(config: Config, action: ServiceCliAction) -> Result<()> {
+    let (request, acted) = match action {
+        ServiceCliAction::List => (Request::ServiceList, None),
+        ServiceCliAction::Start { unit } => (
+            Request::ServiceAction {
+                unit: unit.clone(),
+                action: ServiceAction::Start,
+            },
+            Some((unit, ServiceAction::Start)),
+        ),
+        ServiceCliAction::Stop { unit } => (
+            Request::ServiceAction {
+                unit: unit.clone(),
+                action: ServiceAction::Stop,
+            },
+            Some((unit, ServiceAction::Stop)),
+        ),
+        ServiceCliAction::Restart { unit } => (
+            Request::ServiceAction {
+                unit: unit.clone(),
+                action: ServiceAction::Restart,
+            },
+            Some((unit, ServiceAction::Restart)),
+        ),
+        ServiceCliAction::Reload { unit } => (
+            Request::ServiceAction {
+                unit: unit.clone(),
+                action: ServiceAction::Reload,
+            },
+            Some((unit, ServiceAction::Reload)),
+        ),
+    };
+
+    let mut client = connect(&config).await?;
+    let response = client
+        .call(&request)
+        .await
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    let Response::Services(report) = response else {
+        bail!("unexpected reply: {response:?}");
+    };
+
+    if let Some((unit, action)) = acted {
+        println!("{} {unit}", action.as_str());
+    }
+    if report.units.is_empty() {
+        println!("none of the catalog's units exist on this host");
+    }
+    for entry in &report.units {
+        println!(
+            "{:<12} {:<10} {:<10} {}{}",
+            entry.unit,
+            entry.active_state,
+            entry.sub_state,
+            entry.description,
+            if entry.controllable {
+                ""
+            } else {
+                "  (read-only)"
+            }
+        );
+    }
+    Ok(())
+}
+
+/// `docker list` / `docker remove`: the `/docker` page for a console session.
+///
+/// Removing goes through the same daemon call as the form on the page, so the
+/// allowlist and the "no --force" rule are checked exactly once — in `paneld`.
+async fn docker(config: Config, action: DockerCliAction) -> Result<()> {
+    // `create` and `remove` answer with the fresh list, so a second
+    // `DockerStatus` round trip would only repeat what is already here.
+    let request = match &action {
+        DockerCliAction::List => Request::DockerStatus,
+        DockerCliAction::Inventory => Request::DockerStatus,
+        DockerCliAction::Df => Request::DockerStatus,
+        DockerCliAction::Daemon => Request::DockerDaemonSettings,
+        DockerCliAction::Create {
+            template,
+            name,
+            tag,
+        } => Request::DockerCreate {
+            template: template.clone(),
+            name: name.clone(),
+            tag: tag.clone().unwrap_or_default(),
+        },
+        DockerCliAction::Remove { id } => Request::DockerRemove { id: id.clone() },
+        DockerCliAction::Images => Request::DockerStatus,
+        DockerCliAction::Pull { reference } => Request::DockerImagePull {
+            reference: reference.clone(),
+        },
+        DockerCliAction::Rmi { reference } => Request::DockerImageRemove {
+            reference: reference.clone(),
+        },
+        DockerCliAction::Compose { action } => match action {
+            ComposeCliAction::List => Request::DockerStatus,
+            ComposeCliAction::Up { name } => Request::DockerStackAction {
+                name: name.clone(),
+                action: StackVerb::Up,
+            },
+            ComposeCliAction::Down { name } => Request::DockerStackAction {
+                name: name.clone(),
+                action: StackVerb::Down,
+            },
+            ComposeCliAction::Restart { name } => Request::DockerStackAction {
+                name: name.clone(),
+                action: StackVerb::Restart,
+            },
+        },
+    };
+
+    // A create without a name derives one inside the daemon; the CLI then has
+    // to learn which name it became. One `DockerStatus` before the call gives
+    // the difference — cheaper and calmer than guessing from the list.
+    let before = match &action {
+        DockerCliAction::Create { name, .. } if name.trim().is_empty() => {
+            let mut client = connect(&config).await?;
+            match client.call(&Request::DockerStatus).await {
+                Ok(Response::Docker(report)) => report
+                    .containers
+                    .into_iter()
+                    .map(|container| container.name)
+                    .collect::<Vec<_>>(),
+                // A refused status is not a reason to refuse the create.
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    };
+
+    let mut client = connect(&config).await?;
+    let response = client
+        .call(&request)
+        .await
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+
+    // `docker daemon` reads a different report; it is a separate branch so the
+    // container list stays the shape every other verb prints.
+    if matches!(action, DockerCliAction::Daemon) {
+        let Response::DockerDaemon(report) = response else {
+            bail!("unexpected reply: {response:?}");
+        };
+        for line in daemon_lines(&report) {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+
+    let Response::Docker(report) = response else {
+        bail!("unexpected reply: {response:?}");
+    };
+
+    if let DockerCliAction::Create { name, .. } = &action {
+        let created = if name.trim().is_empty() {
+            report
+                .containers
+                .iter()
+                .find(|container| !before.contains(&container.name))
+        } else {
+            report
+                .containers
+                .iter()
+                .find(|container| &container.name == name)
+        };
+        match created {
+            Some(container) => println!(
+                "created `{}` ({}) as {} — {}",
+                container.name, container.image, container.id, container.status
+            ),
+            None => bail!(
+                "the daemon created a container, but it is not in the list — see `panelctl docker list`"
+            ),
+        }
+    }
+
+    if let DockerCliAction::Remove { id } = &action {
+        // The daemon only takes hex ids (`valid_id`), so a name is not a
+        // second spelling here — it is a refusal.
+        if report
+            .containers
+            .iter()
+            .all(|container| &container.id != id)
+        {
+            println!("`{id}` is gone");
+        } else {
+            bail!("`{id}` is still there — see `panelctl docker list`");
+        }
+    }
+
+    if !report.available {
+        println!("docker is not reachable on this host");
+    }
+    if let Some(note) = &report.note {
+        println!("{note}");
+    }
+
+    // Images and stacks print their own tables: `docker list` stays the
+    // container list, and a caller that asked for images gets images.
+    match &action {
+        DockerCliAction::Inventory => {
+            for line in inventory_lines(&report) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        DockerCliAction::Df => {
+            for line in disk_lines(&report) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        DockerCliAction::Images => {
+            print_images(&report);
+            return Ok(());
+        }
+        DockerCliAction::Pull { reference } => {
+            let Some(job) = &report.pull else {
+                bail!("the daemon reported no pull for `{reference}`");
+            };
+            println!("pull `{reference}` started as {}", job.unit);
+            print_job(job);
+            return Ok(());
+        }
+        DockerCliAction::Rmi { reference } => {
+            let still_there = report.images.iter().any(|image| {
+                image.id == *reference
+                    || reference.starts_with(image.id.as_str())
+                    || image.reference().as_deref() == Some(reference.as_str())
+            });
+            if still_there {
+                bail!("`{reference}` is still there — see `panelctl docker images`");
+            }
+            println!("`{reference}` is gone");
+            return Ok(());
+        }
+        DockerCliAction::Compose { action } => {
+            match action {
+                ComposeCliAction::List => print_stacks(&report),
+                _ => {
+                    let name = match action {
+                        ComposeCliAction::Up { name }
+                        | ComposeCliAction::Down { name }
+                        | ComposeCliAction::Restart { name } => name,
+                        ComposeCliAction::List => unreachable!("handled above"),
+                    };
+                    let Some(stack) = report.stacks.iter().find(|stack| &stack.name == name) else {
+                        bail!("`{name}` is not a stack — see `panelctl docker compose list`");
+                    };
+                    println!(
+                        "stack `{name}`: {} services, file {}",
+                        stack.services, stack.file
+                    );
+                    match &stack.job {
+                        Some(job) => print_job(job),
+                        None => {
+                            println!("no unit reported yet — `journalctl -u 'kodimans-compose-*'`")
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    if report.containers.is_empty() {
+        println!("no containers");
+    }
+    for container in &report.containers {
+        println!(
+            "{:<13} {:<24} {:<10} {:<12} {}{}",
+            container.id,
+            container.name,
+            container.state,
+            container.image,
+            container.status,
+            if container.actionable {
+                ""
+            } else {
+                "  (not in docker_allowed_prefixes)"
+            }
+        );
+    }
+    Ok(())
+}
+
+/// The console view of the page's "Auslastung" column and its inventory card.
+///
+/// Lines instead of `println!` so the shape is assertable: `paneld` sends
+/// `cpu`/`mem` only for a running container, and an empty list is a fact
+/// ("no volumes"), not an error. The note at the end is the daemon's own
+/// sentence about a call that failed — it never replaces the other blocks.
+fn inventory_lines(report: &DockerReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    let measured: Vec<&DockerContainerReport> = report
+        .containers
+        .iter()
+        .filter(|container| container.cpu.is_some() || container.mem.is_some())
+        .collect();
+    if measured.is_empty() {
+        lines.push("no usage sample (no running container, or `docker stats` failed)".to_string());
+    }
+    for container in measured {
+        lines.push(format!(
+            "{:<24} {:<8} {}",
+            container.name,
+            container.cpu.as_deref().unwrap_or("-"),
+            container.mem.as_deref().unwrap_or("-")
+        ));
+    }
+
+    lines.push(String::new());
+    if report.volumes.is_empty() {
+        lines.push("no volumes".to_string());
+    } else {
+        lines.push(format!("volumes ({})", report.volumes.len()));
+        for volume in &report.volumes {
+            lines.push(format!(
+                "  {:<40} {:<10} {}",
+                volume.name, volume.driver, volume.mountpoint
+            ));
+        }
+    }
+
+    lines.push(String::new());
+    if report.networks.is_empty() {
+        lines.push("no networks".to_string());
+    } else {
+        lines.push(format!("networks ({})", report.networks.len()));
+        for network in &report.networks {
+            lines.push(format!(
+                "  {:<40} {:<10} {}",
+                network.name, network.driver, network.scope
+            ));
+        }
+    }
+
+    if let Some(note) = &report.inventory_note {
+        lines.push(String::new());
+        lines.push(note.clone());
+    }
+    lines
+}
+
+/// One line per object type: `Images`, then counts, size, reclaimable share.
+///
+/// The console shape of the page's disk card. A host whose docker cannot answer
+/// `docker system df` says so instead of printing an empty table.
+fn disk_lines(report: &DockerReport) -> Vec<String> {
+    if report.disk.is_empty() {
+        return vec![
+            "no `docker system df` (docker unavailable, or the daemon refused)".to_string(),
+        ];
+    }
+
+    let mut lines = Vec::new();
+    for row in &report.disk {
+        let share = match row.percent {
+            Some(percent) => format!("{percent:>3}%"),
+            None => "   -".to_string(),
+        };
+        lines.push(format!(
+            "{:<16} {:>4} total {:>4} active {:>9} {:>9} reclaimable {share}",
+            row.kind, row.total, row.active, row.size, row.reclaimable
+        ));
+    }
+    if let Some(note) = &report.inventory_note {
+        lines.push(String::new());
+        lines.push(note.clone());
+    }
+    lines
+}
+
+/// The console shape of `/docker/daemon`: the file, the modelled keys, and the
+/// keys the panel leaves alone.
+fn daemon_lines(report: &DockerDaemonReport) -> Vec<String> {
+    let mut lines = vec![report.path.clone()];
+    if !report.configured {
+        lines.push("(no file - docker defaults apply)".to_string());
+    }
+    lines.push(format!(
+        "registry-mirrors: {}",
+        if report.registry_mirrors.is_empty() {
+            "-".to_string()
+        } else {
+            report.registry_mirrors.join(", ")
+        }
+    ));
+    lines.push(format!("log-driver:       {}", dash(&report.log_driver)));
+    lines.push(format!(
+        "log-opts:         max-size {}, max-file {}",
+        dash(&report.log_max_size),
+        dash(&report.log_max_file)
+    ));
+    lines.push(format!("cgroupdriver:     {}", dash(&report.cgroup_driver)));
+    lines.push(format!("iptables:         {}", switch(report.iptables)));
+    lines.push(format!("ipv6:             {}", switch(report.ipv6)));
+    if !report.other_keys.is_empty() {
+        lines.push(format!(
+            "untouched keys:   {}",
+            report.other_keys.join(", ")
+        ));
+    }
+    if !report.other_log_opts.is_empty() {
+        lines.push(format!(
+            "untouched log-opts: {}",
+            report.other_log_opts.join(", ")
+        ));
+    }
+    lines
+}
+
+fn dash(raw: &str) -> &str {
+    if raw.is_empty() {
+        "-"
+    } else {
+        raw
+    }
+}
+
+fn switch(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "not set (docker default)",
+    }
+}
+
+/// One image per line: reference (or `<none>`), id, size, age.
+fn print_images(report: &DockerReport) {
+    if report.images.is_empty() {
+        println!("no images");
+        return;
+    }
+    for image in &report.images {
+        let name = image.reference().unwrap_or_else(|| "<none>".to_string());
+        println!(
+            "{:<13} {:<40} {:<10} {}",
+            image.id, name, image.size, image.created
+        );
+    }
+}
+
+/// One stack per line, then the last run of each with a journal.
+fn print_stacks(report: &DockerReport) {
+    if report.stacks.is_empty() {
+        println!("no stacks (see `docker_stacks` in panel.toml)");
+        return;
+    }
+    if !report.compose_available {
+        println!(
+            "{}",
+            report
+                .compose_note
+                .as_deref()
+                .unwrap_or("`docker compose` is missing on this host")
+        );
+    }
+    for stack in &report.stacks {
+        println!(
+            "{:<24} {:<9} {}/{} running  {}{}",
+            stack.name,
+            format!("{} services", stack.services),
+            stack.running,
+            stack.containers,
+            stack.file,
+            if stack.written {
+                ""
+            } else {
+                "  (not written yet)"
+            }
+        );
+    }
+    for stack in &report.stacks {
+        if let Some(job) = &stack.job {
+            if job.empty() {
+                continue;
+            }
+            println!("\n{}", stack.name);
+            print_job(job);
+        }
+    }
+}
+
+/// State plus the journal tail of one detached unit.
+fn print_job(job: &DockerJobReport) {
+    println!("  state: {}", job.active_state);
+    for line in &job.log {
+        println!("  {line}");
+    }
+    println!("  journalctl -u {}", job.unit);
+}
+
+/// the `/update` page, for a host without a browser session in reach.
+async fn update(config: Config, action: UpdateAction) -> Result<()> {
+    let request = match action {
+        UpdateAction::Status => Request::UpdateStatus,
+        UpdateAction::Start { target } => Request::UpdateStart { target },
+        UpdateAction::Refresh => Request::UpdateRefresh,
+    };
+
+    let mut client = connect(&config).await?;
+    let response = client
+        .call(&request)
+        .await
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    let Response::Update(report) = response else {
+        bail!("unexpected reply: {response:?}");
+    };
+
+    // The unit name comes from the report, not from a copy of the prefix: the
+    // daemon is the one that names its units.
+    let started = match &request {
+        Request::UpdateStart { target } => report.job(target),
+        Request::UpdateRefresh => report.job("index"),
+        _ => None,
+    };
+    if let Some(job) = started {
+        println!("{} is running in its own systemd unit", job.unit);
+        println!("watch it with: journalctl -u {} -f\n", job.unit);
+    }
+    print_update(&report);
+    Ok(())
+}
+
+fn print_update(report: &panel_ipc::UpdateReport) {
+    print!("{}", render_update(report));
+}
+
+/// What [`print_update`] writes, kept apart from stdout so that a test can read
+/// it. The formatting is part of the contract: `packaging/smoke-test.sh` greps
+/// the output for the package and for the index unit.
+fn render_update(report: &panel_ipc::UpdateReport) -> String {
+    let mut out = String::new();
+    if !report.available {
+        out.push_str("apt-get is not available on this host\n");
+    }
+    for package in &report.packages {
+        let versions = match (&package.installed, &package.candidate) {
+            (Some(now), Some(next)) if now != next => format!("{now} -> {next}"),
+            (Some(now), _) => now.clone(),
+            (None, Some(next)) => format!("(not installed) -> {next}"),
+            (None, None) => "unknown".to_string(),
+        };
+        let state = if !package.known() {
+            "no repository carries it"
+        } else if package.installed.is_none() {
+            "not installed"
+        } else if package.installed == package.candidate {
+            "up to date"
+        } else {
+            "upgrade available"
+        };
+        let service = match package.service.as_deref() {
+            Some(state) => format!("  [{state}]"),
+            None => String::new(),
+        };
+        out.push_str(&format!(
+            "{:<7} {:<16} {:<28} {}{}\n",
+            package.id, package.package, versions, state, service
+        ));
+    }
+    if let Some(note) = &report.note {
+        out.push_str(&format!("\n{note}\n"));
+    }
+    // A unit that never ran gets no card — one exception: the index. It belongs
+    // to no target, and its unit name is the way out of a stale "up to date"
+    // (that column comes from the lists `apt-get update` wrote). The page shows
+    // a button at this place; the CLI has to name the command instead.
+    if let Some(index) = report.job("index") {
+        if index.empty() {
+            out.push_str(&format!(
+                "\n{}  {}  has never run — `panelctl update refresh` refreshes the package index\n",
+                index.id, index.unit
+            ));
+        }
+    }
+    for job in &report.jobs {
+        if job.empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "\n{}  {}  {}\n",
+            job.id, job.unit, job.active_state
+        ));
+        for line in &job.log {
+            out.push_str(&format!("  {line}\n"));
+        }
+    }
+    out
+}
+
+/// Rust ignores `SIGPIPE`, so the next `println!` after a reader went away
+/// panics with "failed printing to stdout: Broken pipe" and a backtrace.
+/// A pipeline does that on purpose: `panelctl git key demo | grep -q
+/// '^ssh-ed25519 '` closes the pipe after the first match, and the smoke test
+/// does exactly that. With the default handler the process ends quietly like
+/// every other Unix tool — the exit status of the pipeline is `grep`'s anyway.
+#[cfg(unix)]
+fn restore_sigpipe() {
+    // SAFETY: installing SIG_DFL for SIGPIPE is async-signal-safe and only
+    // restores the disposition the C runtime starts with.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+#[cfg(not(unix))]
+fn restore_sigpipe() {}
 
 /// `account list` / `account password`: the way back in without a session.
 async fn account(config: Config, action: AccountAction) -> Result<()> {
@@ -584,6 +1425,71 @@ async fn ping(config: Config) -> Result<()> {
     Ok(())
 }
 
+/// `panelctl uptime`: the daemon's probe cache, one line per site and unit.
+///
+/// It reads the same cache the page paints and the alert scan feeds, so a run
+/// here and a red row in the panel cannot disagree. Exit code 2 when a site or
+/// a unit is down — a check script can react without parsing the text.
+async fn uptime(config: Config) -> Result<()> {
+    let mut client = connect(&config).await?;
+    let response = client
+        .call(&Request::Uptime)
+        .await
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    let Response::Uptime(report) = response else {
+        bail!("unexpected reply: {response:?}");
+    };
+
+    match report.checked_at {
+        Some(at) => println!(
+            "last probe round {} (every {}s)",
+            local_stamp(at).unwrap_or_else(|| at.to_string()),
+            report.interval_secs
+        ),
+        None => println!("the first probe round has not finished yet"),
+    }
+    if report.sites.is_empty() {
+        println!("no site has a vhost to probe");
+    }
+    for site in &report.sites {
+        let state = site.state();
+        // Latency only means something for an answer; otherwise the streak is
+        // the interesting number. The labels are spelled out here instead of
+        // using `UptimeState::label`, which is German for the page.
+        let (label, detail) = match (state, site.last_ms) {
+            (UptimeState::Up, Some(millis)) => ("up", format!("{millis} ms")),
+            (UptimeState::Up, None) => ("up", "-".to_string()),
+            (UptimeState::Pending, _) => ("pending", "-".to_string()),
+            (UptimeState::Down, _) => ("down", format!("{} failed in a row", site.failures)),
+        };
+        println!(
+            "{:<20} {:<8} {:>16}  {}",
+            site.slug, label, detail, site.domain
+        );
+    }
+    for unit in &report.units {
+        println!(
+            "{:<20} {:<8} {}{}",
+            unit.unit,
+            if unit.failed { "failed" } else { "active" },
+            unit.description,
+            if unit.critical { "  [critical]" } else { "" }
+        );
+    }
+
+    let down = report
+        .sites
+        .iter()
+        .filter(|site| site.state() == UptimeState::Down)
+        .count();
+    let failed = report.failed_units().count();
+    if down > 0 || failed > 0 {
+        println!("\n{down} site(s) down, {failed} unit(s) failed");
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
 /// Open one connection to `paneld` with the token from the runtime directory.
 ///
 /// Every subcommand that talks to the daemon starts here, so a missing socket
@@ -702,6 +1608,233 @@ mod tests {
     }
 
     #[test]
+    fn uptime_is_a_bare_subcommand() {
+        assert!(matches!(parse(&["panelctl", "uptime"]), Command::Uptime));
+    }
+
+    /// The integrity check takes the slug as its only argument, so a script
+    /// cannot forget which site it asked about.
+    #[test]
+    fn integrity_takes_the_slug() {
+        assert!(matches!(
+            parse(&["panelctl", "integrity", "demo"]),
+            Command::Integrity { slug } if slug == "demo"
+        ));
+        assert!(Cli::try_parse_from(["panelctl", "integrity"]).is_err());
+    }
+
+    /// Byte sizes are printed in the unit an operator reads.
+    #[test]
+    fn sizes_are_printed_in_a_readable_unit() {
+        assert_eq!(human(0), "0 B");
+        assert_eq!(human(1023), "1023 B");
+        assert_eq!(human(4096), "4.0 KiB");
+        assert_eq!(human(3 * 1024 * 1024), "3.0 MiB");
+        assert_eq!(human(2 * 1024 * 1024 * 1024), "2.0 GiB");
+    }
+
+    #[test]
+    fn docker_inventory_is_a_subcommand() {
+        assert!(matches!(
+            parse(&["panelctl", "docker", "inventory"]),
+            Command::Docker {
+                action: DockerCliAction::Inventory
+            }
+        ));
+    }
+
+    /// The console shape of the page's inventory card: one usage line per
+    /// measured container, both lists with a count, and the daemon's sentence
+    /// last. A stopped container contributes nothing — the page shows a dash
+    /// because the row exists, the console only has rows it can fill.
+    #[test]
+    fn inventory_lines_show_usage_lists_and_the_note() {
+        let container = |name: &str, cpu: Option<&str>| DockerContainerReport {
+            id: "0f1e2d3c4b5a".into(),
+            name: name.into(),
+            image: "nginx:alpine".into(),
+            state: if cpu.is_some() { "running" } else { "exited" }.into(),
+            status: "Up 3 hours".into(),
+            ports: "0.0.0.0:8080->80/tcp".into(),
+            actionable: true,
+            cpu: cpu.map(str::to_string),
+            mem: cpu.map(|_| "6.734MiB / 128MiB".to_string()),
+        };
+        let report = DockerReport {
+            available: true,
+            note: None,
+            allowed_prefixes: vec!["shop-".into()],
+            templates: Vec::new(),
+            catalog: Vec::new(),
+            containers: vec![
+                container("shop-web-1", Some("0.15%")),
+                container("shop-db-1", None),
+            ],
+            images: Vec::new(),
+            stacks: Vec::new(),
+            compose_available: false,
+            compose_note: None,
+            pull: None,
+            volumes: vec![panel_ipc::DockerVolumeReport {
+                name: "shop_html".into(),
+                driver: "local".into(),
+                mountpoint: "/var/lib/docker/volumes/shop_html/_data".into(),
+            }],
+            networks: vec![panel_ipc::DockerNetworkReport {
+                name: "shop_default".into(),
+                driver: "bridge".into(),
+                scope: "local".into(),
+            }],
+            disk: vec![panel_ipc::DockerDiskReport {
+                kind: "Images".into(),
+                total: 5,
+                active: 2,
+                size: "1.2GB".into(),
+                reclaimable: "800MB".into(),
+                percent: Some(66),
+            }],
+            inventory_note: Some("`docker network ls` schlug fehl: exit status 1".into()),
+        };
+
+        let lines = inventory_lines(&report);
+        assert!(
+            lines[0].starts_with("shop-web-1 ")
+                && lines[0].contains("0.15%")
+                && lines[0].ends_with("6.734MiB / 128MiB"),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.starts_with("shop-db-1")),
+            "ein gestoppter Container hat keinen Messpunkt: {lines:?}"
+        );
+        assert!(lines.contains(&"volumes (1)".to_string()), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("shop_html") && line.ends_with("/_data")),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&"networks (1)".to_string()), "{lines:?}");
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("`docker network ls` schlug fehl: exit status 1"),
+            "die Notiz steht am Ende und ersetzt keinen Block"
+        );
+
+        // A host with nothing to show says so instead of printing nothing.
+        let empty = DockerReport {
+            containers: Vec::new(),
+            volumes: Vec::new(),
+            networks: Vec::new(),
+            disk: Vec::new(),
+            inventory_note: None,
+            ..report
+        };
+        let lines = inventory_lines(&empty);
+        assert!(lines[0].starts_with("no usage sample"), "{lines:?}");
+        assert!(lines.contains(&"no volumes".to_string()), "{lines:?}");
+        assert!(lines.contains(&"no networks".to_string()), "{lines:?}");
+        assert_eq!(lines.last().map(String::as_str), Some("no networks"));
+    }
+
+    /// `panelctl docker df`: one line per type, the share right-aligned, and a
+    /// row without a share gets a dash instead of `0%`.
+    #[test]
+    fn disk_lines_show_sizes_and_shares() {
+        let report = DockerReport {
+            available: true,
+            note: None,
+            disk: vec![
+                panel_ipc::DockerDiskReport {
+                    kind: "Images".into(),
+                    total: 5,
+                    active: 2,
+                    size: "1.2GB".into(),
+                    reclaimable: "800MB".into(),
+                    percent: Some(66),
+                },
+                panel_ipc::DockerDiskReport {
+                    kind: "Build Cache".into(),
+                    total: 10,
+                    active: 0,
+                    size: "0B".into(),
+                    reclaimable: "0B".into(),
+                    percent: None,
+                },
+            ],
+            ..DockerReport::default()
+        };
+
+        let lines = disk_lines(&report);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("Images"), "{lines:?}");
+        assert!(lines[0].contains("1.2GB"), "{lines:?}");
+        assert!(lines[0].contains("800MB"), "{lines:?}");
+        assert!(lines[0].ends_with(" 66%"), "{lines:?}");
+        assert!(
+            lines[1].ends_with("   -"),
+            "ohne Anteil steht ein Strich, keine 0: {lines:?}"
+        );
+
+        // A host without `system df` says so instead of printing nothing.
+        let empty = DockerReport {
+            disk: Vec::new(),
+            ..DockerReport::default()
+        };
+        let lines = disk_lines(&empty);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("no `docker system df`"), "{lines:?}");
+    }
+
+    /// `panelctl docker daemon`: the modelled keys, the file and the keys the
+    /// panel leaves alone — read-only, like the page's list.
+    #[test]
+    fn daemon_lines_show_the_modelled_keys() {
+        let report = DockerDaemonReport {
+            path: "/etc/docker/daemon.json".into(),
+            configured: true,
+            registry_mirrors: vec!["https://mirror.example.com".into()],
+            log_driver: "json-file".into(),
+            log_max_size: "10m".into(),
+            log_max_file: "3".into(),
+            cgroup_driver: String::new(),
+            iptables: Some(true),
+            ipv6: None,
+            other_keys: vec!["data-root".into()],
+            other_log_opts: vec!["tag".into()],
+            changed: Vec::new(),
+        };
+
+        let lines = daemon_lines(&report);
+        assert_eq!(lines[0], "/etc/docker/daemon.json", "{lines:?}");
+        assert!(lines.contains(&"registry-mirrors: https://mirror.example.com".to_string()));
+        assert!(lines.iter().any(|line| line.contains("max-size 10m")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("iptables:         yes")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("ipv6:             not set (docker default)")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("untouched keys:   data-root")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("untouched log-opts: tag")));
+
+        // A host without the file says so instead of printing empty values.
+        let fresh = DockerDaemonReport {
+            configured: false,
+            ..DockerDaemonReport::default()
+        };
+        let lines = daemon_lines(&fresh);
+        assert!(
+            lines.iter().any(|line| line.contains("docker defaults")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn parses_zip_deploy_with_file_and_slug() {
         match parse(&[
             "panelctl",
@@ -724,6 +1857,229 @@ mod tests {
     #[test]
     fn zip_deploy_requires_a_file() {
         assert!(Cli::try_parse_from(["panelctl", "deploy", "zip", "demo"]).is_err());
+    }
+
+    /// A host that never refreshed the index still has to learn its unit name:
+    /// `packaging/smoke-test.sh` greps for exactly this line, and without it the
+    /// operator has no hint that `apt-get update` is the way out of a stale
+    /// "up to date".
+    #[test]
+    fn update_status_names_the_index_unit_even_before_it_ran() {
+        let job = |id: &str, unit: &str, state: &str, log: &[&str]| panel_ipc::UpdateJobReport {
+            id: id.to_string(),
+            unit: unit.to_string(),
+            active_state: state.to_string(),
+            log: log.iter().map(|line| line.to_string()).collect(),
+        };
+        let report = |jobs: Vec<panel_ipc::UpdateJobReport>| panel_ipc::UpdateReport {
+            available: true,
+            note: None,
+            packages: vec![panel_ipc::UpdatePackageReport {
+                id: "panel".to_string(),
+                label: "Panel".to_string(),
+                package: "kodimans-panel".to_string(),
+                installed: Some("0.2.7".to_string()),
+                candidate: Some("0.2.7".to_string()),
+                service: None,
+            }],
+            jobs,
+        };
+
+        let text = render_update(&report(vec![
+            job("index", "kodimans-update-index", "inactive", &[]),
+            job("panel", "kodimans-update-panel", "inactive", &[]),
+        ]));
+
+        assert!(text.contains("kodimans-panel"), "{text}");
+        assert!(text.contains("kodimans-update-index"), "{text}");
+        assert!(text.contains("panelctl update refresh"), "{text}");
+        // The target's own never-run unit stays out of the way — one exception
+        // is enough, and a second empty card would be noise.
+        assert!(!text.contains("kodimans-update-panel"), "{text}");
+    }
+
+    /// Once the index ran, its log is the card — the hint must not appear twice.
+    #[test]
+    fn a_finished_index_run_is_one_block() {
+        let report = panel_ipc::UpdateReport {
+            available: true,
+            note: None,
+            packages: Vec::new(),
+            jobs: vec![panel_ipc::UpdateJobReport {
+                id: "index".to_string(),
+                unit: "kodimans-update-index".to_string(),
+                active_state: "inactive".to_string(),
+                log: vec!["Hit:1 http://archive.ubuntu.com stable InRelease".to_string()],
+            }],
+        };
+
+        let text = render_update(&report);
+
+        assert_eq!(text.matches("kodimans-update-index").count(), 1, "{text}");
+        assert!(!text.contains("has never run"), "{text}");
+        assert!(text.contains("Hit:1"), "{text}");
+    }
+
+    #[test]
+    fn update_status_and_start_parse() {
+        match parse(&["panelctl", "update", "status"]) {
+            Command::Update {
+                action: UpdateAction::Status,
+            } => {}
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse(&["panelctl", "update", "start", "panel"]) {
+            Command::Update {
+                action: UpdateAction::Start { target },
+            } => assert_eq!(target, "panel"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        // No implicit target: `update start` alone must not guess.
+        assert!(Cli::try_parse_from(["panelctl", "update", "start"]).is_err());
+        assert!(Cli::try_parse_from(["panelctl", "update"]).is_err());
+        // `refresh` takes nothing: no repository, no package.
+        match parse(&["panelctl", "update", "refresh"]) {
+            Command::Update {
+                action: UpdateAction::Refresh,
+            } => {}
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["panelctl", "update", "refresh", "panel"]).is_err());
+    }
+
+    #[test]
+    fn docker_list_and_remove_parse() {
+        match parse(&["panelctl", "docker", "list"]) {
+            Command::Docker {
+                action: DockerCliAction::List,
+            } => {}
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse(&["panelctl", "docker", "remove", "shop-web-old"]) {
+            Command::Docker {
+                action: DockerCliAction::Remove { id },
+            } => assert_eq!(id, "shop-web-old"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        // A remove without a container would be a guess.
+        assert!(Cli::try_parse_from(["panelctl", "docker", "remove"]).is_err());
+    }
+
+    /// Images and stacks are the same daemon calls as the page: a reference is
+    /// one argument, a stack verb is one of three.
+    #[test]
+    fn docker_images_and_compose_parse() {
+        match parse(&["panelctl", "docker", "images"]) {
+            Command::Docker {
+                action: DockerCliAction::Images,
+            } => {}
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse(&["panelctl", "docker", "pull", "nginx:alpine"]) {
+            Command::Docker {
+                action: DockerCliAction::Pull { reference },
+            } => assert_eq!(reference, "nginx:alpine"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse(&["panelctl", "docker", "rmi", "aa11bb22cc33"]) {
+            Command::Docker {
+                action: DockerCliAction::Rmi { reference },
+            } => assert_eq!(reference, "aa11bb22cc33"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse(&["panelctl", "docker", "compose", "up", "shop"]) {
+            Command::Docker {
+                action:
+                    DockerCliAction::Compose {
+                        action: ComposeCliAction::Up { name },
+                    },
+            } => assert_eq!(name, "shop"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse(&["panelctl", "docker", "compose", "list"]) {
+            Command::Docker {
+                action:
+                    DockerCliAction::Compose {
+                        action: ComposeCliAction::List,
+                    },
+            } => {}
+            other => panic!("unexpected command: {other:?}"),
+        }
+        // `save` and `rm` do not exist: the file is generated from panel.toml.
+        assert!(Cli::try_parse_from(["panelctl", "docker", "compose", "save"]).is_err());
+        assert!(Cli::try_parse_from(["panelctl", "docker", "compose", "rm"]).is_err());
+        assert!(Cli::try_parse_from(["panelctl", "docker", "pull"]).is_err());
+    }
+
+    #[test]
+    fn docker_create_parses_with_and_without_a_tag() {
+        match parse(&[
+            "panelctl",
+            "docker",
+            "create",
+            "--template",
+            "nginx",
+            "--name",
+            "shop-web-1",
+        ]) {
+            Command::Docker {
+                action:
+                    DockerCliAction::Create {
+                        template,
+                        name,
+                        tag,
+                    },
+            } => {
+                assert_eq!(template, "nginx");
+                assert_eq!(name, "shop-web-1");
+                // No tag means "the template decides" — not an empty image.
+                assert_eq!(tag, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse(&[
+            "panelctl",
+            "docker",
+            "create",
+            "--template",
+            "nginx",
+            "--name",
+            "shop-web-1",
+            "--tag",
+            "1.27",
+        ]) {
+            Command::Docker {
+                action: DockerCliAction::Create { tag, .. },
+            } => assert_eq!(tag.as_deref(), Some("1.27")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        // Template is what the daemon needs; the name is optional, because an
+        // empty one lets the daemon derive `<prefix><template>-<n>`.
+        assert!(Cli::try_parse_from(["panelctl", "docker", "create", "--name", "web-1"]).is_err());
+        match parse(&["panelctl", "docker", "create", "--template", "nginx"]) {
+            Command::Docker {
+                action: DockerCliAction::Create { name, .. },
+            } => assert_eq!(name, ""),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn service_actions_parse_with_a_unit() {
+        match parse(&["panelctl", "service", "restart", "docker.service"]) {
+            Command::Service {
+                action: ServiceCliAction::Restart { unit },
+            } => assert_eq!(unit, "docker.service"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse(&["panelctl", "service", "list"]) {
+            Command::Service {
+                action: ServiceCliAction::List,
+            } => {}
+            other => panic!("unexpected command: {other:?}"),
+        }
+        // No unit, no action: the daemon's catalog decides what exists.
+        assert!(Cli::try_parse_from(["panelctl", "service", "start"]).is_err());
     }
 
     #[test]

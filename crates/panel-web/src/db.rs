@@ -78,6 +78,15 @@ pub struct Site {
     /// User name that goes with [`Site::git_token`]; `None` means the daemon
     /// default (`x-access-token`).
     pub git_token_user: Option<String>,
+    /// WebSocket forwarding, asset cache, upload limit and proxy timeout.
+    /// Defaults when the column is NULL (every site from before migration 0009).
+    pub vhost: panel_core::VhostOptions,
+    /// Path rules of a reverse proxy; empty for a static site and for every
+    /// site from before migration 0011.
+    pub routes: Vec<panel_core::ProxyRoute>,
+    /// The project unit this site runs (Node/Python/Go); `None` for a static
+    /// site and for a plain reverse proxy (migration 0010).
+    pub project: Option<panel_core::AppProject>,
 }
 
 /// One MariaDB database the panel created for a site.
@@ -123,8 +132,53 @@ macro_rules! site_columns {
     () => {
         "id, slug, name, kind, upstream, preset, tls, status, docroot, \
          last_error, git_url, git_branch, hook_token, hook_secret, \
-         git_token, git_token_user, php_version"
+         git_token, git_token_user, php_version, vhost, project, proxy_routes"
     };
+}
+
+/// SQLite has no JSON type; the value is a string column.
+fn vhost_json(vhost: &panel_core::VhostOptions) -> String {
+    serde_json::to_string(vhost).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Parse the stored JSON. A NULL column, a truncated value or a field the
+/// current version does not know falls back to the defaults instead of failing
+/// the whole page: a site has to stay editable even after a bad migration.
+fn vhost_of(raw: Option<&str>) -> panel_core::VhostOptions {
+    raw.and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or_default()
+}
+
+/// `sites.proxy_routes` for a write; an empty list clears the column.
+///
+/// `NULL` rather than `[]` keeps a row without rules byte-identical to one from
+/// before migration 0011, which makes a downgrade harmless.
+fn routes_json(routes: &[panel_core::ProxyRoute]) -> Option<String> {
+    if routes.is_empty() {
+        return None;
+    }
+    serde_json::to_string(routes).ok()
+}
+
+/// Parse the stored path rules; a broken value means "no rules" like
+/// [`vhost_of`] keeps a site editable.
+fn routes_of(raw: Option<&str>) -> Vec<panel_core::ProxyRoute> {
+    raw.and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or_default()
+}
+
+/// Parse the stored project JSON.
+///
+/// `None` on a NULL column, on a truncated value and on a shape this version
+/// does not understand: the page then offers an empty form instead of failing,
+/// exactly like [`vhost_of`] keeps a site editable after a bad migration.
+fn project_of(raw: Option<&str>) -> Option<panel_core::AppProject> {
+    raw.and_then(|json| serde_json::from_str(json).ok())
+}
+
+/// `sites.project` for a write; `None` clears the column.
+fn project_json(project: Option<&panel_core::AppProject>) -> Option<String> {
+    project.and_then(|project| serde_json::to_string(project).ok())
 }
 
 /// Read one `site_databases` row; both queries select the same columns.
@@ -168,6 +222,11 @@ pub struct NewSite<'a> {
     pub docroot: &'a str,
     pub last_error: Option<&'a str>,
     pub domains: &'a [String],
+    /// Written as JSON; see [`Site::vhost`]. Owned, because a caller usually
+    /// builds it from a `SiteSpec` and has nothing to borrow it from.
+    pub vhost: panel_core::VhostOptions,
+    /// Path rules of a reverse proxy; written as JSON, see [`Site::routes`].
+    pub routes: &'a [panel_core::ProxyRoute],
 }
 
 /// A user as shown in the admin list; deliberately without the password hash.
@@ -178,6 +237,63 @@ pub struct UserRow {
     pub role: String,
     pub created_at: i64,
     pub last_login_at: Option<i64>,
+}
+
+/// One `admin` account and whether its second factor is confirmed.
+///
+/// The security audit needs exactly these two facts; the password hash and the
+/// secret itself never leave the database. `two_factor` counts a confirmed
+/// TOTP secret only — an interrupted setup does not protect the account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminAccount {
+    pub username: String,
+    pub two_factor: bool,
+}
+
+/// One API token as shown on `/account/tokens`; never the secret itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiToken {
+    pub id: i64,
+    pub user_id: i64,
+    /// Owner name, so an admin's list is readable without a second query.
+    pub username: String,
+    /// Label the operator chose (`cli-backup`, `monitoring`).
+    pub name: String,
+    /// `read`, `write`, `admin` — sorted, comma-free when stored.
+    pub scopes: Vec<String>,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    /// `None` means the token does not expire.
+    pub expires_at: Option<i64>,
+}
+
+/// Read one `api_tokens` row joined with its owner.
+fn api_token_row(row: &SqliteRow) -> Result<ApiToken> {
+    let scopes: String = row.try_get("scopes")?;
+    Ok(ApiToken {
+        id: row.try_get("id")?,
+        user_id: row.try_get("user_id")?,
+        username: row.try_get("username")?,
+        name: row.try_get("name")?,
+        scopes: scopes
+            .split(',')
+            .map(str::trim)
+            .filter(|scope| !scope.is_empty())
+            .map(str::to_string)
+            .collect(),
+        created_at: row.try_get("created_at")?,
+        last_used_at: row.try_get("last_used_at")?,
+        expires_at: row.try_get("expires_at")?,
+    })
+}
+
+/// Columns of [`ApiToken`]; one list for every query, so [`api_token_row`] can
+/// address them by name.
+macro_rules! api_token_columns {
+    () => {
+        "t.id, t.user_id, u.username, t.name, t.scopes, t.created_at, \
+         t.last_used_at, t.expires_at"
+    };
 }
 
 /// One live session of a user. `id` is the SHA-256 of the cookie value, so it
@@ -703,12 +819,14 @@ impl Db {
 
         sqlx::query(
             "INSERT INTO sites (slug, name, kind, upstream, preset, tls, php_version, \
-                                status, docroot, last_error, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11) \
+                                status, docroot, last_error, vhost, proxy_routes, \
+                                created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13) \
              ON CONFLICT (slug) DO UPDATE SET name = excluded.name, kind = excluded.kind, \
                  upstream = excluded.upstream, preset = excluded.preset, tls = excluded.tls, \
                  php_version = excluded.php_version, status = excluded.status, \
                  docroot = excluded.docroot, last_error = excluded.last_error, \
+                 vhost = excluded.vhost, proxy_routes = excluded.proxy_routes, \
                  updated_at = excluded.updated_at",
         )
         .bind(site.slug)
@@ -721,6 +839,8 @@ impl Db {
         .bind(site.status)
         .bind(site.docroot)
         .bind(site.last_error)
+        .bind(vhost_json(&site.vhost))
+        .bind(routes_json(site.routes))
         .bind(now)
         .execute(&mut *tx)
         .await?;
@@ -867,6 +987,38 @@ impl Db {
         .bind(slug)
         .bind(url)
         .bind(branch)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Store or clear the project of a site.
+    ///
+    /// Writing a project also turns the site into a reverse proxy towards the
+    /// project's port — the two belong together, and doing them in one statement
+    /// keeps the row from describing a proxy to a port nobody listens on.
+    /// Clearing (`project = None`) leaves `kind` and `upstream` alone: taking a
+    /// project away is not the same as un-proxying the site, which stays an
+    /// explicit edit in the site form.
+    pub async fn set_site_project(
+        &self,
+        slug: &str,
+        project: Option<&panel_core::AppProject>,
+        now: i64,
+    ) -> Result<()> {
+        let json = project_json(project);
+        let upstream = project.map(|project| project.upstream());
+        sqlx::query(
+            "UPDATE sites SET project = ?2, \
+                 kind = CASE WHEN ?2 IS NULL THEN kind ELSE 'reverse_proxy' END, \
+                 upstream = CASE WHEN ?2 IS NULL THEN upstream ELSE ?3 END, \
+                 updated_at = ?4 \
+             WHERE slug = ?1",
+        )
+        .bind(slug)
+        .bind(json)
+        .bind(upstream)
         .bind(now)
         .execute(&self.pool)
         .await?;
@@ -1073,6 +1225,30 @@ impl Db {
             .collect()
     }
 
+    /// Admin accounts with their second-factor state, sorted by name.
+    ///
+    /// `panel.db` is the only place that knows the accounts, and `paneld` never
+    /// opens it, so the hardening check receives this list instead of reading
+    /// the database itself.
+    pub async fn admin_accounts(&self) -> Result<Vec<AdminAccount>> {
+        let rows = sqlx::query(
+            "SELECT username, totp_confirmed_at FROM users WHERE role = 'admin' \
+             ORDER BY username COLLATE NOCASE",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter()
+            .map(|row| {
+                let confirmed: Option<i64> = row.try_get("totp_confirmed_at")?;
+                Ok(AdminAccount {
+                    username: row.try_get("username")?,
+                    two_factor: confirmed.is_some(),
+                })
+            })
+            .collect()
+    }
+
     /// Load one account by id; used by the second login step, whose cookie only
     /// carries the id.
     pub async fn user_by_id(&self, id: i64) -> Result<Option<User>> {
@@ -1218,6 +1394,85 @@ impl Db {
             .await?;
         Ok(done.rows_affected() > 0)
     }
+
+    // ------------------------------------------------------------ api tokens --
+
+    /// Store a new token. `hash` is the SHA-256 of the secret, never the secret.
+    pub async fn create_api_token(
+        &self,
+        user_id: i64,
+        name: &str,
+        hash: &str,
+        scopes: &[String],
+        now: i64,
+        expires_at: Option<i64>,
+    ) -> Result<i64> {
+        let row = sqlx::query(
+            "INSERT INTO api_tokens (user_id, name, hash, scopes, created_at, expires_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
+        )
+        .bind(user_id)
+        .bind(name)
+        .bind(hash)
+        .bind(scopes.join(","))
+        .bind(now)
+        .bind(expires_at)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.try_get("id")?)
+    }
+
+    /// Every token, newest first; `Some(user_id)` narrows it to one account.
+    pub async fn api_tokens(&self, user_id: Option<i64>) -> Result<Vec<ApiToken>> {
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            api_token_columns!(),
+            " FROM api_tokens t JOIN users u ON u.id = t.user_id ",
+            "WHERE (?1 IS NULL OR t.user_id = ?1) ORDER BY t.created_at DESC, t.id DESC"
+        ))
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(api_token_row).collect()
+    }
+
+    /// Resolve a presented secret against a *live* token: unknown, expired and
+    /// deleted tokens all answer `None`, so the caller cannot tell them apart.
+    pub async fn api_token_by_hash(&self, hash: &str, now: i64) -> Result<Option<ApiToken>> {
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            api_token_columns!(),
+            " FROM api_tokens t JOIN users u ON u.id = t.user_id ",
+            "WHERE t.hash = ?1 AND (t.expires_at IS NULL OR t.expires_at > ?2)"
+        ))
+        .bind(hash)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(api_token_row).transpose()
+    }
+
+    /// Record that a token was used; best effort, the caller ignores errors.
+    pub async fn touch_api_token(&self, id: i64, now: i64) -> Result<()> {
+        sqlx::query("UPDATE api_tokens SET last_used_at = ?1 WHERE id = ?2")
+            .bind(now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Delete one token. `owner` restricts it to that account; `None` is the
+    /// admin case and may delete any row.
+    pub async fn delete_api_token(&self, id: i64, owner: Option<i64>) -> Result<bool> {
+        let done =
+            sqlx::query("DELETE FROM api_tokens WHERE id = ?1 AND (?2 IS NULL OR user_id = ?2)")
+                .bind(id)
+                .bind(owner)
+                .execute(&self.pool)
+                .await?;
+        Ok(done.rows_affected() > 0)
+    }
 }
 
 fn row_to_site(row: &SqliteRow) -> Result<Site> {
@@ -1240,6 +1495,9 @@ fn row_to_site(row: &SqliteRow) -> Result<Site> {
         git_token: row.try_get("git_token")?,
         git_token_user: row.try_get("git_token_user")?,
         php: row.try_get("php_version")?,
+        vhost: vhost_of(row.try_get::<Option<String>, _>("vhost")?.as_deref()),
+        routes: routes_of(row.try_get::<Option<String>, _>("proxy_routes")?.as_deref()),
+        project: project_of(row.try_get::<Option<String>, _>("project")?.as_deref()),
     })
 }
 
@@ -1563,7 +1821,103 @@ mod tests {
             docroot: "/srv/demo/current",
             last_error: None,
             domains,
+            vhost: Default::default(),
+            routes: &[],
         }
+    }
+
+    #[tokio::test]
+    async fn the_path_rules_round_trip_through_their_column() {
+        let (_dir, db) = temp_db().await;
+        let domains = demo_domains();
+        let mut record = demo_site(&domains);
+
+        // Without rules the column stays NULL.
+        db.save_site(&record, 10).await.unwrap();
+        let stored = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert!(stored.routes.is_empty());
+
+        let routes = vec![panel_core::ProxyRoute::parse("/api/", "127.0.0.1:9000").unwrap()];
+        record.routes = &routes;
+        db.save_site(&record, 20).await.unwrap();
+        let stored = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert_eq!(stored.routes, routes);
+
+        // Clearing the list removes them again.
+        record.routes = &[];
+        db.save_site(&record, 30).await.unwrap();
+        let stored = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert!(stored.routes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_broken_routes_column_means_no_rules() {
+        let (_dir, db) = temp_db().await;
+        let domains = demo_domains();
+        db.save_site(&demo_site(&domains), 10).await.unwrap();
+
+        sqlx::query("UPDATE sites SET proxy_routes = '{kaputt' WHERE slug = 'demo'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        // The site stays editable instead of failing the page.
+        let stored = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert!(stored.routes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_project_column_roundtrips_and_wires_the_proxy() {
+        let (_dir, db) = temp_db().await;
+        let domains = demo_domains();
+        db.save_site(&demo_site(&domains), 10).await.unwrap();
+
+        // A site without a project has no row value and keeps its kind.
+        let site = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert!(site.project.is_none());
+        assert_eq!(site.kind, "static");
+
+        let project = panel_core::AppProject::new(
+            panel_core::Runtime::Python,
+            "3.12",
+            "python3 app.py",
+            8000,
+            vec![panel_core::EnvVar::new("DEBUG", "0")],
+        );
+        db.set_site_project("demo", Some(&project), 20)
+            .await
+            .unwrap();
+
+        let site = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert_eq!(site.kind, "reverse_proxy");
+        assert_eq!(site.upstream.as_deref(), Some("127.0.0.1:8000"));
+        assert_eq!(site.project.as_ref(), Some(&project));
+
+        // Clearing the project leaves the proxy alone: un-proxying stays an
+        // explicit edit in the site form.
+        db.set_site_project("demo", None, 30).await.unwrap();
+        let site = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert!(site.project.is_none());
+        assert_eq!(site.kind, "reverse_proxy");
+        assert_eq!(site.upstream.as_deref(), Some("127.0.0.1:8000"));
+    }
+
+    #[tokio::test]
+    async fn a_broken_project_column_does_not_break_the_site() {
+        let (_dir, db) = temp_db().await;
+        let domains = demo_domains();
+        db.save_site(&demo_site(&domains), 10).await.unwrap();
+        // What an interrupted write or an older version could leave behind.
+        sqlx::query("UPDATE sites SET project = '{not json' WHERE slug = 'demo'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        let site = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert!(
+            site.project.is_none(),
+            "a bad value reads as \"no project\""
+        );
     }
 
     #[tokio::test]
@@ -1581,6 +1935,47 @@ mod tests {
         let found = db.site_by_slug("demo").await.unwrap().unwrap();
         assert_eq!(found, sites[0]);
         assert!(db.site_by_slug("gibtsnicht").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn vhost_options_round_trip_through_the_column() {
+        let (_dir, db) = temp_db().await;
+        let domains = demo_domains();
+        let vhost = panel_core::VhostOptions {
+            websocket: false,
+            assets_cache: true,
+            max_body_mb: Some(64),
+            timeout_secs: Some(120),
+            ..panel_core::VhostOptions::default()
+        };
+        let mut record = demo_site(&domains);
+        record.vhost = vhost.clone();
+        db.save_site(&record, 10).await.unwrap();
+
+        let stored = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert_eq!(stored.vhost, vhost);
+
+        // An update replaces the value, it does not merge it.
+        let plain = panel_core::VhostOptions::default();
+        let mut record = demo_site(&domains);
+        record.vhost = plain.clone();
+        db.save_site(&record, 20).await.unwrap();
+        assert_eq!(db.site_by_slug("demo").await.unwrap().unwrap().vhost, plain);
+    }
+
+    #[tokio::test]
+    async fn a_broken_vhost_json_falls_back_to_the_defaults() {
+        let (_dir, db) = temp_db().await;
+        let domains = demo_domains();
+        db.save_site(&demo_site(&domains), 10).await.unwrap();
+        // Simulates a hand-edited or truncated value.
+        sqlx::query("UPDATE sites SET vhost = '{kaputt' WHERE slug = 'demo'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        let stored = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert_eq!(stored.vhost, panel_core::VhostOptions::default());
     }
 
     #[tokio::test]

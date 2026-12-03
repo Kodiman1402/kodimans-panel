@@ -1,29 +1,43 @@
-//! Base64 transport for archive uploads.
+//! Base64 transport for binary payloads.
 //!
 //! A ZIP archive is far larger than [`crate::MAX_FRAME_LEN`], so it travels in
 //! chunks: the web layer reads the multipart body, encodes each chunk and the
 //! daemon decodes it while writing to its staging file. Base64 costs 33 % more
 //! bytes on the wire but keeps the protocol plain UTF-8 JSON with no additional
 //! framing.
+//!
+//! The same encoding carries a binary file out of the daemon
+//! ([`crate::Request::FileChunk`]): a downloaded image is not text, and JSON has
+//! no byte strings.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 
 use crate::protocol::RpcError;
 
-/// Encode one chunk for [`crate::Request::DeployChunk`].
-pub fn encode_upload_chunk(bytes: &[u8]) -> String {
+/// Encode arbitrary bytes as one base64 string.
+pub fn encode_bytes(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
 }
 
-/// Decode one chunk of [`crate::Request::DeployChunk`].
+/// Decode base64 that a client sent.
 ///
-/// A malformed chunk is a client bug or an attempt to smuggle bytes past the
+/// A malformed value is a client bug or an attempt to smuggle bytes past the
 /// JSON layer; both become a structured error instead of a panic.
-pub fn decode_upload_chunk(data: &str) -> Result<Vec<u8>, RpcError> {
+pub fn decode_bytes(data: &str) -> Result<Vec<u8>, RpcError> {
     STANDARD
         .decode(data)
-        .map_err(|err| RpcError::invalid(format!("upload chunk is not valid base64: {err}")))
+        .map_err(|err| RpcError::invalid(format!("payload is not valid base64: {err}")))
+}
+
+/// Encode one chunk for [`crate::Request::DeployChunk`].
+pub fn encode_upload_chunk(bytes: &[u8]) -> String {
+    encode_bytes(bytes)
+}
+
+/// Decode one chunk of [`crate::Request::DeployChunk`].
+pub fn decode_upload_chunk(data: &str) -> Result<Vec<u8>, RpcError> {
+    decode_bytes(data)
 }
 
 #[cfg(test)]

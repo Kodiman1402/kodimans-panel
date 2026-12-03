@@ -2,3 +2,9 @@
 # Testumgebung. Es bleibt im internen Repository; `export-ignore` hält es aus
 # `git archive` heraus, aus dem die Release-Tarballs gebaut werden.
 docs/WORKLOG.md export-ignore
+
+# `AGENTS.md` sind die Betriebsanweisungen für dieses Repository: echte Server,
+# Konten tabu, Aufraeumen nach Testlaeufen. Sie beschreiben den Umgang mit dem
+# internen Arbeitsstand, nicht das Panel, und gehen niemanden an, der nur
+# installieren will.
+AGENTS.md export-ignore

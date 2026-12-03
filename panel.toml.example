@@ -61,3 +61,170 @@ listen = "127.0.0.1:8444"
 # CA directory URL. Defaults to Let's Encrypt production.
 # Use the staging endpoint while testing: its certificates are not trusted.
 # acme_directory = "https://acme-staging-v02.api.letsencrypt.org/directory"
+
+# --- Monitoring / Alarme ----------------------------------------------------
+# `paneld` misst jede Minute Last, CPU, Arbeitsspeicher und Speicherplatz und
+# hält die Messreihe 30 Tage in <root>/metrics.log (eine Textzeile pro Minute,
+# rund 2 MiB). Die Seite /monitoring zeigt den Verlauf; ein Alarm braucht drei
+# Messungen in Folge über der Grenze und wird erst fünf Prozentpunkte darunter
+# wieder als erledigt gemeldet — versendet über `notify_mail`/`notify_webhook`.
+#
+# CPU in Prozent (1–100). Default: 90.
+# monitor_cpu_percent = 90
+#
+# Arbeitsspeicher in Prozent (1–100). Default: 92.
+# monitor_memory_percent = 92
+#
+# Last (1 Minute) pro Kern in Hundertsteln, 200 = 2.00. Default: 200.
+# monitor_load_per_core_hundredths = 200
+
+# --- Fail2ban ---------------------------------------------------------------
+# Die Seite /fail2ban liest Jails und Sperren über `fail2ban-client`; das Panel
+# ändert keine Datei unter /etc/fail2ban. Ohne fail2ban bleibt die Seite bei
+# „nicht installiert“ stehen, alles andere läuft weiter.
+# Pfad oder Name auf PATH. Default: /usr/bin/fail2ban-client (production).
+# fail2ban_bin = "/usr/bin/fail2ban-client"
+#
+# Konfigurationsverzeichnis: daraus kommen die Jail-Namen, auch für ein Jail,
+# das gerade ausgeschaltet ist. Default: /etc/fail2ban.
+# fail2ban_etc = "/etc/fail2ban"
+
+# --- Firewall / SSH ---------------------------------------------------------
+# `ufw`-Binary. Default: /usr/sbin/ufw (production), sonst `ufw` aus dem PATH.
+# firewall_bin = "/usr/sbin/ufw"
+#
+# SSH-Port, den die Firewall offen halten muss. Default: 22.
+# ssh_port = 22
+
+# --- Oberfläche / Richtlinie ------------------------------------------------
+# Die Seite /settings schreibt genau diese Schlüssel in diese Datei; Kommentare
+# und alle anderen Schlüssel bleiben dabei erhalten.
+#
+# Sitzungsdauer in Stunden (1–720). Gilt sofort für neue Anmeldungen.
+# session_hours = 12
+#
+# Mindestlänge neuer Passwörter (8–64 Zeichen). Die Regeln aus panel-core
+# (Obergrenze, Benutzername, Wortliste) bleiben unabhängig davon in Kraft.
+# password_min_len = 12
+#
+# Adressen und Bereiche, die die Oberfläche überhaupt erreichen dürfen. Leer =
+# jede Adresse. Gilt sofort; /healthz bleibt immer offen.
+# allowed_networks = ["203.0.113.0/24", "10.0.0.0/8"]
+#
+# Zeitzone der angezeigten Zeitstempel (IANA-Name). Leer = /etc/localtime.
+# timezone = "Europe/Berlin"
+
+# --- Benachrichtigungen -----------------------------------------------------
+# Kanäle: E-Mail (sendmail), Webhook (curl) und Telegram (curl + Bot-API).
+# Die Seite /notifications schreibt diese Schlüssel und lädt den Notifier im
+# laufenden paneld neu — ein Neustart ist dafür nicht nötig.
+#
+# notify_mail = "admin@example.com"
+# notify_from = "panel@example.com"
+# notify_webhook = "https://hooks.example.com/services/…"
+#
+# Telegram: Bot-Token und Chat-ID gelten nur zusammen.
+# notify_telegram_token = "123456:ABC-DEF…"
+# notify_telegram_chat = "-1001234567890"
+#
+# Niedrigste Stufe, die den Host verlässt: info, warning oder critical.
+# notify_min_level = "warning"
+#
+# Ereignis-Abos. Leer/weggelassen = alle Klassen; sonst nur die genannten.
+# Erlaubt: certificate, backup, monitor, site, access. Meldungen ohne
+# erkennbare Klasse gehen immer raus.
+# notify_events = ["certificate", "backup", "monitor"]
+
+# --- Datenbanken ------------------------------------------------------------
+# MariaDB-Client und Socket für die Datenbank je Site.
+# Default: /usr/bin/mysql und /run/mysqld/mysqld.sock (production).
+# database_bin = "/usr/bin/mysql"
+# database_socket = "/run/mysqld/mysqld.sock"
+#
+# `mysqldump` für den Download-Knopf auf /databases/<slug>. Der Dump läuft mit
+# --single-transaction (keine Tabellensperren) und wird ab 16 MiB verweigert.
+# database_dump_bin = "/usr/bin/mysqldump"
+
+# --- Remote-Backups ---------------------------------------------------------
+# Kopien des Backup-Verzeichnisses auf einen zweiten Host. Der Transport ist
+# `rclone` (S3, SFTP, WebDAV, …); die Zugangsdaten stehen in `rclone.conf`,
+# nicht hier. Ohne `remote_backup_target` bleibt die Seite /backups/remote aus.
+#
+# Ziel: `remote:pfad`, z. B. `s3:mein-bucket/kodimans` oder
+# `sftp:backup-host:/srv/kopien`. Keine Leerzeichen, kein `..`, kein `-` am
+# Anfang. `remote_backup_keep` ist die Zahl der Kopien, die auf dem Ziel
+# bleiben (1–365, Default 7). Gelöscht wird nur, was das Panel selbst
+# geschrieben hat (`panel-…`, `www-…`, …).
+# remote_backup_target = "s3:mein-bucket/kodimans"
+# remote_backup_keep = 7
+# remote_backup_rclone_bin = "/usr/bin/rclone"
+
+# --- Docker -----------------------------------------------------------------
+# Container-Ansicht auf /docker. Ohne `docker_allowed_prefixes` ist die Seite
+# schreibgeschützt; erst ein Präfix erlaubt Start/Stopp/Neustart für Container,
+# deren Name damit beginnt.
+# docker_bin = "/usr/bin/docker"
+# docker_allowed_prefixes = ["shop-", "blog-"]
+#
+# Neu anlegen geht nur aus einer Vorlage: Image, Ports, Umgebung und
+# Container-Pfade stehen hier, das Formular wählt nur Vorlage, Name und Tag.
+# Ports müssen an `127.0.0.1` binden — Docker schreibt veröffentlichte Ports in
+# die eigene iptables-Kette und damit an `ufw` vorbei. Die Host-Seite der
+# Verzeichnisse ist nicht konfigurierbar: `paneld` legt sie unter
+# `<root>/docker/<container-name>/<n>` an, damit eine Vorlage weder `/` noch
+# `/etc` noch `docker.sock` binden kann. Ohne Vorlage bleibt es bei der Shell;
+# `exec` gibt es weiterhin nicht.
+#
+# Ohne diesen Block ist Docker trotzdem benutzbar: das Panel bringt einen
+# Katalog mit (nginx, redis, adminer, whoami), der auf `/docker` als Karte
+# steht und mit einem Klick angelegt wird (der Daemon leitet den Namen dann
+# aus `docker_allowed_prefixes` und der Vorlage ab, `<präfix><vorlage>-1`).
+# Eine Vorlage hier gewinnt gegen den Katalog-Eintrag desselben Namens.
+# Datenbanken gehören hierher, nicht in den Katalog: sie brauchen ein Passwort,
+# und ein Klartext-Secret gehört nicht in den Quelltext des Panels.
+# [[docker_templates]]
+# name = "nginx"
+# image = "nginx"
+# tag = "alpine"
+# ports = ["127.0.0.1:8080:80"]
+# volumes = ["/usr/share/nginx/html"]
+# env = ["TZ=Europe/Berlin"]
+#
+# Compose-Stapel: eine Liste von Diensten, aus der `paneld` die
+# `docker-compose.yml` **erzeugt** (`<root>/compose/<name>/docker-compose.yml`).
+# Ein YAML-Dokument aus dem Browser gibt es bewusst nicht — jede Zeile davon
+# wäre ein Weg zu root. Die Werte laufen durch dieselben Prüfungen wie eine
+# Vorlage, und die Host-Seite eines Verzeichnisses entsteht unter
+# `<root>/compose/<name>/<dienst>/<n>`. Die Reihenfolge hier ist die
+# Startreihenfolge (`depends_on`). Verben: Starten (`up -d`), Herunterfahren
+# (`down`, Volumes bleiben) und Neustart — jeder Lauf als eigene systemd-Unit
+# (`kodimans-compose-<name>`), weil `up` Images ziehen darf. Auf Debian braucht
+# das die Compose-Erweiterung (`docker-compose-v2`); fehlt sie, sagt die Karte
+# das und bietet keine Knöpfe.
+# [[docker_stacks]]
+# name = "shop"
+#
+# [[docker_stacks.services]]
+# name = "web"
+# image = "nginx"
+# tag = "alpine"
+# ports = ["127.0.0.1:8080:80"]
+# volumes = ["/usr/share/nginx/html"]
+#
+# [[docker_stacks.services]]
+# name = "db"
+# image = "mariadb"
+# tag = "11"
+# volumes = ["/var/lib/mysql"]
+# env = ["MARIADB_DATABASE=shop"]
+
+# --- WordPress --------------------------------------------------------------
+# Ohne diesen Schlüssel ist das WordPress-Toolkit aus: die Seite
+# /sites/<slug>/wordpress zeigt dann nur, was in den Dateien steht (Version,
+# wp-config, Plugins, Themes). Updates und die Prüfsummenprüfung brauchen
+# wp-cli — und wp-cli führt PHP aus dem Docroot der Site als root aus. Deshalb
+# ist es opt-in; jeder Aufruf läuft mit --skip-plugins --skip-themes und einem
+# Zeitlimit von 30 Sekunden.
+# wordpress_wp_bin = "/usr/local/bin/wp"
+
+

@@ -75,6 +75,152 @@ zeigt die verfügbaren). Wie das Repository gebaut und signiert wird, steht in
 [`../packaging/README.md`](../packaging/README.md) und
 [`RELEASE.md`](RELEASE.md).
 
+Mit eingetragenem Repository lässt sich das Panel auch aus der Oberfläche
+aktualisieren: `/update` (nur Admins) zeigt die installierte und die angebotene
+Version und startet `apt-get install --only-upgrade kodimans-panel` in einer
+eigenen systemd-Unit (`kodimans-update-panel`). Der Lauf überlebt den Neustart
+von `paneld`, den das Upgrade auslöst; Fortschritt und Ergebnis stehen auf
+derselben Seite und in `journalctl -u kodimans-update-panel`. Dieselbe Seite
+installiert und aktualisiert Docker — `docker-ce`, wenn das Docker-Repository
+eingetragen ist, sonst Ubuntus `docker.io`.
+
+`/update` liest den Paketindex, den `apt-get update` zuletzt geschrieben hat.
+Damit ein gerade veröffentlichtes Paket nicht erst nach einem `apt-get update`
+auf der Shell auftaucht, hat die Seite einen Knopf **„Index aktualisieren“**
+(`Request::UpdateRefresh`, `panelctl update refresh`): derselbe abgekoppelte Lauf
+wie ein Upgrade, aber nur `apt-get update` in der Unit `kodimans-update-index`,
+ohne Installation. Zusätzlich führt jeder Update-Lauf `apt-get update` als
+`ExecStartPre` aus, damit eine Installation nie auf einer Woche alten Liste
+entscheidet. Ein `dist-upgrade` und `autoremove` sind nicht Teil der Seite — sie
+aktualisiert genau das Paket, das in der Tabelle steht.
+
+Ohne Browsersitzung (Konsole, Skript, Rettungs-Shell) gehen dieselben Aufrufe
+über `panelctl`:
+
+```bash
+sudo panelctl update status             # installiert -> angeboten, je Ziel
+sudo panelctl update start panel        # abgekoppelt, überlebt den Neustart
+sudo panelctl update refresh            # nur der Index
+journalctl -u kodimans-update-panel -f  # mitlesen
+```
+
+### Container anlegen (`/docker`)
+
+Die Seite sieht erst dann ein Anlege-Formular vor, wenn der Host sagen kann,
+*was* entstehen soll. Zwei Schlüssel in `/etc/kodimans/panel.toml` gehören
+zusammen:
+
+```toml
+docker_allowed_prefixes = ["web-"]     # welche Namen darf das Panel anfassen
+
+[[docker_templates]]                    # woraus darf angelegt werden
+name = "nginx"
+image = "nginx"
+tag = "alpine"
+ports = ["127.0.0.1:8080:80"]
+volumes = ["/usr/share/nginx/html"]
+env = ["TZ=Europe/Berlin"]
+```
+
+Fehlt der Vorlagen-Block, ist Docker trotzdem benutzbar: das Panel bringt einen
+Katalog mit (nginx, redis, adminer, whoami), der auf `/docker` als Karte steht
+und mit einem Klick angelegt wird. Fehlt `docker_allowed_prefixes`, bleiben die
+Karten sichtbar, aber ohne Knopf — und die Seite schreibt hin, welcher Schlüssel
+fehlt, samt Beispiel. Das ist Absicht: Image, Ports und
+Host-Pfade sind der Unterschied zwischen „Container“ und „root auf dem Host“,
+deshalb stehen sie in der Datei (oder im Code des Panels) und nie im Browser.
+Ports müssen an `127.0.0.1`
+binden (Docker veröffentlicht an `ufw` vorbei), und die Host-Seite eines
+Verzeichnisses leitet `paneld` aus dem Containernamen ab
+(`<root>/docker/<name>/<n>`). Eine Vorlage wird beim Start von `paneld` geprüft;
+ein Tippfehler verhindert den Start mit einer Meldung, die die Vorlage nennt —
+statt später einen Knopf zu zeigen, der immer scheitert.
+
+Nach dem Bearbeiten `sudo systemctl restart paneld` (die Vorlagen kommen über
+`DockerStatus` vom Daemon, `panel-web` muss nicht neu starten). Derselbe Weg
+ohne Browser:
+
+```bash
+sudo panelctl docker create --template nginx --name web-1
+sudo panelctl docker list
+sudo panelctl docker inventory            # Auslastung, Volumes, Netzwerke (liest nur)
+sudo panelctl docker remove 3ce584024912  # Kurz-ID, nur gestoppt, nie --force
+```
+
+`inventory` zeigt ohne Browser, was die Seite als Spalte „Auslastung“ und als
+Karte „Volumes und Netzwerke“ führt: `docker stats --no-stream` (CPU und RAM je
+laufendem Container), `docker volume ls`, `docker network ls`. Es ändert nichts;
+`volume rm`, `prune` und `daemon.json` bleiben der Shell.
+
+`create` und `remove` adressieren einen Container über die ID aus `docker list`
+(12 Zeichen genügen) — ein Name wird abgelehnt, bevor docker aufgerufen wird.
+Das ist derselbe Weg wie das Formular auf `/docker`, nur ohne Sitzung.
+
+`exec` und freie Compose-Dateien bleiben der Shell — dafür gibt es kein Feld
+und keinen Unterbefehl.
+
+### Images und Compose-Stapel (`/docker`)
+
+Images lassen sich ohne Sitzung ansehen, ziehen und löschen:
+
+```bash
+sudo panelctl docker images               # ID, Referenz, Größe, Alter
+sudo panelctl docker pull nginx:alpine    # eigener systemd-Lauf
+sudo panelctl docker rmi nginx:1.26       # nur, wenn kein Container es nutzt
+```
+
+`pull` antwortet sofort und nennt die Unit (`kodimans-docker-pull-<slug>`); den
+Fortschritt liest man mit `journalctl -u 'kodimans-docker-pull-*' -f` oder
+indem man `/docker` neu lädt. `rmi` läuft nie mit `--force`, und ein Image, das
+ein Container benutzt, wird abgelehnt. Beide Aufrufe sind Admin-Sache.
+
+Ein Compose-Stapel wird in `/etc/kodimans/panel.toml` beschrieben; `paneld`
+**erzeugt** die `docker-compose.yml` daraus (ein YAML-Feld im Browser gibt es
+bewusst nicht — `privileged`, `network_mode: host` und Bind-Mounts wären sonst
+ein Weg zu root):
+
+```toml
+[[docker_stacks]]
+name = "shop"                            # Compose-Projekt, Verzeichnis, Präfix
+
+[[docker_stacks.services]]
+name = "web"
+image = "nginx"
+tag = "alpine"
+ports = ["127.0.0.1:8080:80"]
+volumes = ["/usr/share/nginx/html"]
+
+[[docker_stacks.services]]
+name = "db"
+image = "mariadb"
+tag = "11"
+volumes = ["/var/lib/mysql"]
+env = ["MARIADB_DATABASE=shop"]
+```
+
+Die Reihenfolge der Dienste ist die Startreihenfolge (`depends_on`), die
+Host-Seite eines Verzeichnisses entsteht unter
+`/var/lib/paneld/compose/<name>/<dienst>/<n>`, und jeder Wert wird beim Start
+von `paneld` geprüft (`sudo systemctl restart paneld`). Danach:
+
+```bash
+sudo panelctl docker compose list         # Datei, Dienste, laufende Container
+sudo panelctl docker compose up shop      # `docker compose up -d`, abgekoppelt
+sudo panelctl docker compose down shop    # Volumes bleiben
+```
+
+Für Compose braucht der Host die Erweiterung — auf Ubuntu 24.04 heißt das Paket
+`docker-compose-v2` (Ubuntus `docker.io` bringt sie **nicht** mit):
+
+```bash
+sudo apt-get install -y docker-compose-v2
+docker compose version
+```
+
+Fehlt sie, sagt die Karte auf `/docker` das und bietet keine Knöpfe; `up`
+scheitert nicht mit einer kryptischen Meldung aus einem halb gestarteten
+Stapel.
+
 ### Selbst bauen
 
 Auf einem Build-Rechner mit Rust-Toolchain (>= 1.94) und `dpkg-deb`:
@@ -178,8 +324,12 @@ trust_proxy = true                                # Cookie wird Secure
 # notify_mail = "admin@example.com"               # Mail bei Störungen (braucht MTA)
 # notify_webhook = "https://hooks.example.com/x"  # JSON-POST je Ereignis
 notify_min_level = "warning"                      # info | warning | critical
+# notify_smtp_bin = "/usr/bin/msmtp"             # SMTP statt sendmail …
+# notify_smtp_account = "kodimans"               # … Konto aus /etc/msmtprc (0600 root)
 # database_bin = "/usr/bin/mysql"                 # MariaDB-Client
 # database_socket = "/run/mysqld/mysqld.sock"
+# database_etc = "/etc/mysql"                     # nur lesen (außer conf.d/kodimans-slow.cnf)
+# database_slow_log = "/var/log/mysql/kodimans-slow.log"
 ```
 
 Wichtig:
@@ -233,6 +383,13 @@ Wichtig:
   (24 Zeichen) und zeigt es auf `/databases` — es steht nur in der UI-Datenbank.
   Ein zweites „Anlegen“ ist idempotent und setzt ein neues Passwort; „Löschen“
   fragt vorher nach und entfernt Datenbank **und** Benutzer.
+  Für das Slow-Log (`/databases/slow`) schreibt der Daemon
+  `/etc/mysql/conf.d/kodimans-slow.cnf`; die Unit erlaubt ihm dafür seit 0.2.2
+  `/etc/mysql` und `/var/log/mysql` (bis 0.2.1 fehlten beide Einträge, der erste
+  Speichervorgang endete mit „Read-only file system“). Das Log-Verzeichnis legt
+  `postinst` an, sobald MariaDB installiert ist — es **muss** existieren, sonst
+  kommt MariaDB mit aktiviertem Slow-Log nicht mehr hoch. Ein abweichender Pfad
+  in `database_slow_log` braucht sein Verzeichnis in `ReadWritePaths`.
 * **Zwei-Faktor-Authentifizierung** wird pro Konto unter `/account/2fa`
   eingerichtet (TOTP, SHA-1, 6 Stellen, 30 s — kompatibel mit Google
   Authenticator, Aegis, 1Password, Bitwarden). Das Secret wird erst aktiv, wenn
@@ -265,6 +422,7 @@ Prüfen:
 ```bash
 sudo panelctl doctor      # Pfade, nginx-Version, Rechte, Daemon
 sudo panelctl ping        # pong von paneld
+sudo panelctl uptime      # Erreichbarkeit je Site, Zustand der Dienste
 systemctl status paneld panel-web --no-pager
 ```
 
@@ -1124,9 +1282,11 @@ Bewusst offen:
 * `Maintainer:` in `packaging/debian/control.in` ist gesetzt
   (`Kodiman Himself <Kodiman1402@users.noreply.github.com>`); Meldewege stehen in
   [`SECURITY.md`](SECURITY.md).
-* Kein Off-Site-Backup und keine Benachrichtigung: der Backup-Helfer aus §6
-  kopiert auf dieselbe Maschine, sein Timer ist nicht voreingestellt aktiv, und
-  ACME-Fehler stehen nur im Journal.
+* Der Nachtlauf sichert **lokal**: `panel-backup.timer` ist nicht voreingestellt
+  aktiv (§6), und ein Upload auf ein Remote-Ziel ist eine Aktion auf
+  `/backups/remote` (`rclone`, Zugangsdaten in `rclone.conf`, nicht in
+  `panel.toml`) — der Timer lädt nicht von selbst hoch. Störungen melden
+  `notify_mail`, `notify_webhook` und Telegram (§4), standardmäßig aus.
 * Private Git-Repositories laufen über ein Zugangstoken mit `https://` (Feld auf
   der Deploy-Seite, write-only) oder über `ssh://` mit einem Deploy-Key je Site
   (§6). Grenzen des SSH-Wegs: nur das URL-Schema `ssh://` (kein
@@ -1240,6 +1400,15 @@ Typische Befunde:
   <name>` zurück (§6).
 * **`apt-get update` meldet `NO_PUBKEY`** — falscher oder erneuerter Schlüssel:
   Fingerprint gegen §2 prüfen (`84E59B6FC4ABC13A66E6877638D2F1971AF657DF`).
+* **Nach der Docker-Installation über `/update` startet `docker` nicht** — das
+  Maintainer-Skript von `docker.io` startet den Dienst selbst; scheitert das mit
+  „Unit docker.socket failed to load properly … Device or resource busy“ oder
+  danach mit `service-start-limit-hit`, hält systemd noch die Socket-Unit einer
+  früheren Installation (typisch nach `apt-get purge docker.io` und
+  Neuinstallation in derselben Boot-Sitzung): `sudo systemctl daemon-reload`,
+  `sudo systemctl reset-failed docker.socket`, dann `sudo systemctl start
+  docker.socket docker` — oder einmal neu starten. Das Panel gibt den Fehler von
+  `systemctl` weiter, statt Erfolg zu behaupten.
 * **Backup-Seite bleibt leer** — der Timer ist per Paket aus:
   `systemctl list-timers panel-backup.timer`, `journalctl -u panel-backup -n 50`,
   und `PANEL_BACKUP_DIR` in **beiden** Units vergleichen (§6).

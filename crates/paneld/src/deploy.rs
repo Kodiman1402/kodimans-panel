@@ -36,6 +36,33 @@ struct Upload {
     received: u64,
 }
 
+/// A finished upload, handed to a consumer that is not a ZIP deploy
+/// ([`Uploads::take`]).
+///
+/// Removing the file in `Drop` is deliberate: the SQL it holds is the site's
+/// data, and every path through the restore — imported, refused, half-read —
+/// ends with the value going out of scope.
+pub struct Staged {
+    /// The site the upload was opened for. A restore refuses a mismatch, so an
+    /// upload id cannot be smuggled from one site to another.
+    pub slug: Slug,
+    pub path: PathBuf,
+    /// Bytes received, so the report can name what was imported.
+    pub bytes: u64,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(path = %self.path.display(), error = %err, "cannot remove a staged upload");
+            }
+        }
+    }
+}
+
 /// The staging area, shared by all IPC connections.
 pub struct Uploads {
     dir: PathBuf,
@@ -91,7 +118,10 @@ impl Uploads {
                 ))
             }
         };
-        let path = self.dir.join(format!("{id}.zip"));
+        // Not `.zip`: the same staging path carries SQL dumps for
+        // `DatabaseRestore`, and the extension is the only place where that
+        // difference would show up while debugging.
+        let path = self.dir.join(format!("{id}.upload"));
 
         let file = match std::fs::OpenOptions::new()
             .write(true)
@@ -222,6 +252,27 @@ impl Uploads {
                 Response::Error(RpcError::new(deploy_code(&err), err.to_string()))
             }
         }
+    }
+
+    /// `Request::DatabaseRestore`: hand a finished upload to another consumer.
+    ///
+    /// The staging file is *not* deleted here: the returned [`Staged`] removes
+    /// it when it goes out of scope, which covers both "imported" and
+    /// "rejected" in one place — a copy of the site's data must not survive in
+    /// `uploads/` either way.
+    pub fn take(&self, upload: &str) -> Option<Staged> {
+        let Upload {
+            slug,
+            path,
+            file,
+            received,
+        } = self.lock().remove(upload)?;
+        drop(file);
+        Some(Staged {
+            slug,
+            path,
+            bytes: received,
+        })
     }
 
     /// `Request::DeployAbort`: forget an upload. Idempotent, so a client that
@@ -560,7 +611,7 @@ mod tests {
         };
         assert_eq!(max_bytes, MAX_UPLOAD_BYTES);
 
-        let staged = layout.uploads.join(format!("{upload}.zip"));
+        let staged = layout.uploads.join(format!("{upload}.upload"));
         let mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "staged archives must not be world readable");
 
@@ -592,7 +643,7 @@ mod tests {
 
         let response = uploads.chunk(&upload, &encode_upload_chunk(b"x"));
         assert!(matches!(response, Response::Error(ref err) if err.code == "upload_too_large"));
-        assert!(!layout.uploads.join(format!("{upload}.zip")).exists());
+        assert!(!layout.uploads.join(format!("{upload}.upload")).exists());
         assert!(matches!(
             uploads.chunk(&upload, ""),
             Response::Error(ref err) if err.code == "unknown_upload"
@@ -645,7 +696,7 @@ mod tests {
         assert_eq!(report.slug, "demo");
         assert_eq!(report.files, 2);
         assert_eq!(report.bytes, 12);
-        assert!(!layout.uploads.join(format!("{upload}.zip")).exists());
+        assert!(!layout.uploads.join(format!("{upload}.upload")).exists());
         assert!(matches!(
             uploads.commit(&deployer, &upload),
             Response::Error(ref err) if err.code == "unknown_upload"
@@ -679,7 +730,7 @@ mod tests {
         // else the extractor rejects is reported as `deploy`.
         assert!(matches!(response, Response::Error(ref err) if err.code == "validation"));
         assert!(deployer.active(&slug).is_none());
-        assert!(!layout.uploads.join(format!("{upload}.zip")).exists());
+        assert!(!layout.uploads.join(format!("{upload}.upload")).exists());
     }
 
     #[test]

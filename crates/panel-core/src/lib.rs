@@ -5,6 +5,7 @@
 //! tested, which is what makes the security relevant validation rules
 //! (domains, slugs, path traversal) reviewable in one place.
 
+pub mod app;
 pub mod domain;
 pub mod error;
 pub mod password;
@@ -12,11 +13,18 @@ pub mod path;
 pub mod site;
 pub mod slug;
 
+pub use app::{AppProject, EnvVar, Runtime, DEFAULT_PORT};
 pub use domain::Domain;
 pub use error::ValidationError;
-pub use password::{validate_password, validate_username};
+pub use password::{
+    validate_password, validate_password_with, validate_username, MIN_PASSWORD_LEN,
+    MIN_PASSWORD_MIN_FLOOR,
+};
 pub use path::{ensure_within, sanitize_zip_entry};
-pub use site::{PhpVersion, RewritePreset, SiteKind, SiteSpec, TlsState, Upstream};
+pub use site::{
+    login_zone_definition, login_zone_name, PhpVersion, Protection, ProxyRoute, RateLimit,
+    Redirect, RewritePreset, SiteKind, SiteSpec, TlsState, Upstream, VhostOptions,
+};
 pub use slug::Slug;
 
 /// Maximum length of a DNS name in presentation form (RFC 1035).

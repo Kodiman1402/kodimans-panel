@@ -142,8 +142,33 @@ impl ReleaseManager {
         }
 
         match std::fs::remove_dir_all(&release) {
-            Ok(()) => Ok(Removal::Removed(release)),
+            Ok(()) => {
+                self.forget_manifest(slug, &release);
+                Ok(Removal::Removed(release))
+            }
             Err(err) => Err(SystemError::io(release, err)),
+        }
+    }
+
+    /// Drop the integrity manifest of a release that no longer exists.
+    ///
+    /// Best effort: the manifest lives next to `releases/`, so without this a
+    /// removed release would leave a map of a directory nobody can look at.
+    fn forget_manifest(&self, slug: &Slug, release: &Path) {
+        let Some(name) = release.file_name() else {
+            return;
+        };
+        let path = self
+            .layout
+            .manifests(slug)
+            .join(format!("{}.json", name.to_string_lossy()));
+
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(path = %path.display(), error = %err, "cannot remove a manifest")
+            }
         }
     }
 
@@ -197,7 +222,10 @@ impl ReleaseManager {
                 continue;
             }
             match std::fs::remove_dir_all(release) {
-                Ok(()) => removed.push(release.clone()),
+                Ok(()) => {
+                    self.forget_manifest(slug, release);
+                    removed.push(release.clone());
+                }
                 Err(err) => return Err(SystemError::io(release, err)),
             }
         }
@@ -394,5 +422,49 @@ mod tests {
         let remaining = manager.list(&slug).unwrap();
         assert_eq!(remaining.len(), 2);
         assert!(remaining.contains(&active));
+    }
+
+    /// A manifest belongs to one release: when the release goes, its map goes
+    /// with it, both on an explicit removal and on a prune.
+    #[test]
+    fn removing_a_release_removes_its_manifest() {
+        let (_dir, manager, slug) = setup();
+        let manifests = manager.layout().manifests(&slug);
+        std::fs::create_dir_all(&manifests).unwrap();
+
+        let mut paths = Vec::new();
+        for index in 0..4 {
+            let release = manager.prepare(&slug).unwrap();
+            std::fs::write(release.join("index.html"), format!("v{index}")).unwrap();
+            manager.publish(&slug, &release).unwrap();
+            let name = release.file_name().unwrap().to_string_lossy().into_owned();
+            std::fs::write(manifests.join(format!("{name}.json")), "{}").unwrap();
+            paths.push((name, release));
+        }
+
+        // The active one is refused, and its manifest has to stay as well.
+        let active_name = paths[3].0.clone();
+        assert!(matches!(
+            manager.remove(&slug, &active_name).unwrap(),
+            Removal::Active(_)
+        ));
+        assert!(manifests.join(format!("{active_name}.json")).exists());
+
+        // An explicit removal takes the manifest of that release only.
+        assert!(matches!(
+            manager.remove(&slug, &paths[1].0).unwrap(),
+            Removal::Removed(_)
+        ));
+        assert!(!manifests.join(format!("{}.json", paths[1].0)).exists());
+        assert!(manifests.join(format!("{}.json", paths[0].0)).exists());
+
+        // A prune takes the manifests of everything it deletes.
+        let removed = manager.prune(&slug, 1).unwrap();
+        assert!(!removed.is_empty());
+        let left: Vec<String> = std::fs::read_dir(&manifests)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, vec![format!("{active_name}.json")]);
     }
 }

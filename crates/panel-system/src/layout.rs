@@ -16,7 +16,27 @@ pub struct Layout {
     pub conf: PathBuf,
     pub sites_available: PathBuf,
     pub sites_enabled: PathBuf,
+    /// The `conf.d` directory the installation loads inside the `http` block.
+    ///
+    /// A `limit_req_zone` is only valid in that context, so the zone
+    /// definitions have to live here. Production uses `/etc/nginx/conf.d`,
+    /// which the distribution's `nginx.conf` includes; a sandbox keeps its own
+    /// below `conf` and includes it from the root config it writes itself.
+    pub conf_d: PathBuf,
+    /// Per-site rate-limit zone fragments (`/etc/paneld/limits`).
+    ///
+    /// Deliberately *not* below [`Layout::conf_d`]: a fragment carries no
+    /// `server` block, and nginx refuses a zone that is defined twice.
+    pub limits: PathBuf,
     pub logs: PathBuf,
+    /// Where the distribution keeps its own logs (`/var/log`).
+    ///
+    /// The log page reads `auth.log`, `syslog` and fail2ban from here. A
+    /// sandbox points this below `root` on purpose: those files belong to the
+    /// host, and a test that reads them passes or fails with the machine it
+    /// runs on instead of with the code (Ubuntu 26.04's runner has an
+    /// `auth.log`, 24.04's did not).
+    pub host_logs: PathBuf,
     pub tmp: PathBuf,
     pub www: PathBuf,
     pub ssl: PathBuf,
@@ -41,6 +61,29 @@ pub struct Layout {
     /// Kept apart from the database so that a backup of one is not a backup of
     /// the other by accident.
     pub git: PathBuf,
+    /// Where `mysqldump` jobs write their SQL files (`<root>/dumps`).
+    ///
+    /// Below `root` on every profile: a dump is a database copy, and a copy in
+    /// `/var/backups` next to the tarballs would be rotated by a different
+    /// retention rule than the one the operator set for it.
+    pub dumps: PathBuf,
+    /// Directory the generated project units live in.
+    ///
+    /// Production writes into `/etc/systemd/system` (systemd only reads that
+    /// path); a sandbox keeps the files below `root` so that a test or a
+    /// developer run never adds a unit to the host.
+    pub units: PathBuf,
+    /// `sshd_config.d` the SFTP accounts are declared in.
+    ///
+    /// Production uses `/etc/ssh/sshd_config.d` (Debian/Ubuntu include it);
+    /// a sandbox keeps the files below `root`, where nothing reads them.
+    pub sshd_dir: PathBuf,
+    /// Per-site daily statistics (`/var/lib/paneld/stats`).
+    ///
+    /// One file per site, written by the daemon and read by nobody else: the
+    /// numbers in it survive a log rotation, which is the whole point. Below
+    /// `root` on every profile — it belongs to the panel, not to the web server.
+    pub stats: PathBuf,
 }
 
 impl Layout {
@@ -95,16 +138,58 @@ impl Layout {
             }
         };
 
+        // systemd reads units only from `/etc/systemd/system`; a sandbox keeps
+        // them next to its cron files so nothing lands on the host.
+        let units = match profile {
+            ProfileKind::Production => PathBuf::from("/etc/systemd/system"),
+            ProfileKind::Dev | ProfileKind::LocalNginx => root.join("units"),
+        };
+
+        // Debian and Ubuntu include `/etc/ssh/sshd_config.d/*.conf` from
+        // `sshd_config`; a sandbox keeps the blocks below `root`.
+        let sshd_dir = match profile {
+            ProfileKind::Production => PathBuf::from("/etc/ssh/sshd_config.d"),
+            ProfileKind::Dev | ProfileKind::LocalNginx => root.join("sshd"),
+        };
+
+        // `conf.d` is where a file lands inside the `http` block: the
+        // distribution's `nginx.conf` includes `/etc/nginx/conf.d/*.conf`, and
+        // the sandbox root config includes `<conf>/conf.d`.
+        let conf_d = match profile {
+            ProfileKind::Production => PathBuf::from("/etc/nginx/conf.d"),
+            ProfileKind::Dev | ProfileKind::LocalNginx => conf.join("conf.d"),
+        };
+
+        // The zone fragments live next to the daemon's own state, not below
+        // `conf.d`: each of them holds only `limit_*_zone` lines and would fail
+        // `nginx -t` if it were loaded as a second definition.
+        let limits = match profile {
+            ProfileKind::Production => PathBuf::from("/etc/paneld/limits"),
+            ProfileKind::Dev | ProfileKind::LocalNginx => root.join("limits"),
+        };
+
+        // The host's own logs are read, never written. A sandbox still needs a
+        // directory of its own: `/var/log` decides by its content whether the
+        // page says "missing", and that must not depend on the machine.
+        let host_logs = match profile {
+            ProfileKind::Production => PathBuf::from("/var/log"),
+            ProfileKind::Dev | ProfileKind::LocalNginx => root.join("host-log"),
+        };
+
         Self {
             profile,
             db: root.join("panel.db"),
             git: root.join("git"),
+            dumps: root.join("dumps"),
             repos: root.join("repos"),
             uploads: root.join("uploads"),
             logs,
+            host_logs,
             tmp: nginx_prefix.join("tmp"),
             sites_available: conf.join("sites-available"),
             sites_enabled: conf.join("sites-enabled"),
+            conf_d,
+            limits,
             nginx_prefix,
             conf,
             www,
@@ -113,6 +198,13 @@ impl Layout {
             php_run,
             cron_dir,
             cron_logs,
+            units,
+            sshd_dir,
+            // `root` is `/var/lib/paneld` in production, so the history lives
+            // where the rest of the panel's state does: next to `panel.db`, not
+            // below `/var/log` (logrotate must never touch it) and not below
+            // `/etc` (nothing there is written at runtime).
+            stats: root.join("stats"),
             root,
         }
     }
@@ -130,6 +222,17 @@ impl Layout {
     /// `sites-enabled/<slug>.conf` (symlink)
     pub fn enabled_link(&self, slug: &Slug) -> PathBuf {
         self.sites_enabled.join(format!("{slug}.conf"))
+    }
+
+    /// `conf.d/kodimans-limits.conf` — the zone definitions the daemon
+    /// generates from [`Layout::limit_fragment`]s.
+    pub fn limit_zones_conf(&self) -> PathBuf {
+        self.conf_d.join("kodimans-limits.conf")
+    }
+
+    /// `<limits>/<slug>.conf` — one site's `limit_req_zone`/`limit_conn_zone`.
+    pub fn limit_fragment(&self, slug: &Slug) -> PathBuf {
+        self.limits.join(format!("{slug}.conf"))
     }
 
     /// `www/<slug>`
@@ -156,6 +259,14 @@ impl Layout {
     }
 
     /// `www/<slug>/releases`
+    /// The directory that holds the integrity manifests of `slug`.
+    ///
+    /// Outside the docroot on purpose: a manifest lists sizes and hashes of the
+    /// release, which is exactly the map an attacker would like to have.
+    pub fn manifests(&self, slug: &Slug) -> PathBuf {
+        self.site_root(slug).join("manifests")
+    }
+
     pub fn releases(&self, slug: &Slug) -> PathBuf {
         self.site_root(slug).join("releases")
     }
@@ -208,6 +319,15 @@ impl Layout {
         self.logs.join(format!("{}.php-error.log", slug.as_str()))
     }
 
+    /// `<stats>/<slug>.log` — the stored per-day history of one site.
+    ///
+    /// Written by the daemon only (0600). The suffix `.log` on purpose: an
+    /// operator who tars up `/var/lib/paneld` knows what the file is, and it
+    /// never collides with `panel.db`.
+    pub fn stats_log(&self, slug: &Slug) -> PathBuf {
+        self.stats.join(format!("{}.log", slug.as_str()))
+    }
+
     /// `<cron_dir>/kodimans-<slug>` — the file cron(8) reads.
     ///
     /// The `kodimans-` prefix keeps the panel's jobs apart from the
@@ -220,6 +340,64 @@ impl Layout {
     /// `<cron_logs>/<slug>.cron.log` — stdout/stderr of the site's jobs.
     pub fn cron_log(&self, slug: &Slug) -> PathBuf {
         self.cron_logs.join(format!("{}.cron.log", slug.as_str()))
+    }
+
+    /// `www/<slug>/protect` — htpasswd and the file the vhost includes.
+    ///
+    /// Next to `releases/`, not inside `current/`: nothing below this directory
+    /// is reachable over HTTP, so a mistyped `location` cannot serve the hashes.
+    pub fn protect_dir(&self, slug: &Slug) -> PathBuf {
+        self.site_root(slug).join("protect")
+    }
+
+    /// `<protect>/htpasswd` — `user:hash` lines for `auth_basic_user_file`.
+    pub fn protect_htpasswd(&self, slug: &Slug) -> PathBuf {
+        self.protect_dir(slug).join("htpasswd")
+    }
+
+    /// `<protect>/auth.conf` — the file the vhost includes.
+    ///
+    /// Existing means "protection on". Deleting it switches protection off
+    /// without losing the users, so turning it back on is one click.
+    pub fn protect_include(&self, slug: &Slug) -> PathBuf {
+        self.protect_dir(slug).join("auth.conf")
+    }
+
+    /// `www/<slug>/sftp` — the SFTP chroot of the site.
+    ///
+    /// Root-owned on purpose: `sshd` refuses a `ChrootDirectory` that the
+    /// account could write to, and the directory must never contain the
+    /// release, the keys or the protection hashes.
+    pub fn sftp_dir(&self, slug: &Slug) -> PathBuf {
+        self.site_root(slug).join("sftp")
+    }
+
+    /// `<sshd_dir>/kodimans-sftp-<slug>.conf` — the `Match` blocks of the site.
+    pub fn sftp_config(&self, slug: &Slug) -> PathBuf {
+        self.sshd_dir
+            .join(format!("kodimans-sftp-{}.conf", slug.as_str()))
+    }
+
+    /// `<sshd_dir>/kodimans-ssh.conf` — the global SSH settings of the host.
+    ///
+    /// One file for the whole host, not one per site: port, password login and
+    /// root login are host-wide decisions. The SFTP blocks above stay in their
+    /// own files, so switching a global setting cannot move a `Match` block.
+    pub fn ssh_config(&self) -> PathBuf {
+        self.sshd_dir.join(crate::ssh::FILE_NAME)
+    }
+
+    /// `authorized_keys` of root — read only, for the list on the SSH page.
+    ///
+    /// Production is `~root/.ssh/authorized_keys` (the daemon runs as root); a
+    /// sandbox keeps its own file so a test never touches the operator's keys.
+    pub fn ssh_authorized_keys(&self) -> PathBuf {
+        match self.profile {
+            ProfileKind::Production => PathBuf::from("/root/.ssh/authorized_keys"),
+            ProfileKind::Dev | ProfileKind::LocalNginx => {
+                self.root.join("root-ssh/authorized_keys")
+            }
+        }
     }
 
     /// Create every directory the panel needs (idempotent).
@@ -237,6 +415,8 @@ impl Layout {
         for dir in [
             &self.root,
             &self.conf,
+            &self.conf_d,
+            &self.limits,
             &self.sites_available,
             &self.sites_enabled,
             &self.logs,
@@ -257,6 +437,11 @@ impl Layout {
         // on a page that still looks fine.
         std::fs::create_dir_all(&self.cron_dir)?;
         std::fs::create_dir_all(&self.cron_logs)?;
+        // In production `/etc/systemd/system` exists; creating it is idempotent
+        // and keeps a sandbox working without a special case.
+        std::fs::create_dir_all(&self.units)?;
+        // The statistics history is the panel's own state; `0700` below.
+        std::fs::create_dir_all(&self.stats)?;
 
         for temp in ["client_body", "proxy", "fastcgi", "uwsgi", "scgi"] {
             std::fs::create_dir_all(self.tmp.join(temp))?;
@@ -272,6 +457,9 @@ impl Layout {
         std::fs::create_dir_all(&self.ssl)?;
         std::fs::set_permissions(&self.ssl, std::fs::Permissions::from_mode(0o700))?;
         std::fs::set_permissions(&self.uploads, std::fs::Permissions::from_mode(0o700))?;
+        // The statistics history names sites and their traffic — not a file the
+        // unprivileged web user has any reason to read.
+        std::fs::set_permissions(&self.stats, std::fs::Permissions::from_mode(0o700))?;
 
         let run_mode = match group {
             Some(gid) => {
@@ -305,6 +493,15 @@ mod tests {
             root.join("nginx/conf/sites-available")
         );
         assert_eq!(layout.sites_enabled, root.join("nginx/conf/sites-enabled"));
+        assert_eq!(layout.conf_d, root.join("nginx/conf/conf.d"));
+        assert_eq!(
+            layout.limit_zones_conf(),
+            root.join("nginx/conf/conf.d/kodimans-limits.conf")
+        );
+        assert_eq!(
+            layout.limit_fragment(&slug()),
+            root.join("limits/demo.conf")
+        );
         assert_eq!(layout.www, root.join("www"));
         assert_eq!(layout.root, root);
         assert_eq!(layout.socket_path(), root.join("run/paneld.sock"));
@@ -316,6 +513,9 @@ mod tests {
         );
         assert_eq!(layout.db, root.join("panel.db"));
         assert_eq!(layout.uploads, root.join("uploads"));
+        // `/var/log/auth.log` and friends belong to the host: a sandbox reads
+        // its own directory so the page's "missing" answer is reproducible.
+        assert_eq!(layout.host_logs, root.join("host-log"));
         assert_eq!(layout.cron_dir, root.join("cron.d"));
         assert_eq!(layout.cron_file(&slug()), root.join("cron.d/kodimans-demo"));
         assert_eq!(
@@ -337,9 +537,22 @@ mod tests {
         assert_eq!(layout.www, PathBuf::from("/var/www"));
         assert_eq!(layout.ssl, PathBuf::from("/etc/paneld/ssl"));
         assert_eq!(layout.run, PathBuf::from("/run/paneld"));
+        // Zone definitions land where the distribution's `nginx.conf` includes
+        // them; the fragments stay in the daemon's own tree.
+        assert_eq!(layout.conf_d, PathBuf::from("/etc/nginx/conf.d"));
+        assert_eq!(
+            layout.limit_zones_conf(),
+            PathBuf::from("/etc/nginx/conf.d/kodimans-limits.conf")
+        );
+        assert_eq!(
+            layout.limit_fragment(&slug()),
+            PathBuf::from("/etc/paneld/limits/demo.conf")
+        );
         // Not `/etc/nginx/logs`: the distribution logrotate only rotates
         // `/var/log/nginx/*.log`, so vhost logs have to live there.
         assert_eq!(layout.logs, PathBuf::from("/var/log/nginx"));
+        // The host's own logs (`auth.log`, `syslog`, fail2ban) live one level up.
+        assert_eq!(layout.host_logs, PathBuf::from("/var/log"));
         assert_eq!(layout.db, PathBuf::from("/var/lib/paneld/panel.db"));
         // `/run/php` belongs to the distribution's php-fpm unit, not to the
         // daemon's private, root-only `run/paneld`.

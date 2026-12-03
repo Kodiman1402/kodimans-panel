@@ -46,7 +46,7 @@ const ACTIVE_RELEASE: &str =
     "Das aktive Release kann nicht gelöscht werden — vorher ein anderes Release aktivieren.";
 
 /// Why an upload attempt stopped.
-enum Failure {
+pub(crate) enum Failure {
     /// The multipart body could not be read (dropped connection, too large).
     Body(String),
     /// CSRF token missing or wrong.
@@ -496,7 +496,7 @@ async fn receive(
 }
 
 /// `DeployBegin`: the daemon creates the staging file and returns its id.
-async fn begin(state: &AppState, site: &Site) -> Result<String, Failure> {
+pub(crate) async fn begin(state: &AppState, site: &Site) -> Result<String, Failure> {
     let request = Request::DeployBegin {
         slug: site.slug.clone(),
     };
@@ -510,7 +510,11 @@ async fn begin(state: &AppState, site: &Site) -> Result<String, Failure> {
 }
 
 /// `DeployChunk`: append one base64 chunk to the staging file.
-async fn send_chunk(state: &AppState, upload: &str, bytes: &[u8]) -> Result<(), Failure> {
+pub(crate) async fn send_chunk(
+    state: &AppState,
+    upload: &str,
+    bytes: &[u8],
+) -> Result<(), Failure> {
     let request = Request::DeployChunk {
         upload: upload.to_string(),
         data: encode_upload_chunk(bytes),
@@ -539,7 +543,7 @@ async fn commit(state: &AppState, upload: &str) -> Result<DeployReport, Failure>
 }
 
 /// Best-effort cleanup: an aborted upload must never keep a staging file alive.
-async fn give_up(state: &AppState, upload: Option<&str>, failure: Failure) -> Failure {
+pub(crate) async fn give_up(state: &AppState, upload: Option<&str>, failure: Failure) -> Failure {
     if let Some(upload) = upload {
         let request = Request::DeployAbort {
             upload: upload.to_string(),

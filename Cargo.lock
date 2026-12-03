@@ -234,6 +234,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "bcrypt"
+version = "0.19.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0cd0bd35a28836d528d2b58ad499bc3c5641d59379421b1be9eeb0c2f2b912a"
+dependencies = [
+ "base64 0.23.1",
+ "blowfish",
+ "getrandom 0.4.3",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "bit-vec"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -276,6 +289,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "blowfish"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62ce3946557b35e71d1bbe07ec385073ce9eda05043f95de134eb578fcf1a298"
+dependencies = [
+ "byteorder",
+ "cipher",
 ]
 
 [[package]]
@@ -327,6 +350,16 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "cipher"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
+dependencies = [
+ "crypto-common 0.2.2",
+ "inout",
 ]
 
 [[package]]
@@ -1106,6 +1139,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "inout"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
 name = "instant-acme"
 version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1461,12 +1503,13 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "panel-cli"
-version = "0.1.15"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "argon2",
  "clap",
  "getrandom 0.2.17",
+ "libc",
  "panel-core",
  "panel-ipc",
  "panel-system",
@@ -1479,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "panel-core"
-version = "0.1.15"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1488,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "panel-ipc"
-version = "0.1.15"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "panel-core",
@@ -1502,8 +1545,9 @@ dependencies = [
 
 [[package]]
 name = "panel-system"
-version = "0.1.15"
+version = "0.3.1"
 dependencies = [
+ "bcrypt",
  "flate2",
  "instant-acme",
  "libc",
@@ -1512,18 +1556,20 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tar",
  "tempfile",
  "thiserror",
  "tokio",
  "toml",
+ "toml_edit",
  "tracing",
  "zip",
 ]
 
 [[package]]
 name = "panel-web"
-version = "0.1.15"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1547,7 +1593,7 @@ dependencies = [
 
 [[package]]
 name = "paneld"
-version = "0.1.15"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2872,7 +2918,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

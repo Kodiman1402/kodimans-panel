@@ -13,11 +13,12 @@ use clap::Parser;
 use panel_core::{SiteSpec, Slug, TlsState};
 use panel_ipc::{
     DiagnoseReport, NotifyReport, NotifyTopicReport, OwnershipReport, PathCheck, Request, Response,
-    RpcError, Server, SiteAppliedReport, SystemStatsReport,
+    RpcError, SecurityCheck, Server, SiteAppliedReport, SystemStatsReport,
 };
 use panel_system::{
     acme, AcmeIssuer, CertIssuer, Config, Deployer, Layout, NginxInstaller, Notice, Notifier,
     NotifyLevel, OpenSslCertIssuer, PhpInstaller, ProfileKind, ReleaseManager, SystemError,
+    Updater, WordPress,
 };
 
 mod alerts;
@@ -27,9 +28,32 @@ mod certificates;
 mod cron;
 mod database;
 mod deploy;
+mod docker;
+mod dockerd;
+mod fail2ban;
+mod files;
+mod fileupload;
 mod firewall;
+mod hostlogs;
+mod integrity;
 mod logs;
+mod monitor;
+mod php;
+mod project;
+mod protect;
+mod registry;
+mod remote;
 mod scan;
+mod security;
+mod services;
+mod sftp;
+mod slowlog;
+mod ssh;
+mod stathistory;
+mod system;
+mod update;
+mod uptime;
+mod wordpress;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -53,12 +77,25 @@ struct DaemonState {
     pub(crate) layout: Layout,
     installer: NginxInstaller,
     /// Writes one PHP-FPM pool per site and reloads the matching FPM.
-    php: PhpInstaller,
+    pub(crate) php: PhpInstaller,
+    /// Writes, starts and removes the systemd unit of a project site.
+    projects: panel_system::ProjectInstaller,
+    /// Reads a site's WordPress installation (wp-cli only when configured).
+    wordpress: WordPress,
+    /// Creates and removes SFTP accounts (system user + chroot + sshd block).
+    sftp: panel_system::Sftp,
+    /// Remote copies of the backup directory (`rclone`, opt-in).
+    remote: panel_system::Remote,
+    /// Containers of the host (`docker ps`, actions behind an allowlist).
+    docker: panel_system::Docker,
     releases: ReleaseManager,
     /// Unpacks uploaded archives into new releases.
     deployer: Deployer,
     /// Archives that are still being received (`DeployBegin` .. `DeployCommit`).
     uploads: deploy::Uploads,
+    /// Binary file uploads that are still being received
+    /// (`SiteFileUploadBegin` .. `SiteFileUploadCommit`).
+    file_uploads: fileupload::FileUploads,
     certs: OpenSslCertIssuer,
     /// `None` until `acme_email` is configured in `panel.toml`.
     acme: Option<AcmeIssuer>,
@@ -72,18 +109,43 @@ struct DaemonState {
     cpu_sample: std::sync::Mutex<Option<panel_system::CpuSample>>,
     /// Host firewall; `ufw` is only ever called through this.
     pub(crate) firewall: Box<dyn panel_system::firewall::Runner>,
-    /// `None` until `notify_mail` or `notify_webhook` is configured.
+    /// `fail2ban-client`; the only place a jail is read, banned or toggled.
+    pub(crate) jails: Box<dyn panel_system::fail2ban::Runner>,
+    /// `systemctl`; the only place a unit is started, stopped or reloaded.
+    pub(crate) systemd: Box<dyn panel_system::services::Runner>,
+    /// `journalctl`; the only place a unit's log is read.
+    pub(crate) journal: Box<dyn panel_system::HostLogJournal>,
+    /// `apt-get`/`systemd-run`; the only place a package is installed or
+    /// upgraded. The run itself is detached (see `panel_system::update`).
+    pub(crate) updater: Updater,
+    /// `None` until `notify_mail`, `notify_webhook` or `notify_telegram_token`
+    /// is configured.
     pub(crate) notifier: std::sync::Mutex<Option<Notifier>>,
+    /// The file the daemon was started with; `NotifyReload` re-reads it so a
+    /// new channel or subscription does not need a restart.
+    pub(crate) config_path: Option<std::path::PathBuf>,
     /// Why the last delivery failed; shown next to the notification card.
     pub(crate) notify_error: std::sync::Mutex<Option<String>>,
     /// Conditions the scan cannot recompute (failed ACME order, failed reload),
     /// keyed by topic so a second failure replaces the first message.
     pub(crate) events: std::sync::Mutex<std::collections::BTreeMap<String, Notice>>,
+    /// The last probe round: site reachability and unit health. Written once a
+    /// minute by [`uptime`], read by `Request::Uptime` and [`alerts`].
+    pub(crate) health: std::sync::Mutex<uptime::Health>,
     /// `web_user` as uid/gid, for the recursive chown of a fresh release.
     /// `None` in the dev profile (no web user) or when the name does not exist.
     pub(crate) site_owner: Option<panel_system::Owner>,
     /// MariaDB client; the only place SQL is executed.
     pub(crate) database: Box<dyn panel_system::database::Runner>,
+    /// The minute-by-minute host history (`<root>/metrics.log`).
+    pub(crate) metrics: panel_system::MetricsHistory,
+    /// Core count of the host, learned by the sampler; the load alarm is per
+    /// core, so the report and the thresholds need it.
+    pub(crate) metrics_cores: std::sync::Mutex<Option<u32>>,
+    /// Verdicts of the hardening check, cached for a minute (see
+    /// `security::CACHE_SECS`). The dashboard and `/security` read the same
+    /// snapshot instead of running `sshd -T` and `openssl` each time.
+    pub(crate) security_cache: std::sync::Mutex<Option<(i64, Vec<SecurityCheck>)>>,
 }
 
 fn main() -> Result<()> {
@@ -103,6 +165,12 @@ fn main() -> Result<()> {
     let config = match &cli.config {
         Some(path) => Config::load(path)?,
         None => Config::load_env()?,
+    };
+    // `NotifyReload` re-reads exactly this file; `None` means the daemon runs
+    // on profile defaults and the reload has nothing to read.
+    let config_path = match &cli.config {
+        Some(path) => Some(path.clone()),
+        None => Config::path_env(),
     };
 
     if cli.print_config {
@@ -178,8 +246,14 @@ fn main() -> Result<()> {
             config.release_keep,
         ),
         uploads: deploy::Uploads::new(&layout),
+        file_uploads: fileupload::FileUploads::new(&layout),
         installer,
         php: PhpInstaller::new(config.clone()),
+        projects: panel_system::ProjectInstaller::new(config.clone()),
+        wordpress: WordPress::new(&config),
+        sftp: panel_system::Sftp::new(&config),
+        remote: panel_system::Remote::new(&config),
+        docker: panel_system::Docker::new(&config),
         certs: OpenSslCertIssuer::new(),
         acme: config.acme().map(AcmeIssuer::new),
         acme_lock: std::sync::Mutex::new(()),
@@ -188,14 +262,28 @@ fn main() -> Result<()> {
         firewall: Box::new(panel_system::firewall::CommandRunner::new(
             config.firewall_bin.clone(),
         )),
+        jails: Box::new(panel_system::fail2ban::CommandRunner::new(
+            config.fail2ban_bin.clone(),
+        )),
+        systemd: Box::new(panel_system::services::CommandRunner::locate()),
+        journal: Box::new(panel_system::Journalctl::new("/usr/bin/journalctl")),
+        updater: Updater::new(Box::new(panel_system::UpdateCommandRunner::new())),
         notifier: std::sync::Mutex::new(notifier),
+        config_path,
         notify_error: std::sync::Mutex::new(None),
         events: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        health: std::sync::Mutex::new(uptime::Health::default()),
         site_owner,
-        database: Box::new(panel_system::database::CommandRunner::new(
-            config.database_bin.clone(),
-            config.database_socket.clone(),
-        )),
+        database: Box::new(
+            panel_system::database::CommandRunner::new(
+                config.database_bin.clone(),
+                config.database_socket.clone(),
+            )
+            .with_dump_bin(config.database_dump_bin.clone()),
+        ),
+        metrics: panel_system::MetricsHistory::new(&layout.root),
+        metrics_cores: std::sync::Mutex::new(None),
+        security_cache: std::sync::Mutex::new(None),
         layout: layout.clone(),
         config,
     });
@@ -212,6 +300,9 @@ fn main() -> Result<()> {
     runtime.block_on(async move {
         spawn_renewal(Arc::clone(&state));
         alerts::spawn(Arc::clone(&state));
+        monitor::spawn(Arc::clone(&state));
+        uptime::spawn(Arc::clone(&state));
+        stathistory::spawn(Arc::clone(&state));
 
         let server = Server::new(socket, token, handler).with_group(group);
         if let Err(err) = server.run().await {
@@ -277,8 +368,20 @@ fn config_to_json(config: &Config) -> serde_json::Value {
         "notify_mail_bin": config.notify_mail_bin,
         "notify_webhook_bin": config.notify_webhook_bin,
         "database_bin": config.database_bin,
+        "database_dump_bin": config.database_dump_bin,
         "database_socket": config.database_socket,
+        "wordpress_wp_bin": config.wordpress_wp_bin,
+        "fail2ban_bin": config.fail2ban_bin,
+        "fail2ban_etc": config.fail2ban_etc,
         "release_keep": config.release_keep,
+        "remote_backup_target": config.remote_backup_target,
+        "remote_backup_keep": config.remote_backup_keep,
+        "remote_backup_rclone_bin": config.remote_backup_rclone_bin,
+        "docker_bin": config.docker_bin,
+        "docker_allowed_prefixes": config.docker_allowed_prefixes,
+        "monitor_cpu_percent": config.monitor_cpu_percent,
+        "monitor_memory_percent": config.monitor_memory_percent,
+        "monitor_load_per_core_hundredths": config.monitor_load_per_core_hundredths,
         "nginx_prefix": layout.nginx_prefix,
         "socket": layout.socket_path(),
         "token": layout.token_path(),
@@ -293,6 +396,9 @@ fn handle(state: &DaemonState, request: Request) -> Response {
             version: panel_system::VERSION.to_string(),
         },
         Request::Diagnose => Response::Diagnose(diagnose(state)),
+        // Read-only: the audit writes nothing, it only ranks what the host
+        // already shows. The account facts come from the web layer.
+        Request::SecurityAudit { admins } => Response::Security(security::audit(state, &admins)),
         Request::NginxTest => match state.installer.test() {
             Ok(output) => Response::NginxTested { output },
             Err(err) => Response::Error(RpcError::new(error_code(&err), err.to_string())),
@@ -349,6 +455,8 @@ fn handle(state: &DaemonState, request: Request) -> Response {
             deploy::remove(&state.releases, &slug, &release)
         }
         Request::ReleaseList { slug } => deploy::list(&state.releases, &slug),
+        Request::SiteIntegrity { slug } => integrity::status(&state.layout, &slug),
+        Request::IntegrityAccept { slug } => integrity::accept(&state.layout, &slug),
         Request::SiteLogs { slug, which, lines } => {
             logs::site_logs(&state.layout, &slug, which, lines)
         }
@@ -372,6 +480,8 @@ fn handle(state: &DaemonState, request: Request) -> Response {
             response
         }
         Request::SystemStats => Response::SystemStats(system_stats(state)),
+        Request::MetricsHistory { hours } => monitor::report(state, hours),
+        Request::Uptime => uptime::report(state),
         Request::CronList { slug } => cron::list(
             &state.layout,
             &cron::job_user(state.config.web_user.as_deref()),
@@ -396,6 +506,10 @@ fn handle(state: &DaemonState, request: Request) -> Response {
             &slug,
             &name,
         ),
+        Request::SystemCronList => cron::system_list(&state.layout),
+        Request::SystemCronSave { job } => cron::system_save(&state.layout, &job),
+        Request::SystemCronRemove { name } => cron::system_remove(&state.layout, &name),
+        Request::CronRuns { slug, limit } => cron::runs(&state.layout, &slug, limit),
         Request::FirewallStatus => firewall::status(state.firewall.as_ref(), state.config.ssh_port),
         Request::FirewallAdd {
             action,
@@ -426,12 +540,33 @@ fn handle(state: &DaemonState, request: Request) -> Response {
         Request::FirewallToggle { enabled } => {
             firewall::toggle(state.firewall.as_ref(), state.config.ssh_port, enabled)
         }
+        Request::JailStatus => fail2ban::status(state.jails.as_ref(), &state.config.fail2ban_etc),
+        Request::JailBan { jail, ip } => {
+            fail2ban::ban(state.jails.as_ref(), &state.config.fail2ban_etc, &jail, &ip)
+        }
+        Request::JailUnban { jail, ip } => {
+            fail2ban::unban(state.jails.as_ref(), &state.config.fail2ban_etc, &jail, &ip)
+        }
+        Request::JailToggle { jail, enabled } => fail2ban::toggle(
+            state.jails.as_ref(),
+            &state.config.fail2ban_etc,
+            &jail,
+            enabled,
+        ),
         Request::NotifyStatus => Response::Notify(notify_status(state)),
+        Request::NotifyReload => match notify_reload(state) {
+            Ok(()) => Response::Notify(notify_status(state)),
+            Err(err) => Response::Error(RpcError::new(error_code(&err), err.to_string())),
+        },
         Request::NotifyTest => match notify_test(state) {
             Ok(report) => Response::NotifyTested {
                 delivered: u32::try_from(report.delivered).unwrap_or(u32::MAX),
                 failures: report.failures,
             },
+            Err(err) => Response::Error(RpcError::new(error_code(&err), err.to_string())),
+        },
+        Request::ConfigWrite { body } => match config_write(state, &body) {
+            Ok(bytes) => Response::ConfigWritten { bytes },
             Err(err) => Response::Error(RpcError::new(error_code(&err), err.to_string())),
         },
         Request::SiteChown { slug } => chown_site(state, &slug),
@@ -453,8 +588,192 @@ fn handle(state: &DaemonState, request: Request) -> Response {
             &|slug| site_exists(state, slug),
             &site,
         ),
+        Request::DatabaseTables { site } => database::tables(
+            state.database.as_ref(),
+            &|slug| site_exists(state, slug),
+            &site,
+        ),
+        Request::DatabaseProcesses => database::processes(state.database.as_ref()),
+        Request::DatabaseQuery { site, sql } => database::query(
+            state.database.as_ref(),
+            &|slug| site_exists(state, slug),
+            &site,
+            &sql,
+        ),
+        Request::DatabaseDump { site } => database::dump(
+            state.database.as_ref(),
+            &|slug| site_exists(state, slug),
+            &site,
+        ),
+        Request::DatabaseRestore { site, upload } => database::restore(
+            state.database.as_ref(),
+            &|slug| site_exists(state, slug),
+            &state.layout.dumps,
+            &site,
+            state.uploads.take(&upload),
+        ),
+        Request::DatabaseGrants { site } => database::grants(
+            state.database.as_ref(),
+            &|slug| site_exists(state, slug),
+            &site,
+        ),
+        Request::DatabaseGrantSave { site, privileges } => database::grant_save(
+            state.database.as_ref(),
+            &|slug| site_exists(state, slug),
+            &site,
+            &privileges,
+        ),
+        Request::DatabaseKill { id } => database::kill(state.database.as_ref(), id),
+        Request::DatabaseSlow => slowlog::status(&state.config),
+        Request::DatabaseSlowSave {
+            enabled,
+            long_query_time_hundredths,
+        } => slowlog::save(
+            state.database.as_ref(),
+            &state.config,
+            enabled,
+            long_query_time_hundredths,
+        ),
         Request::SiteScan => Response::SiteScan(scan::scan(&state.layout)),
+        Request::ServiceList => services::list(state.systemd.as_ref(), &state.config.php_etc),
+        Request::ServiceAction { unit, action } => {
+            services::act(state.systemd.as_ref(), &state.config.php_etc, &unit, action)
+        }
+        Request::HostLog { source, lines } => {
+            hostlogs::read(&state.layout, state.journal.as_ref(), &source, lines)
+        }
+        Request::SiteStats { slug, days } => logs::site_stats(&state.layout, &slug, days),
+        Request::SiteStatsHistory { slug, days } => stathistory::report(&state.layout, &slug, days),
+        Request::SshStatus => ssh::status(state),
+        Request::SshSave {
+            port,
+            password_auth,
+            root_login,
+            max_auth_tries,
+        } => ssh::save(state, port, password_auth, root_login, max_auth_tries),
+        Request::ProcessList { limit } => system::list(limit),
+        Request::ProcessKill { pid, force } => system::kill(pid, force),
+        Request::DiskList => system::disks(),
+        Request::NetProbe { target, port } => system::net(&target, port),
+        Request::SiteFiles { slug, path } => files::listing(&state.layout, &slug, &path),
+        Request::SiteFilePreview { slug, path } => files::preview(&state.layout, &slug, &path),
+        Request::SiteFileChunk {
+            slug,
+            path,
+            offset,
+            length,
+        } => files::chunk(&state.layout, &slug, &path, offset, length),
+        Request::SiteFileMkdir { slug, path } => files::mkdir(&state.layout, &slug, &path),
+        Request::SiteFileWrite { slug, path, text } => {
+            files::write(&state.layout, &slug, &path, &text)
+        }
+        Request::SiteFileRename { slug, from, to } => {
+            files::rename(&state.layout, &slug, &from, &to)
+        }
+        Request::SiteFileDelete { slug, path } => files::delete(&state.layout, &slug, &path),
+        Request::SiteFileMode { slug, path, mode } => {
+            files::chmod(&state.layout, &slug, &path, mode)
+        }
+        Request::SiteFileUploadBegin { slug, path } => {
+            state.file_uploads.begin(&state.layout, &slug, &path)
+        }
+        Request::SiteFileUploadChunk { upload, data } => state.file_uploads.chunk(&upload, &data),
+        Request::SiteFileUploadCommit { upload } => {
+            state.file_uploads.commit(&state.layout, &upload)
+        }
+        Request::SiteFileUploadAbort { upload } => state.file_uploads.abort(&upload),
+        Request::PhpSettings { slug, version } => php::read(&state.php, &slug, &version),
+        Request::PhpSave {
+            slug,
+            version,
+            settings,
+        } => php::save(&state.php, &state.layout, &slug, &version, settings),
+        // A fresh `Protector` per request: it borrows nothing but the config,
+        // and the two files it owns are the shared state.
+        Request::ProtectStatus { slug } => protect::status(&protector(state), &slug),
+        Request::ProtectEnable { slug, realm } => protect::enable(&protector(state), &slug, &realm),
+        Request::ProtectDisable { slug } => protect::disable(&protector(state), &slug),
+        Request::ProtectUser {
+            slug,
+            name,
+            password,
+        } => protect::add_user(&protector(state), &slug, &name, &password),
+        Request::ProtectRemoveUser { slug, name } => {
+            protect::remove_user(&protector(state), &slug, &name)
+        }
+        Request::ProjectStatus { slug } => project::status(&state.projects, &slug),
+        Request::ProjectApply { slug, project } => project::apply(&state.projects, &slug, project),
+        Request::ProjectRemove { slug } => {
+            let response = project::remove(&state.projects, &slug);
+            if Slug::parse(&slug).is_ok() {
+                tracing::info!(slug = %slug, "project unit removed");
+            }
+            response
+        }
+        Request::ProjectAction { slug, action } => project::act(&state.projects, &slug, action),
+        Request::ProjectLogs { slug, lines } => project::logs(&state.projects, &slug, lines),
+        Request::WordPressStatus { slug } => wordpress::status(&state.wordpress, &slug),
+        Request::SftpList { slug } => sftp::list(&state.sftp, &slug),
+        Request::SftpAdd { slug, name, key } => sftp::add(&state.sftp, &slug, &name, &key),
+        Request::SftpKeyAdd { slug, name, key } => sftp::add_key(&state.sftp, &slug, &name, &key),
+        Request::SftpKeyRemove { slug, name, index } => {
+            sftp::remove_key(&state.sftp, &slug, &name, index)
+        }
+        Request::SftpRemove { slug, name } => sftp::remove(&state.sftp, &slug, &name),
+        Request::RemoteBackupStatus => remote::status(&state.remote),
+        Request::RemoteBackupUpload => remote::upload(&state.remote),
+        Request::RemoteBackupPrune => remote::prune(&state.remote),
+        Request::RemoteBackupDownload { file } => remote::download(&state.remote, &file),
+        Request::RemoteBackupDelete { file } => remote::delete(&state.remote, &file),
+        Request::DockerStatus => docker::status(&state.docker),
+        Request::DockerLogs { id, lines } => docker::logs(&state.docker, &id, lines),
+        Request::DockerAction { id, action } => docker::act(&state.docker, &id, action),
+        Request::DockerCreate {
+            template,
+            name,
+            tag,
+        } => docker::create(&state.docker, &template, &name, &tag),
+        Request::DockerRemove { id } => docker::remove(&state.docker, &id),
+        Request::DockerImagePull { reference } => docker::image_pull(&state.docker, &reference),
+        Request::DockerImageRemove { reference } => docker::image_remove(&state.docker, &reference),
+        Request::DockerStackAction { name, action } => {
+            docker::stack_act(&state.docker, &name, action)
+        }
+        Request::DockerRegistries => registry::status(),
+        Request::DockerRegistryLogin {
+            server,
+            username,
+            password,
+        } => registry::login(&state.config, &server, &username, &password),
+        Request::DockerRegistryLogout { server } => registry::logout(&state.config, &server),
+        Request::DockerDaemonSettings => dockerd::settings(),
+        Request::DockerDaemonSave {
+            registry_mirrors,
+            log_driver,
+            log_max_size,
+            log_max_file,
+            cgroup_driver,
+            iptables,
+            ipv6,
+        } => dockerd::save(
+            &state.config,
+            &registry_mirrors,
+            &log_driver,
+            &log_max_size,
+            &log_max_file,
+            &cgroup_driver,
+            iptables,
+            ipv6,
+        ),
+        Request::UpdateStatus => update::status(&state.updater),
+        Request::UpdateStart { target } => update::start(&state.updater, &target),
+        Request::UpdateRefresh => update::refresh(&state.updater),
     }
+}
+
+/// A `Protector` over the daemon's configuration (see [`Request::ProtectStatus`]).
+fn protector(state: &DaemonState) -> panel_system::Protector {
+    panel_system::Protector::new(state.config.clone())
 }
 
 /// A site exists when the daemon created its directory — the same rule the
@@ -514,7 +833,9 @@ fn notify_status(state: &DaemonState) -> NotifyReport {
             Some(notifier) => NotifyReport {
                 enabled: true,
                 mail: notifier.mail_to().map(str::to_string),
+                mail_via: notifier.mail_route(),
                 webhook: notifier.webhook_label(),
+                telegram: notifier.telegram_label(),
                 min_level: notifier.min_level().as_str().to_string(),
                 open: Notifier::open_from(notifier.state_path())
                     .into_iter()
@@ -529,7 +850,9 @@ fn notify_status(state: &DaemonState) -> NotifyReport {
             None => NotifyReport {
                 enabled: false,
                 mail: None,
+                mail_via: None,
                 webhook: None,
+                telegram: None,
                 min_level: panel_system::NotifyLevel::Warning.as_str().to_string(),
                 open: Vec::new(),
                 error: None,
@@ -543,6 +866,63 @@ fn notify_status(state: &DaemonState) -> NotifyReport {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     report
+}
+
+/// Write the configuration document `panel-web` rendered.
+///
+/// `/settings` and `/notifications` belong to the UI, but the file they edit
+/// does not: `panel-web` runs as `panelweb` behind `ProtectSystem=strict`, so
+/// `/etc/kodimans` is read-only for it — that is where
+/// "I/O error on /etc/kodimans/panel.toml.tmp: Read-only file system (os error
+/// 30)" came from. Handing the directory to the UI would be the other way out
+/// and the wrong one: whoever writes `panel.toml` decides `profile`, `root`,
+/// `sites_enabled` and `php_etc`, and the daemon resolves those as root on the
+/// next start. So the UI only renders (comments and foreign keys included) and
+/// this side writes, atomically and without accepting a document the panel
+/// could not load.
+fn config_write(state: &DaemonState, body: &str) -> panel_system::Result<u64> {
+    write_config_at(state.config_path.as_deref(), body)
+}
+
+/// The half of [`config_write`] that does not need a whole daemon.
+fn write_config_at(path: Option<&std::path::Path>, body: &str) -> panel_system::Result<u64> {
+    let Some(path) = path else {
+        return Err(SystemError::Invalid(
+            "paneld wurde ohne Konfigurationsdatei gestartet; es gibt nichts zu schreiben.".into(),
+        ));
+    };
+    panel_system::settings::write_config(path, body)?;
+    let bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
+    tracing::info!(path = %path.display(), bytes, "wrote the configuration");
+    Ok(bytes)
+}
+
+/// Rebuild the notifier from `panel.toml`.
+///
+/// The rest of the daemon keeps its start-up configuration: nginx paths, ports
+/// and the IPC socket are not safe to swap under running requests. The
+/// announced topics survive, because they live in `<root>/notify.json` and the
+/// new notifier reads that file — a reload must not re-announce an open alarm.
+fn notify_reload(state: &DaemonState) -> panel_system::Result<()> {
+    let Some(path) = state.config_path.as_deref() else {
+        return Err(SystemError::Invalid(
+            "paneld wurde ohne Konfigurationsdatei gestartet; es gibt nichts neu zu laden.".into(),
+        ));
+    };
+    let config = Config::load(path)?;
+    let notifier = Notifier::from_config(&config);
+    let enabled = notifier.is_some();
+    *state
+        .notifier
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = notifier;
+    // A stale delivery error would describe the previous channel.
+    *state
+        .notify_error
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    tracing::info!(path = %path.display(), enabled, "reloaded the notification settings");
+    Ok(())
 }
 
 /// Deliver a test message through every configured channel.
@@ -564,13 +944,31 @@ fn notify_test(state: &DaemonState) -> panel_system::Result<panel_system::notify
 /// Repair the ownership of whatever a deploy path just produced.
 ///
 /// The three paths that unpack as root answer with the release they created;
-/// this is the one place that turns that into a chown.
+/// this is the one place that turns that into a chown. A site with a project
+/// unit is restarted right after — the new release is not live until the
+/// program reads it.
 fn chown_after(state: &DaemonState, response: &Response) {
     match response {
-        Response::Deployed(report) => chown_release(state, &report.slug, &report.release),
-        Response::GitDeployed(report) => chown_release(state, &report.slug, &report.release),
-        Response::SiteRestored(report) => chown_release(state, &report.slug, &report.release),
+        Response::Deployed(report) => {
+            chown_release(state, &report.slug, &report.release);
+            restart_project(state, &report.slug);
+        }
+        Response::GitDeployed(report) => {
+            chown_release(state, &report.slug, &report.release);
+            restart_project(state, &report.slug);
+        }
+        Response::SiteRestored(report) => {
+            chown_release(state, &report.slug, &report.release);
+            restart_project(state, &report.slug);
+        }
         _ => {}
+    }
+}
+
+/// Restart the project unit of a site after a deploy (no-op without one).
+fn restart_project(state: &DaemonState, raw_slug: &str) {
+    if let Ok(slug) = Slug::parse(raw_slug) {
+        state.projects.restart_if_present(&slug);
     }
 }
 
@@ -909,6 +1307,20 @@ fn remove_site(state: &DaemonState, raw_slug: &str) -> Response {
         tracing::warn!(slug = %slug, error = %err, "cannot remove the php pool");
     }
 
+    // The htpasswd file and its include go with the site; a leftover include
+    // would keep a Basic-Auth prompt in front of a name that no longer exists.
+    if let Err(err) = protector(state).clear(&slug) {
+        tracing::warn!(slug = %slug, error = %err, "cannot clear the directory protection");
+    }
+
+    // A unit that outlives its site would restart a program whose release is
+    // gone. Best effort for the same reason as above.
+    match state.projects.remove(&slug) {
+        Ok(true) => tracing::info!(slug = %slug, "project unit removed with the site"),
+        Ok(false) => {}
+        Err(err) => tracing::warn!(slug = %slug, error = %err, "cannot remove the project unit"),
+    }
+
     match state.installer.remove(&slug) {
         Ok(()) => Response::Ok,
         Err(err) => Response::Error(RpcError::new(error_code(&err), err.to_string())),
@@ -1102,5 +1514,33 @@ mod tests {
 
         std::fs::write(dir.path().join("panel.db"), b"").unwrap();
         assert_eq!(database_warning(&config), None);
+    }
+
+    /// `/settings` renders in `panel-web` and writes here. Without a config path
+    /// there is nothing to write and no file to guess.
+    #[test]
+    fn a_config_write_needs_a_path_and_stores_what_it_validated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("panel.toml");
+        std::fs::write(
+            &path,
+            "profile = \"production\"\nlisten = \"127.0.0.1:8443\"\n",
+        )
+        .unwrap();
+
+        let err = write_config_at(None, "profile = \"production\"\n").unwrap_err();
+        assert!(
+            err.to_string().contains("ohne Konfigurationsdatei"),
+            "{err}"
+        );
+        // A document without `profile` would silently fall back to
+        // `local-nginx`; the daemon refuses instead of writing it.
+        assert!(write_config_at(Some(&path), "listen = \"127.0.0.1:9443\"\n").is_err());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("8443"));
+
+        let body = "profile = \"production\"\nlisten = \"127.0.0.1:9443\"\n";
+        let bytes = write_config_at(Some(&path), body).unwrap();
+        assert_eq!(bytes, body.len() as u64);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
     }
 }

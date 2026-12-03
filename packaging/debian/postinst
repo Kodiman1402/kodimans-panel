@@ -27,6 +27,24 @@ case "$1" in
     # installed; `install -d` is idempotent for that case.
     install -d -m 0755 -o root -g root /etc/cron.d /var/log/kodimans
 
+    # SSH: paneld writes `/etc/ssh/sshd_config.d/kodimans-ssh.conf` (settings
+    # page) and `kodimans-sftp-<slug>.conf` (SFTP accounts of a site). The
+    # directory is listed in ReadWritePaths without a leading `-`, so it has to
+    # exist before the unit starts - 0.3.0 shipped neither the entry nor this
+    # line, and every save answered "Read-only file system (os error 30)".
+    install -d -m 0755 -o root -g root /etc/ssh /etc/ssh/sshd_config.d
+
+    # Slow-query log (/databases/slow): paneld writes the MariaDB drop-in into
+    # /etc/mysql/conf.d and MariaDB opens `slow_query_log_file` while it starts,
+    # so the directory has to exist before the first save - otherwise the log
+    # cannot be written and mariadb refuses to come up. mariadb-server ships it
+    # as mysql:mysql 0750; repeat that only when MariaDB is really installed, so
+    # a panel-only host does not end up with a root-owned directory that the
+    # database could not write to later.
+    if getent passwd mysql >/dev/null 2>&1 && [ ! -d /var/log/mysql ]; then
+      install -d -m 0750 -o mysql -g mysql /var/log/mysql
+    fi
+
     # The UI runs as panelweb: it may read the config, nobody else should.
     if [ -f /etc/kodimans/panel.toml ]; then
       chown root:kodimans /etc/kodimans/panel.toml

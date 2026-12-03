@@ -10,8 +10,11 @@
 //! fail every time it fires.
 
 use panel_core::Slug;
-use panel_ipc::{CronJobReport, CronListReport, Response, RpcError};
-use panel_system::{cron, Layout};
+use panel_ipc::{
+    CronJobReport, CronListReport, CronRunReport, Response, RpcError, SystemCronJobReport,
+    SystemCronReport,
+};
+use panel_system::{cron, systemcron, Layout};
 
 /// Account whose jobs are written; `www-data` when the config names none.
 pub fn job_user(web_user: Option<&str>) -> String {
@@ -150,6 +153,134 @@ pub fn remove(layout: &Layout, user: &str, raw_slug: &str, name: &str) -> Respon
     Response::CronRemoved {
         slug: slug.to_string(),
         name,
+    }
+}
+
+/// The last recorded runs of one site's jobs, oldest first.
+///
+/// A missing log or a job written before the exit marker existed simply yields
+/// an empty list — the page then says "noch keine Läufe".
+pub fn runs(layout: &Layout, raw_slug: &str, limit: u32) -> Response {
+    let slug = match parse_slug(raw_slug) {
+        Ok(slug) => slug,
+        Err(err) => return Response::Error(err),
+    };
+
+    let limit = limit.clamp(1, MAX_RUNS) as usize;
+    let runs = cron::runs(layout, &slug, limit);
+    Response::CronRuns(runs.into_iter().map(run_report).collect())
+}
+
+/// Upper bound of runs one answer carries; the page shows the newest.
+pub const MAX_RUNS: u32 = 50;
+
+fn run_report(run: panel_system::systemcron::Run) -> CronRunReport {
+    CronRunReport {
+        name: run.name,
+        code: run.code,
+        at: run.at,
+    }
+}
+
+/// Build the wire report for the host-wide job file.
+fn system_report(layout: &Layout) -> Result<SystemCronReport, RpcError> {
+    let jobs = systemcron::load(layout)
+        .map_err(|err| RpcError::new(crate::error_code(&err), err.to_string()))?;
+
+    Ok(SystemCronReport {
+        path: systemcron::path(layout).display().to_string(),
+        log: systemcron::log_path(layout).display().to_string(),
+        jobs: jobs
+            .iter()
+            .map(|job| SystemCronJobReport {
+                name: job.name.clone(),
+                schedule: job.schedule.clone(),
+                kind: job.kind.as_str().to_string(),
+                target: job.target.clone(),
+                command: job.command(layout),
+            })
+            .collect(),
+        runs: systemcron::runs(layout, MAX_RUNS as usize)
+            .into_iter()
+            .map(run_report)
+            .collect(),
+    })
+}
+
+/// List the host-wide jobs and their last runs.
+pub fn system_list(layout: &Layout) -> Response {
+    match system_report(layout) {
+        Ok(report) => Response::SystemCron(report),
+        Err(err) => Response::Error(err),
+    }
+}
+
+/// Add or replace one host-wide job.
+///
+/// The job is validated before the file is touched: a rejected schedule or a
+/// slug that is not a site cannot leave a half-written crontab behind.
+pub fn system_save(layout: &Layout, report: &SystemCronJobReport) -> Response {
+    let kind = match systemcron::Kind::parse(&report.kind) {
+        Ok(kind) => kind,
+        Err(err) => return failure(&err),
+    };
+    let job = match systemcron::Job::new(&report.name, &report.schedule, kind, &report.target) {
+        Ok(job) => job,
+        Err(err) => return failure(&err),
+    };
+
+    let mut jobs = match systemcron::load(layout) {
+        Ok(jobs) => jobs,
+        Err(err) => return failure(&err),
+    };
+    match jobs.iter_mut().find(|existing| existing.name == job.name) {
+        Some(slot) => *slot = job,
+        None => {
+            if jobs.len() >= systemcron::MAX_JOBS {
+                return failure(&panel_system::SystemError::Invalid(format!(
+                    "Höchstens {} System-Jobs sind möglich.",
+                    systemcron::MAX_JOBS
+                )));
+            }
+            jobs.push(job);
+        }
+    }
+
+    let name = jobs.last().map(|job| job.name.clone()).unwrap_or_default();
+    if let Err(err) = systemcron::store(layout, &jobs) {
+        return failure(&err);
+    }
+
+    tracing::info!(name, "system cron job stored");
+    match system_report(layout) {
+        Ok(report) => Response::SystemCron(report),
+        Err(err) => Response::Error(err),
+    }
+}
+
+/// Remove one host-wide job; an unknown name is not an error.
+pub fn system_remove(layout: &Layout, name: &str) -> Response {
+    let name = match cron::validate_name(name) {
+        Ok(name) => name,
+        Err(err) => return failure(&err),
+    };
+
+    let mut jobs = match systemcron::load(layout) {
+        Ok(jobs) => jobs,
+        Err(err) => return failure(&err),
+    };
+    let before = jobs.len();
+    jobs.retain(|job| job.name != name);
+    if jobs.len() != before {
+        if let Err(err) = systemcron::store(layout, &jobs) {
+            return failure(&err);
+        }
+        tracing::info!(name, "system cron job removed");
+    }
+
+    match system_report(layout) {
+        Ok(report) => Response::SystemCron(report),
+        Err(err) => Response::Error(err),
     }
 }
 
@@ -320,5 +451,124 @@ mod tests {
     fn the_job_user_defaults_to_www_data() {
         assert_eq!(job_user(None), "www-data");
         assert_eq!(job_user(Some("www")), "www");
+    }
+
+    fn system_job(name: &str, kind: &str, target: &str) -> SystemCronJobReport {
+        SystemCronJobReport {
+            name: name.into(),
+            schedule: "0 3 * * *".into(),
+            kind: kind.into(),
+            target: target.into(),
+            command: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_fresh_host_has_no_system_jobs() {
+        let (_dir, layout) = site();
+        let Response::SystemCron(report) = system_list(&layout) else {
+            panic!("expected a system cron report");
+        };
+
+        assert!(report.jobs.is_empty());
+        assert!(report.runs.is_empty());
+        assert!(
+            report.path.ends_with("cron.d/kodimans-system"),
+            "{}",
+            report.path
+        );
+        assert!(report.log.ends_with("system.log"), "{}", report.log);
+    }
+
+    #[test]
+    fn system_jobs_are_saved_replaced_and_removed() {
+        let (_dir, layout) = site();
+
+        let saved = system_save(&layout, &system_job("backup", "backup", ""));
+        let Response::SystemCron(report) = saved else {
+            panic!("expected a system cron report, got {saved:?}");
+        };
+        assert_eq!(report.jobs.len(), 1);
+        assert_eq!(report.jobs[0].kind, "backup");
+        assert!(
+            report.jobs[0].command.contains("panel-backup.service"),
+            "{}",
+            report.jobs[0].command
+        );
+
+        // The same name replaces instead of appending.
+        let Response::SystemCron(report) =
+            system_save(&layout, &system_job("backup", "shell", "echo neu"))
+        else {
+            panic!("expected a system cron report");
+        };
+        assert_eq!(report.jobs.len(), 1);
+        assert_eq!(report.jobs[0].kind, "shell");
+        assert_eq!(report.jobs[0].target, "echo neu");
+
+        let Response::SystemCron(report) = system_remove(&layout, "backup") else {
+            panic!("expected a system cron report");
+        };
+        assert!(report.jobs.is_empty());
+        assert!(!panel_system::systemcron::path(&layout).exists());
+    }
+
+    #[test]
+    fn a_dump_job_needs_a_site_that_exists() {
+        let (_dir, layout) = site();
+
+        // The slug is valid, so the job is accepted; whether the site still
+        // exists is what the dump itself will complain about.
+        let response = system_save(&layout, &system_job("db", "dump", "demo"));
+        let Response::SystemCron(report) = response else {
+            panic!("expected a system cron report, got {response:?}");
+        };
+        assert_eq!(report.jobs[0].kind, "dump");
+        assert!(report.jobs[0].command.contains("site_demo"));
+
+        let Response::Error(error) = system_save(&layout, &system_job("db", "dump", "../etc"))
+        else {
+            panic!("expected a validation error");
+        };
+        assert_eq!(error.code, "validation", "{error:?}");
+    }
+
+    #[test]
+    fn an_unknown_kind_is_refused() {
+        let (_dir, layout) = site();
+
+        let Response::Error(error) = system_save(&layout, &system_job("x", "reboot", "")) else {
+            panic!("expected a validation error");
+        };
+        assert_eq!(error.code, "validation", "{error:?}");
+        assert!(!panel_system::systemcron::path(&layout).exists());
+    }
+
+    #[test]
+    fn cron_runs_answer_with_the_recorded_exit_codes() {
+        let (_dir, layout) = site();
+        let slug = Slug::parse("demo").unwrap();
+        std::fs::create_dir_all(&layout.cron_logs).unwrap();
+        std::fs::write(
+            layout.cron_log(&slug),
+            "ausgabe\nkodimans-exit=0 2026-12-01T03:00:00Z nightly\n",
+        )
+        .unwrap();
+
+        let Response::CronRuns(recorded) = runs(&layout, "demo", 10) else {
+            panic!("expected runs");
+        };
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].name, "nightly");
+        assert_eq!(recorded[0].code, 0);
+
+        let Response::CronRuns(recorded) = runs(&layout, "demo", 0) else {
+            panic!("expected runs");
+        };
+        assert_eq!(
+            recorded.len(),
+            1,
+            "a zero limit is clamped, not \"no runs\""
+        );
     }
 }

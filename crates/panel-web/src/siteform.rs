@@ -11,8 +11,8 @@
 use std::str::FromStr;
 
 use panel_core::{
-    Domain, PhpVersion, RewritePreset, SiteKind, SiteSpec, Slug, TlsState, Upstream,
-    ValidationError,
+    Domain, PhpVersion, Protection, ProxyRoute, RateLimit, Redirect, RewritePreset, SiteKind,
+    SiteSpec, Slug, TlsState, Upstream, ValidationError, VhostOptions,
 };
 
 use crate::db::Site;
@@ -29,6 +29,34 @@ pub struct SiteDraft {
     pub tls: String,
     /// Empty or `none` for a site without PHP; otherwise `8.3` and friends.
     pub php: String,
+    /// WebSocket forwarding (reverse proxy only, defaults to on).
+    pub websocket: bool,
+    /// Long asset cache for static sites.
+    pub assets_cache: bool,
+    /// `client_max_body_size` in MiB; empty keeps nginx's default.
+    pub max_body_mb: String,
+    /// Proxy timeout in seconds; empty keeps 60.
+    pub timeout_secs: String,
+    /// Redirect target; empty serves the site itself.
+    pub redirect_to: String,
+    /// `true` = 301, `false` = 302.
+    pub redirect_permanent: bool,
+    /// Refuse foreign referers for images and media (static sites only).
+    pub hotlink: bool,
+    /// Sustained requests per second per client; empty means no limit.
+    pub rate_rps: String,
+    /// Allowed burst above the rate; empty keeps the panel default.
+    pub rate_burst: String,
+    /// Simultaneous connections per client; empty means no `limit_conn`.
+    pub rate_conns: String,
+    /// Path rules of a reverse proxy, one per line: `/api/ 127.0.0.1:9000`.
+    pub proxy_routes: String,
+    /// Only `GET`, `HEAD`, `POST`, `OPTIONS` (405 for the rest).
+    pub protection_methods: bool,
+    /// Never serve `wp-config.php`, `*.sql`, `*.bak`, `*.zip` and friends.
+    pub protection_paths: bool,
+    /// Refuse empty user agents and known scan tools.
+    pub protection_scanners: bool,
 }
 
 impl SiteDraft {
@@ -46,6 +74,71 @@ impl SiteDraft {
             preset: site.preset.clone(),
             tls: site.tls.clone(),
             php: site.php.clone().unwrap_or_default(),
+            websocket: site.vhost.websocket,
+            assets_cache: site.vhost.assets_cache,
+            max_body_mb: site
+                .vhost
+                .max_body_mb
+                .map(|mb| mb.to_string())
+                .unwrap_or_default(),
+            timeout_secs: site
+                .vhost
+                .timeout_secs
+                .map(|secs| secs.to_string())
+                .unwrap_or_default(),
+            redirect_to: site
+                .vhost
+                .redirect
+                .as_ref()
+                .map(|redirect| redirect.target.clone())
+                .unwrap_or_default(),
+            redirect_permanent: site
+                .vhost
+                .redirect
+                .as_ref()
+                .map(|redirect| redirect.permanent)
+                .unwrap_or(true),
+            hotlink: site.vhost.hotlink,
+            rate_rps: site
+                .vhost
+                .rate_limit
+                .as_ref()
+                .map(|limit| limit.rps.to_string())
+                .unwrap_or_default(),
+            rate_burst: site
+                .vhost
+                .rate_limit
+                .as_ref()
+                .map(|limit| limit.burst.to_string())
+                .unwrap_or_default(),
+            rate_conns: site
+                .vhost
+                .rate_limit
+                .as_ref()
+                .and_then(|limit| limit.conns)
+                .map(|conns| conns.to_string())
+                .unwrap_or_default(),
+            proxy_routes: site
+                .routes
+                .iter()
+                .map(|route| format!("{} {}", route.path, route.upstream.authority()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            protection_methods: site
+                .vhost
+                .protection
+                .as_ref()
+                .is_some_and(|protection| protection.methods),
+            protection_paths: site
+                .vhost
+                .protection
+                .as_ref()
+                .is_some_and(|protection| protection.guard_paths),
+            protection_scanners: site
+                .vhost
+                .protection
+                .as_ref()
+                .is_some_and(|protection| protection.block_scanners),
         }
     }
 
@@ -86,7 +179,11 @@ impl SiteDraft {
         let spec = SiteSpec::new(name, self.primary_domain.trim(), aliases, kind, preset)
             .map_err(|err| format!("Eingabe ungültig: {err}"))?
             .with_tls(tls)
-            .with_php(php);
+            .with_php(php)
+            .with_vhost(self.vhost()?);
+
+        let mut spec = spec;
+        spec.routes = self.routes(&spec)?;
 
         // `php` only becomes part of the spec after `SiteSpec::new`, so the
         // "PHP needs a static site" rule is checked here.
@@ -144,6 +241,150 @@ impl SiteDraft {
             .map(Some)
             .map_err(|_| format!("Unbekannte PHP-Version „{raw}“; erwartet wird z. B. 8.3."))
     }
+
+    /// The vhost options, with a message per field.
+    ///
+    /// A blank field means "keep the default"; a number that is out of range is
+    /// refused here so the daemon's error (English, terse) never reaches the
+    /// form for a value the operator can fix.
+    fn vhost(&self) -> Result<VhostOptions, String> {
+        let max_body_mb = match self.max_body_mb.trim() {
+            "" => None,
+            raw => {
+                let mb: u32 = raw
+                    .parse()
+                    .map_err(|_| format!("Upload-Grenze „{raw}“ ist keine ganze Zahl in MiB."))?;
+                Some(mb)
+            }
+        };
+        let timeout_secs = match self.timeout_secs.trim() {
+            "" => None,
+            raw => {
+                let secs: u16 = raw
+                    .parse()
+                    .map_err(|_| format!("Timeout „{raw}“ ist keine ganze Zahl in Sekunden."))?;
+                Some(secs)
+            }
+        };
+
+        let redirect = match self.redirect_to.trim() {
+            "" => None,
+            target => Some(
+                Redirect::parse(target, self.redirect_permanent)
+                    .map_err(|err| format!("Weiterleitungsziel ungültig: {err}"))?,
+            ),
+        };
+
+        let vhost = VhostOptions {
+            redirect,
+            hotlink: self.hotlink,
+            websocket: self.websocket,
+            assets_cache: self.assets_cache,
+            max_body_mb,
+            timeout_secs,
+            rate_limit: self.rate_limit()?,
+            protection: self.protection(),
+        };
+        vhost
+            .validate()
+            .map_err(|err| format!("Eingabe ungültig: {err}"))?;
+        Ok(vhost)
+    }
+
+    /// Path rules from the textarea: one `<path> <host:port>` per line.
+    ///
+    /// Blank lines are skipped, so a trailing newline is not an error. A path
+    /// without a target (or the other way round) names the line instead of
+    /// guessing, and anything on a static site is refused before the daemon
+    /// sees it.
+    fn routes(&self, spec: &SiteSpec) -> Result<Vec<ProxyRoute>, String> {
+        let mut routes = Vec::new();
+        for (index, line) in self.proxy_routes.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if !matches!(spec.kind, SiteKind::ReverseProxy { .. }) {
+                return Err(
+                    "Pfadregeln gelten nur für Reverse-Proxy-Sites; eine statische Site \
+                     liefert jeden Pfad aus ihren Dateien."
+                        .to_string(),
+                );
+            }
+            let Some((path, upstream)) = line.split_once(char::is_whitespace) else {
+                return Err(format!(
+                    "Zeile {}: erwartet wird „/pfad/ host:port“, z. B. „/api/ 127.0.0.1:9000“.",
+                    index + 1
+                ));
+            };
+            let route = ProxyRoute::parse(path, upstream.trim())
+                .map_err(|err| format!("Zeile {}: Pfadregel ungültig: {err}", index + 1))?;
+            routes.push(route);
+        }
+        Ok(routes)
+    }
+
+    /// `limit_req`/`limit_conn` from the three fields.
+    ///
+    /// Without a rate there is no limit at all; a burst or connection limit on
+    /// its own would be silently ignored by nginx, so that is an error instead.
+    fn rate_limit(&self) -> Result<Option<RateLimit>, String> {
+        let rps_raw = self.rate_rps.trim();
+        let burst_raw = self.rate_burst.trim();
+        let conns_raw = self.rate_conns.trim();
+
+        if rps_raw.is_empty() {
+            if !burst_raw.is_empty() || !conns_raw.is_empty() {
+                return Err(
+                    "Für ein Rate-Limit fehlt „Anfragen pro Sekunde“; ohne diese Zahl gilt kein Limit."
+                        .to_string(),
+                );
+            }
+            return Ok(None);
+        }
+
+        let rps: u32 = rps_raw.parse().map_err(|_| {
+            format!("Rate-Limit „{rps_raw}“ ist keine ganze Zahl an Anfragen pro Sekunde.")
+        })?;
+
+        let burst = if burst_raw.is_empty() {
+            RateLimit::DEFAULT_BURST
+        } else {
+            burst_raw
+                .parse()
+                .map_err(|_| format!("Burst „{burst_raw}“ ist keine ganze Zahl."))?
+        };
+
+        let conns = if conns_raw.is_empty() {
+            None
+        } else {
+            Some(
+                conns_raw
+                    .parse()
+                    .map_err(|_| format!("Verbindungslimit „{conns_raw}“ ist keine ganze Zahl."))?,
+            )
+        };
+
+        let limit = RateLimit { rps, burst, conns };
+        limit
+            .validate()
+            .map_err(|err| format!("Rate-Limit ungültig: {err}"))?;
+        Ok(Some(limit))
+    }
+
+    /// The protection switches as one object; `None` when every switch is off.
+    ///
+    /// The `None` matters: an older vhost JSON without the field and a form with
+    /// nothing ticked have to produce the same vhost, otherwise a save would
+    /// rewrite every unchanged site.
+    fn protection(&self) -> Option<Protection> {
+        let protection = Protection {
+            methods: self.protection_methods,
+            guard_paths: self.protection_paths,
+            block_scanners: self.protection_scanners,
+        };
+        protection.is_active().then_some(protection)
+    }
 }
 
 /// Turn the daemon's rules into text a user can act on.
@@ -172,7 +413,54 @@ mod tests {
             preset: "spa".into(),
             tls: "self_signed".into(),
             php: String::new(),
+            websocket: true,
+            assets_cache: false,
+            max_body_mb: String::new(),
+            timeout_secs: String::new(),
+            redirect_to: String::new(),
+            redirect_permanent: true,
+            hotlink: false,
+            rate_rps: String::new(),
+            rate_burst: String::new(),
+            rate_conns: String::new(),
+            proxy_routes: String::new(),
+            protection_methods: false,
+            protection_paths: false,
+            protection_scanners: false,
         }
+    }
+
+    #[test]
+    fn a_ticked_protection_switch_reaches_the_spec() {
+        let mut form = draft();
+        form.protection_paths = true;
+        form.protection_scanners = true;
+
+        let spec = form.to_spec().unwrap();
+        let protection = spec.vhost.protection.expect("protection");
+        assert!(protection.guard_paths);
+        assert!(protection.block_scanners);
+        assert!(!protection.methods);
+        assert!(protection.is_active());
+
+        // Nothing ticked is `None`, not an empty object: an unchanged site keeps
+        // its stored JSON byte for byte.
+        assert_eq!(draft().to_spec().unwrap().vhost.protection, None);
+    }
+
+    #[test]
+    fn the_protection_switches_are_prefilled_from_a_stored_site() {
+        let mut site = stored();
+        site.vhost.protection = Some(Protection {
+            methods: true,
+            guard_paths: true,
+            block_scanners: false,
+        });
+
+        let draft = SiteDraft::from_site(&site);
+        assert!(draft.protection_methods);
+        assert!(draft.protection_paths);
+        assert!(!draft.protection_scanners);
     }
 
     #[test]
@@ -207,6 +495,41 @@ mod tests {
         let mut form = draft();
         form.kind = "reverse_proxy".into();
         assert!(form.to_spec().unwrap_err().contains("Upstream"));
+    }
+
+    #[test]
+    fn the_vhost_fields_reach_the_spec() {
+        let mut form = draft();
+        form.assets_cache = true;
+        form.websocket = false;
+        form.max_body_mb = " 64 ".into();
+        form.timeout_secs = "120".into();
+
+        let vhost = form.to_spec().unwrap().vhost;
+        assert!(vhost.assets_cache);
+        assert!(!vhost.websocket);
+        assert_eq!(vhost.max_body_mb, Some(64));
+        assert_eq!(vhost.timeout_secs, Some(120));
+
+        // Blank fields mean "keep the default".
+        form.max_body_mb = "  ".into();
+        form.timeout_secs = String::new();
+        let vhost = form.to_spec().unwrap().vhost;
+        assert_eq!(vhost.max_body_mb, None);
+        assert_eq!(vhost.timeout_secs, None);
+    }
+
+    #[test]
+    fn a_broken_vhost_number_names_the_field() {
+        let mut form = draft();
+        form.max_body_mb = "viel".into();
+        let err = form.to_spec().unwrap_err();
+        assert!(err.contains("MiB"), "{err}");
+
+        let mut form = draft();
+        form.timeout_secs = "9999".into();
+        let err = form.to_spec().unwrap_err();
+        assert!(err.contains("timeout"), "{err}");
     }
 
     #[test]
@@ -258,6 +581,131 @@ mod tests {
         assert!(spec.aliases.is_empty());
     }
 
+    #[test]
+    fn a_rate_limit_reaches_the_spec_with_a_default_burst() {
+        let mut form = draft();
+        form.rate_rps = " 5 ".into();
+        let limit = form.to_spec().unwrap().vhost.rate_limit.expect("limit");
+        assert_eq!(limit.rps, 5);
+        assert_eq!(limit.burst, RateLimit::DEFAULT_BURST);
+        assert_eq!(limit.conns, None);
+
+        form.rate_burst = "40".into();
+        form.rate_conns = "10".into();
+        let limit = form.to_spec().unwrap().vhost.rate_limit.expect("limit");
+        assert_eq!((limit.rps, limit.burst, limit.conns), (5, 40, Some(10)));
+    }
+
+    #[test]
+    fn an_empty_rate_leaves_the_site_unlimited() {
+        let mut form = draft();
+        form.rate_rps = "   ".into();
+        assert_eq!(form.to_spec().unwrap().vhost.rate_limit, None);
+    }
+
+    #[test]
+    fn a_burst_without_a_rate_is_refused() {
+        let mut form = draft();
+        form.rate_burst = "20".into();
+        let error = form.to_spec().unwrap_err();
+        assert!(error.contains("Anfragen pro Sekunde"), "{error}");
+
+        let mut form = draft();
+        form.rate_conns = "10".into();
+        assert!(form.to_spec().unwrap_err().contains("Anfragen pro Sekunde"));
+    }
+
+    #[test]
+    fn broken_rate_numbers_name_their_field() {
+        let mut form = draft();
+        form.rate_rps = "viele".into();
+        assert!(form.to_spec().unwrap_err().contains("Anfragen pro Sekunde"));
+
+        let mut form = draft();
+        form.rate_rps = "5".into();
+        form.rate_burst = "x".into();
+        assert!(form.to_spec().unwrap_err().contains("Burst"));
+
+        let mut form = draft();
+        form.rate_rps = "5".into();
+        form.rate_conns = "x".into();
+        assert!(form.to_spec().unwrap_err().contains("Verbindungslimit"));
+
+        // Zero would refuse every request; the range check catches it.
+        let mut form = draft();
+        form.rate_rps = "0".into();
+        assert!(form.to_spec().unwrap_err().contains("Rate-Limit"));
+    }
+
+    #[test]
+    fn the_rate_fields_are_prefilled_on_edit() {
+        let mut site = stored();
+        site.vhost.rate_limit = Some(RateLimit {
+            rps: 12,
+            burst: 34,
+            conns: Some(56),
+        });
+
+        let draft = SiteDraft::from_site(&site);
+        assert_eq!(draft.rate_rps, "12");
+        assert_eq!(draft.rate_burst, "34");
+        assert_eq!(draft.rate_conns, "56");
+        let limit = draft.to_spec().unwrap().vhost.rate_limit.expect("limit");
+        assert_eq!((limit.rps, limit.burst, limit.conns), (12, 34, Some(56)));
+    }
+
+    #[test]
+    fn proxy_path_rules_reach_the_spec() {
+        let mut form = draft();
+        form.kind = "reverse_proxy".into();
+        form.upstream = "127.0.0.1:3000".into();
+        form.proxy_routes = " /api/ 127.0.0.1:9000 \n\n/ws/ app.internal:8080\n".into();
+
+        let spec = form.to_spec().unwrap();
+        assert_eq!(spec.routes.len(), 2);
+        assert_eq!(spec.routes[0].path, "/api/");
+        assert_eq!(spec.routes[0].upstream.authority(), "127.0.0.1:9000");
+        assert_eq!(spec.routes[1].path, "/ws/");
+    }
+
+    #[test]
+    fn path_rules_need_a_reverse_proxy_and_a_target() {
+        let mut form = draft();
+        form.proxy_routes = "/api/ 127.0.0.1:9000".into();
+        let error = form.to_spec().unwrap_err();
+        assert!(error.contains("Reverse-Proxy"), "{error}");
+
+        let mut form = draft();
+        form.kind = "reverse_proxy".into();
+        form.upstream = "127.0.0.1:3000".into();
+        form.proxy_routes = "/api/".into();
+        let error = form.to_spec().unwrap_err();
+        assert!(error.contains("Zeile 1"), "{error}");
+
+        let mut form = draft();
+        form.kind = "reverse_proxy".into();
+        form.upstream = "127.0.0.1:3000".into();
+        form.proxy_routes = "/api 127.0.0.1:9000".into();
+        let error = form.to_spec().unwrap_err();
+        assert!(error.contains("Zeile 1"), "{error}");
+        assert!(error.contains("`/`"), "{error}");
+    }
+
+    #[test]
+    fn the_path_rules_are_prefilled_on_edit() {
+        let mut site = stored();
+        site.routes = vec![ProxyRoute::parse("/api/", "127.0.0.1:9000").unwrap()];
+
+        let draft = SiteDraft::from_site(&site);
+        assert_eq!(draft.proxy_routes, "/api/ 127.0.0.1:9000");
+
+        let mut draft = draft;
+        draft.kind = "reverse_proxy".into();
+        draft.upstream = "127.0.0.1:3000".into();
+        let spec = draft.to_spec().unwrap();
+        assert_eq!(spec.routes, site.routes);
+    }
+
     fn stored() -> Site {
         Site {
             id: 1,
@@ -278,6 +726,9 @@ mod tests {
             hook_secret: None,
             git_token: None,
             git_token_user: None,
+            vhost: Default::default(),
+            routes: Vec::new(),
+            project: None,
         }
     }
 
@@ -362,5 +813,77 @@ mod tests {
             draft.to_spec().unwrap().php.map(|v| v.to_string()),
             Some("8.3".to_string())
         );
+    }
+
+    #[test]
+    fn a_redirect_and_hotlink_protection_reach_the_spec() {
+        let mut form = draft();
+        form.redirect_to = " https://new.example.com$request_uri ".into();
+        form.redirect_permanent = true;
+        form.hotlink = true;
+
+        let spec = form.to_spec().unwrap();
+        let redirect = spec.vhost.redirect.expect("redirect");
+        assert_eq!(redirect.target, "https://new.example.com$request_uri");
+        assert_eq!(redirect.code(), 301);
+        assert!(spec.vhost.hotlink);
+    }
+
+    #[test]
+    fn a_temporary_redirect_answers_302() {
+        let mut form = draft();
+        form.redirect_to = "https://new.example.com".into();
+        form.redirect_permanent = false;
+        assert_eq!(form.to_spec().unwrap().vhost.redirect.unwrap().code(), 302);
+    }
+
+    #[test]
+    fn an_empty_redirect_field_keeps_the_site_served() {
+        let spec = draft().to_spec().unwrap();
+        assert_eq!(spec.vhost.redirect, None);
+        assert!(!spec.vhost.hotlink);
+    }
+
+    #[test]
+    fn a_redirect_target_without_a_scheme_is_refused() {
+        let mut form = draft();
+        form.redirect_to = "new.example.com".into();
+        let error = form.to_spec().unwrap_err();
+        assert!(error.contains("Weiterleitungsziel"), "{error}");
+        assert!(error.contains("http://"), "{error}");
+    }
+
+    #[test]
+    fn a_misspelled_variable_in_the_redirect_target_is_refused() {
+        let mut form = draft();
+        form.redirect_to = "https://new.example.com$requst_uri".into();
+        let error = form.to_spec().unwrap_err();
+        assert!(error.contains("requst_uri"), "{error}");
+        assert!(error.contains("request_uri"), "{error}");
+    }
+
+    #[test]
+    fn hotlink_protection_is_refused_for_a_reverse_proxy() {
+        let mut form = draft();
+        form.kind = "reverse_proxy".into();
+        form.upstream = "127.0.0.1:3000".into();
+        form.hotlink = true;
+        let error = form.to_spec().unwrap_err();
+        assert!(
+            error.contains("Hotlink") || error.contains("hotlink"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_redirect_field_is_prefilled_on_edit() {
+        let mut site = stored();
+        site.vhost.redirect = Some(Redirect::parse("https://new.example.com", false).unwrap());
+        site.vhost.hotlink = true;
+
+        let draft = SiteDraft::from_site(&site);
+        assert_eq!(draft.redirect_to, "https://new.example.com");
+        assert!(!draft.redirect_permanent);
+        assert!(draft.hotlink);
     }
 }

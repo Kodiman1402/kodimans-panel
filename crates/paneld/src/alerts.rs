@@ -12,15 +12,28 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use panel_ipc::{BackupListReport, CertificateListReport, FirewallReport, Response};
+use panel_core::Slug;
+use panel_ipc::{BackupListReport, CertificateListReport, FirewallReport, Response, UptimeState};
 use panel_system::notify::{Level, Notice, Plan};
 use panel_system::ProfileKind;
 
+use crate::uptime;
 use crate::DaemonState;
 
 /// How often the scan runs. Ten minutes finds a failed backup the same evening
 /// and stays invisible otherwise.
 pub const ALERT_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// How often the releases are hashed and compared with their manifests.
+///
+/// Hashing is the most expensive check here (up to 20 000 files and 512 MiB per
+/// site), so it runs far less often than the ten-minute scan. A change that
+/// matters — a new file, an edited page — is still noticed the same day.
+pub const INTEGRITY_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Delay before the first integrity pass: a deploy right after a restart must
+/// not be hashed twice in the first minute.
+const INTEGRITY_FIRST_DELAY: Duration = Duration::from_secs(5 * 60);
 
 /// Delay before the first scan: the daemon must answer IPC requests first, and
 /// `ufw status` on a cold host can take a second.
@@ -53,6 +66,8 @@ pub fn spawn(state: Arc<DaemonState>) {
         return;
     }
 
+    let integrity_state = Arc::clone(&state);
+
     tokio::spawn(async move {
         tokio::time::sleep(FIRST_SCAN_DELAY).await;
 
@@ -65,6 +80,22 @@ pub fn spawn(state: Arc<DaemonState>) {
                 Err(err) => tracing::error!(error = %err, "notification task panicked"),
             }
             tokio::time::sleep(ALERT_INTERVAL).await;
+        }
+    });
+
+    // The releases are hashed in their own loop: see `INTEGRITY_INTERVAL`.
+    tokio::spawn(async move {
+        tokio::time::sleep(INTEGRITY_FIRST_DELAY).await;
+
+        loop {
+            let state = Arc::clone(&integrity_state);
+            match tokio::task::spawn_blocking(move || integrity_pass(&state)).await {
+                Ok(Ok(0)) => {}
+                Ok(Ok(count)) => tracing::info!(count, "releases deviate from their manifests"),
+                Ok(Err(err)) => tracing::warn!(error = %err, "integrity scan failed"),
+                Err(err) => tracing::error!(error = %err, "integrity task panicked"),
+            }
+            tokio::time::sleep(INTEGRITY_INTERVAL).await;
         }
     });
 }
@@ -191,6 +222,63 @@ fn notices(state: &DaemonState) -> Vec<Notice> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     notices.extend(events.values().cloned());
+    drop(events);
+
+    // The probe cache: a site that stopped answering and a unit in `failed`.
+    // Read, never triggered here — the sampler in [`crate::uptime`] owns both.
+    let health = state
+        .health
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    notices.extend(health_notices(&health, unix_now()));
+
+    notices
+}
+
+/// Sites that stopped answering and units in `failed`.
+///
+/// One topic per site (`site-down:<slug>`) and per unit
+/// (`unit-failed:<unit>`), so a recovery clears exactly one message while every
+/// other condition keeps its own state. Pure over the cache — the probe itself
+/// runs once a minute, this only reads the verdict.
+fn health_notices(health: &uptime::Health, now: i64) -> Vec<Notice> {
+    let mut notices = Vec::new();
+
+    for site in &health.sites {
+        if site.state() != UptimeState::Down {
+            continue;
+        }
+        let seen = match site.last_ok {
+            Some(at) => format!("letzte Antwort vor {} Minuten", now.saturating_sub(at) / 60),
+            None => "noch nie geantwortet".to_string(),
+        };
+        notices.push(Notice::new(
+            Level::Critical,
+            format!("site-down:{}", site.slug),
+            format!(
+                "`{}` ({}) antwortet seit {} Messungen in Folge nicht — {seen}.",
+                site.slug, site.domain, site.failures
+            ),
+        ));
+    }
+
+    for unit in health.units.iter().filter(|unit| unit.failed) {
+        // The panel's own units and the database break the sites; a failed
+        // `docker` or `fail2ban` is worth knowing but not an outage.
+        let level = if unit.critical {
+            Level::Critical
+        } else {
+            Level::Warning
+        };
+        notices.push(Notice::new(
+            level,
+            format!("unit-failed:{}", unit.unit),
+            format!(
+                "`{}` ({}) ist im Zustand `failed`. `systemctl status {}` nennt den Grund.",
+                unit.unit, unit.description, unit.unit
+            ),
+        ));
+    }
 
     notices
 }
@@ -326,9 +414,85 @@ fn firewall_notice(report: &FirewallReport) -> Option<Notice> {
     })
 }
 
+/// One integrity pass over every site that has a manifest.
+///
+/// Returns the number of deviating releases. Sites without a manifest directory
+/// are skipped: nothing was ever recorded, so nothing can deviate — that state
+/// is a hint on the site's page, not an alarm.
+fn integrity_pass(state: &DaemonState) -> panel_system::Result<usize> {
+    let mut deviating = 0;
+
+    for slug in sites_with_manifest(&state.layout) {
+        let topic = format!("integrity:{slug}");
+        match panel_system::integrity::compare(&state.layout, &slug) {
+            Ok(report) => match integrity_notice(&slug, &report) {
+                Some(notice) => {
+                    deviating += 1;
+                    record_event(state, notice);
+                }
+                // Clean, or nothing to compare (no release yet): the condition
+                // is gone, so the next scan sends the "erledigt" message.
+                None => clear_event(state, &topic),
+            },
+            // A hash that could not be computed is not evidence of a change.
+            Err(err) => {
+                tracing::debug!(slug = %slug, error = %err, "integrity comparison skipped");
+                clear_event(state, &topic);
+            }
+        }
+    }
+
+    Ok(deviating)
+}
+
+/// Sites below `<www>` that have a `manifests/` directory, sorted by slug.
+///
+/// Deliberately cheaper than [`crate::scan::scan`]: this runs in the background
+/// and needs no vhost, no certificate and no release count.
+fn sites_with_manifest(layout: &panel_system::Layout) -> Vec<Slug> {
+    let Ok(entries) = std::fs::read_dir(&layout.www) else {
+        return Vec::new();
+    };
+
+    let mut slugs: Vec<Slug> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let slug = Slug::parse(name.to_str()?).ok()?;
+            layout.manifests(&slug).is_dir().then_some(slug)
+        })
+        .collect();
+    slugs.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    slugs
+}
+
+/// `integrity:<slug>` when a manifest exists and the release deviates.
+///
+/// Pure over the report, so the thresholds are testable without a site.
+fn integrity_notice(slug: &Slug, report: &panel_system::integrity::Report) -> Option<Notice> {
+    if !report.deviates() {
+        return None;
+    }
+
+    Some(Notice::new(
+        Level::Warning,
+        format!("integrity:{slug}"),
+        format!(
+            "Release `{}` von `{slug}` weicht vom Manifest ab: {} neu, {} geändert, {} fehlt. \
+             `/sites/{slug}/integrity` zeigt die Dateien; „Manifest neu aufnehmen“ macht den \
+             aktuellen Stand zur neuen Referenz.",
+            report.release, report.added_count, report.modified_count, report.missing_count
+        ),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
-    use panel_ipc::{BackupEntry, BackupKind, CertState, CertificateReport};
+    use panel_ipc::{
+        BackupEntry, BackupKind, CertState, CertificateReport, SiteUptime, UnitHealth,
+    };
+
+    use crate::uptime::Health;
 
     use super::*;
 
@@ -477,5 +641,176 @@ mod tests {
         assert!(firewall_notice(&firewall(true, true)).is_none());
         // Without ufw there is nothing to report: every sandbox looks like this.
         assert!(firewall_notice(&firewall(false, false)).is_none());
+    }
+
+    /// A site with a failure streak and three units, one of them healthy.
+    fn health_report() -> Health {
+        Health {
+            checked_at: Some(NOW),
+            sites: vec![
+                SiteUptime {
+                    slug: "demo".into(),
+                    domain: "demo.example.com".into(),
+                    failures: 3,
+                    last_ok: Some(NOW - 600),
+                    last_ms: Some(20),
+                    checked_at: Some(NOW),
+                },
+                // Never answered, but also never failed three times.
+                SiteUptime {
+                    slug: "leer".into(),
+                    domain: String::new(),
+                    failures: 0,
+                    last_ok: None,
+                    last_ms: None,
+                    checked_at: None,
+                },
+            ],
+            units: vec![
+                UnitHealth {
+                    unit: "nginx.service".into(),
+                    description: "A high performance web server".into(),
+                    failed: true,
+                    critical: true,
+                },
+                UnitHealth {
+                    unit: "docker.service".into(),
+                    description: "Docker Application Container Engine".into(),
+                    failed: true,
+                    critical: false,
+                },
+                UnitHealth {
+                    unit: "cron.service".into(),
+                    description: "Regular background program processing daemon".into(),
+                    failed: false,
+                    critical: false,
+                },
+            ],
+            cursor: 0,
+        }
+    }
+
+    #[test]
+    fn a_dead_site_and_a_failed_unit_become_one_topic_each() {
+        let notices = health_notices(&health_report(), NOW);
+        let topics: Vec<&str> = notices.iter().map(|notice| notice.topic.as_str()).collect();
+        assert_eq!(
+            topics,
+            vec![
+                "site-down:demo",
+                "unit-failed:nginx.service",
+                "unit-failed:docker.service"
+            ]
+        );
+
+        // A site is an outage, a missing optional unit is not.
+        assert_eq!(notices[0].level, Level::Critical);
+        assert_eq!(notices[1].level, Level::Critical);
+        assert_eq!(notices[2].level, Level::Warning);
+
+        assert!(
+            notices[0].text.contains("seit 3 Messungen"),
+            "{}",
+            notices[0].text
+        );
+        assert!(
+            notices[0].text.contains("vor 10 Minuten"),
+            "{}",
+            notices[0].text
+        );
+    }
+
+    #[test]
+    fn a_site_that_never_answered_is_reported_without_a_timestamp() {
+        let mut health = health_report();
+        health.sites.retain(|site| site.slug == "leer");
+        health.sites[0].failures = 3;
+        health.units.clear();
+
+        let notices = health_notices(&health, NOW);
+        assert_eq!(notices.len(), 1);
+        assert!(
+            notices[0].text.contains("noch nie geantwortet"),
+            "{}",
+            notices[0].text
+        );
+    }
+
+    #[test]
+    fn a_healthy_host_raises_nothing() {
+        let mut health = health_report();
+        health.sites.clear();
+        health.units.retain(|unit| !unit.failed);
+        assert!(health_notices(&health, NOW).is_empty());
+    }
+
+    fn integrity(slug: &str) -> Slug {
+        Slug::parse(slug).unwrap()
+    }
+
+    #[test]
+    fn a_deviation_is_one_alarm_per_site_and_a_clean_release_is_none() {
+        let slug = integrity("demo");
+        let mut report = panel_system::integrity::Report {
+            release: "0000000001-000000000".into(),
+            available: true,
+            ..Default::default()
+        };
+        assert!(integrity_notice(&slug, &report).is_none());
+
+        report.added = vec!["upload/shell.php".into(), "neu.txt".into()];
+        report.added_count = 2;
+        report.modified_count = 1;
+        report.missing_count = 3;
+
+        let notice = integrity_notice(&slug, &report).expect("a notice");
+        assert_eq!(notice.topic, "integrity:demo");
+        assert_eq!(notice.level, Level::Warning);
+        assert!(
+            notice.text.contains("2 neu, 1 geändert, 3 fehlt"),
+            "{}",
+            notice.text
+        );
+        assert!(
+            notice.text.contains("/sites/demo/integrity"),
+            "{}",
+            notice.text
+        );
+
+        // A site without a manifest is a hint on its page, never an alarm: the
+        // difference is "not recorded yet", not "changed".
+        let missing = panel_system::integrity::Report {
+            release: "0000000001-000000000".into(),
+            available: false,
+            reason: Some("kein Manifest".into()),
+            ..Default::default()
+        };
+        assert!(integrity_notice(&slug, &missing).is_none());
+
+        // Another site gets its own topic, so one recovery clears one message.
+        assert_eq!(
+            integrity_notice(&integrity("shop"), &report).unwrap().topic,
+            "integrity:shop"
+        );
+    }
+
+    #[test]
+    fn only_sites_with_a_manifest_directory_are_scanned() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = panel_system::Layout::new(dir.path().to_path_buf(), ProfileKind::Dev);
+        layout.ensure_dirs().unwrap();
+
+        for slug in ["mit", "ohne"] {
+            let slug = integrity(slug);
+            std::fs::create_dir_all(layout.releases(&slug)).unwrap();
+            std::fs::create_dir_all(layout.site_root(&slug)).unwrap();
+        }
+        std::fs::create_dir_all(layout.manifests(&integrity("mit"))).unwrap();
+
+        let slugs: Vec<String> = sites_with_manifest(&layout)
+            .into_iter()
+            .map(|slug| slug.to_string())
+            .collect();
+        assert_eq!(slugs, vec!["mit"]);
     }
 }

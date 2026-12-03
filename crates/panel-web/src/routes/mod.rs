@@ -9,18 +9,41 @@ pub mod audit;
 pub mod backups;
 pub mod certificates;
 pub mod cron;
+pub mod daemonconf;
 pub mod databases;
+pub mod dbinfo;
 pub mod deploy;
+pub mod docker;
+pub mod fail2ban;
+pub mod files;
 pub mod firewall;
 pub mod git;
+pub mod integrity;
+pub mod logs;
+pub mod monitoring;
+pub mod notifications;
+pub mod php;
+pub mod project;
+pub mod protect;
+pub mod registries;
+pub mod remote;
+pub mod security;
+pub mod services;
+pub mod settings;
+pub mod sftp;
 pub mod sites;
+pub mod ssh;
 pub mod status;
+pub mod system;
+pub mod tokens;
+pub mod update;
 pub mod users;
+pub mod wordpress;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -56,10 +79,21 @@ async fn guard_with(
     csrf: &str,
     need: Need,
 ) -> Result<Guard, Box<Response>> {
+    let bearer = headers.contains_key(axum::http::header::AUTHORIZATION);
     let Some(session) = state::session(state, headers).await else {
+        // A machine client gets a status code it can act on, not a redirect to
+        // an HTML login page it cannot follow.
+        if bearer {
+            return Err(Box::new(crate::http::plain(
+                StatusCode::UNAUTHORIZED,
+                "Token unbekannt, abgelaufen oder widerrufen.\n",
+            )));
+        }
         return Err(Box::new(redirect("/login")));
     };
-    if !auth::const_eq(&session.csrf(state), csrf) {
+    // A bearer token is an explicit credential: it cannot be sent by a foreign
+    // page, so there is no cross-site request to protect against.
+    if !session.csrf_exempt() && !auth::const_eq(&session.csrf(state), csrf) {
         return Err(Box::new(csrf_failure()));
     }
     let allowed = match need {
@@ -161,13 +195,43 @@ pub(crate) fn daemon_down(
     )
 }
 
+/// Admin accounts as the hardening check needs them.
+///
+/// Only the two facts the audit compares leave the database: the name and
+/// whether the second factor is confirmed. A read error is logged and yields an
+/// empty list — the audit then reports that check as unanswered instead of
+/// failing the page.
+pub(crate) async fn security_admins(state: &AppState) -> Vec<panel_ipc::SecurityAdmin> {
+    match state.db.admin_accounts().await {
+        Ok(accounts) => accounts
+            .into_iter()
+            .map(|account| panel_ipc::SecurityAdmin {
+                username: account.username,
+                two_factor: account.two_factor,
+            })
+            .collect(),
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot read the admin accounts for the audit");
+            Vec::new()
+        }
+    }
+}
+
 /// All routes of the panel. `with_state` lives here, so handlers only see
 /// `State<Arc<AppState>>`.
 pub fn router(state: Arc<AppState>) -> Router {
+    let gate = Arc::clone(&state);
     Router::new()
         .route("/", get(status::index))
         .route("/healthz", get(status::healthz))
         .route("/api/diagnose", get(status::api_diagnose))
+        // Read-only history of the host metrics; open to every session.
+        .route("/monitoring", get(monitoring::page))
+        // Read-only hardening check; the daemon measures, this page renders.
+        .route("/security", get(security::page))
+        // Host SSH settings: read for everybody, write behind the CSRF/role
+        // guard inside the handler.
+        .route("/security/ssh", get(ssh::page).post(ssh::save))
         // A test message leaves the host; the handler is admin-only.
         .route("/notify/test", post(status::notify_test))
         .route(
@@ -186,6 +250,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/account", get(account::account_page))
         .route("/account/password", post(account::change_password))
         .route("/account/sessions/revoke", post(account::revoke_sessions))
+        .route(
+            // API tokens for machine callers; the list is per account, the
+            // admin view adds the tokens of the other accounts.
+            "/account/tokens",
+            get(tokens::page),
+        )
+        .route("/account/tokens/create", post(tokens::create))
+        .route("/account/tokens/revoke", post(tokens::revoke))
         // Second factor: setup and confirmation are separate posts, because the
         // secret only becomes a credential after one valid code.
         .route("/account/2fa", get(account::two_factor_page))
@@ -208,6 +280,18 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(sites::logs),
         )
         .route(
+            // Read-only: requests per day, error ratio and top URLs, counted by
+            // the daemon from the access log. `?days=` picks the window.
+            "/sites/{slug}/stats",
+            get(sites::stats),
+        )
+        .route(
+            // Read-only: the stored day-by-day history (up to 90 days), which
+            // survives a log rotation. `?days=` picks 7, 30 or 90.
+            "/sites/{slug}/stats/history",
+            get(sites::stats_history),
+        )
+        .route(
             // Read-only: validity, issuer and SANs of the site's certificate.
             "/sites/{slug}/certificate",
             get(sites::certificate),
@@ -228,11 +312,107 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/sites/{slug}/cron/remove", post(cron::remove))
         .route(
+            // The host-wide job file. Admin-only: these jobs run as root, and
+            // the page is part of the "System" group for the same reason.
+            "/cron",
+            get(cron::system_page),
+        )
+        .route("/cron/save", post(cron::system_save))
+        .route("/cron/remove", post(cron::system_remove))
+        .route(
+            // The panel's own knobs (`panel.toml`). Admin-only, because the
+            // address filter and the session lifetime decide who gets in.
+            "/settings",
+            get(settings::page),
+        )
+        .route("/settings/save", post(settings::save))
+        .route(
+            // Channels and per-event subscriptions. Admin-only: the page shows
+            // and edits outbound credentials.
+            "/notifications",
+            get(notifications::page),
+        )
+        .route("/notifications/save", post(notifications::save))
+        .route(
+            // Read-only browser of the active release. Admin and operator only:
+            // a release can contain `.env`, keys and dumps.
+            "/sites/{slug}/files",
+            get(files::page),
+        )
+        .route(
+            // Beginning of one file; binary content comes back as base64.
+            "/sites/{slug}/files/preview",
+            get(files::preview),
+        )
+        .route(
+            // The whole file, assembled from `SiteFileChunk` answers.
+            "/sites/{slug}/files/download",
+            get(files::download_file),
+        )
+        // Writing: admin and operator only, every action audited. The daemon
+        // checks the same jail as the read paths, so a crafted form cannot
+        // reach outside the active release.
+        .route("/sites/{slug}/files/new", post(files::create_entry))
+        .route("/sites/{slug}/files/save", post(files::save_file))
+        .route("/sites/{slug}/files/rename", post(files::rename_entry))
+        .route("/sites/{slug}/files/delete", post(files::delete_entry))
+        .route("/sites/{slug}/files/mode", post(files::chmod_entry))
+        .route(
+            // The only request body besides a deploy that may exceed axum's
+            // 2 MiB default, so the limit is raised per route.
+            "/sites/{slug}/files/upload",
+            post(files::upload).layer(DefaultBodyLimit::max(deploy::MAX_BODY_BYTES)),
+        )
+        .route(
+            // The PHP pool: reading is open to every session, writing is not.
+            "/sites/{slug}/php",
+            get(php::page).post(php::save),
+        )
+        .route(
+            // The application project: unit, start command, environment, port.
+            // Saving re-applies the vhost as a reverse proxy to that port.
+            "/sites/{slug}/project",
+            get(project::page).post(project::save),
+        )
+        .route("/sites/{slug}/project/remove", post(project::remove))
+        .route("/sites/{slug}/project/action", post(project::act))
+        .route(
+            // Read-only: version, plugins, themes, updates and the core
+            // checksum. Every account may look; nothing here changes the host.
+            "/sites/{slug}/wordpress",
+            get(wordpress::page),
+        )
+        .route(
+            // SFTP accounts: reading is open, the three mutations are not.
+            "/sites/{slug}/sftp",
+            get(sftp::page).post(sftp::add),
+        )
+        .route("/sites/{slug}/sftp/key", post(sftp::key))
+        .route("/sites/{slug}/sftp/remove", post(sftp::remove))
+        .route(
+            // Directory protection. Every mutation returns the full state, so a
+            // failed reload cannot leave the page showing a wrong switch.
+            "/sites/{slug}/protect",
+            get(protect::page),
+        )
+        .route("/sites/{slug}/protect/enable", post(protect::enable))
+        .route("/sites/{slug}/protect/disable", post(protect::disable))
+        .route("/sites/{slug}/protect/user", post(protect::add_user))
+        .route("/sites/{slug}/protect/remove", post(protect::remove_user))
+        .route(
             // Read-only overview of every certificate the daemon knows about.
             "/certificates",
             get(certificates::page),
         )
         .route("/backups", get(backups::page))
+        .route(
+            // A second host for the copies: `rclone` target, retention and a
+            // download that lands in the local directory.
+            "/backups/remote",
+            get(remote::page),
+        )
+        .route("/backups/remote/action", post(remote::act))
+        .route("/backups/remote/file", post(remote::file))
         .route(
             // Read-only for every account; adding, deleting and switching a
             // rule is admin-only because a wrong rule cuts the SSH connection.
@@ -242,7 +422,112 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/firewall/add", post(firewall::add))
         .route("/firewall/remove", post(firewall::remove))
         .route("/firewall/toggle", post(firewall::toggle))
+        .route(
+            // Read-only for every account; banning, lifting a ban and switching
+            // a jail are admin-only and decided inside the handlers.
+            "/fail2ban",
+            get(fail2ban::page),
+        )
+        .route("/fail2ban/ban", post(fail2ban::ban))
+        .route("/fail2ban/unban", post(fail2ban::unban))
+        .route("/fail2ban/toggle", post(fail2ban::toggle))
+        .route(
+            // Read-only list of systemd units. Acting is admin-only: a stopped
+            // nginx takes every site down at once.
+            "/services",
+            get(services::page),
+        )
+        .route("/services/action", post(services::act))
+        .route(
+            // Read-only for every account: process table, filesystems and the
+            // diagnosis form. `?target=`/`?port=` runs one probe.
+            "/system",
+            get(system::page),
+        )
+        // A signal is admin-only and audited: a wrong PID ends a service.
+        .route("/system/kill", post(system::kill))
+        .route(
+            // Containers: reading for every account, acting for writers and
+            // only behind `docker_allowed_prefixes`. `?id=` shows one log.
+            "/docker",
+            get(docker::page),
+        )
+        .route("/docker/action", post(docker::act))
+        .route("/docker/create", post(docker::create))
+        .route("/docker/remove", post(docker::remove))
+        // Images are host-wide: pull and `rmi` are admin-only and audited.
+        .route("/docker/image/pull", post(docker::image_pull))
+        .route("/docker/image/remove", post(docker::image_remove))
+        // Compose stacks come from `docker_stacks`; the file they need is
+        // generated by the daemon, never sent by the page.
+        .route("/docker/stack/action", post(docker::stack_act))
+        // Private registries: docker keeps the credentials in its own
+        // `config.json`, the panel stores nothing.
+        .route("/docker/registries", get(registries::page))
+        .route("/docker/registries/login", post(registries::login))
+        .route("/docker/registries/logout", post(registries::logout))
+        // `daemon.json` is host-wide: the save restarts the daemon and rolls
+        // the file back when it does not come up again.
+        .route("/docker/daemon", get(daemonconf::page))
+        .route("/docker/daemon/save", post(daemonconf::save))
+        .route(
+            // Versions from apt; starting an upgrade is admin-only and runs in
+            // its own systemd unit, so a panel update cannot kill the request.
+            "/update",
+            get(update::page),
+        )
+        .route("/update/start", post(update::start))
+        .route(
+            // `apt-get update` in its own unit: it installs nothing and makes
+            // the "Verfügbar" column fresh again.
+            "/update/refresh",
+            post(update::refresh),
+        )
+        .route(
+            // Read-only host logs; the source id and the line count are checked
+            // by the daemon again, so a hand-written URL cannot read anything
+            // the daemon does not offer.
+            "/logs",
+            get(logs::page),
+        )
         .route("/databases", get(databases::page))
+        .route(
+            // The server's slow-query log. Static, so it wins against
+            // `/databases/{slug}`; a site can no longer shadow this page
+            // because `slow` is a reserved slug in panel-core.
+            "/databases/slow",
+            get(databases::slow_page).post(databases::slow_save),
+        )
+        .route(
+            // Tables, sizes and the server's connections; the dump is a
+            // separate route because it is a download and is audited.
+            "/databases/{slug}",
+            get(dbinfo::page),
+        )
+        .route("/databases/{slug}/dump", get(dbinfo::dump))
+        .route(
+            // What the account may do on its database; saving revokes and
+            // grants in one run, scoped to that database.
+            "/databases/{slug}/grants",
+            get(dbinfo::grants_page).post(dbinfo::grants_save),
+        )
+        .route(
+            // Two steps, because a kill cannot be undone: the page shows the
+            // statement and its age, and only its form sends the request.
+            "/databases/{slug}/kill",
+            get(dbinfo::kill_page).post(dbinfo::kill),
+        )
+        .route(
+            // Read-only SQL console: one SELECT/SHOW/DESCRIBE per request, no
+            // comment, no `;`, 200 rows, ten seconds.
+            "/databases/{slug}/sql",
+            get(dbinfo::sql_page).post(dbinfo::sql_run),
+        )
+        .route(
+            // Import a `mysqldump` script; streamed and capped like a deploy.
+            "/databases/{slug}/restore",
+            post(dbinfo::restore).layer(DefaultBodyLimit::max(deploy::MAX_BODY_BYTES)),
+        )
         .route("/databases/create", post(databases::create))
         .route("/databases/rotate", post(databases::rotate))
         // Two steps: the drop itself is a POST behind a confirmation page.
@@ -272,6 +557,12 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(deploy::page)
                 .post(deploy::upload)
                 .layer(DefaultBodyLimit::max(deploy::MAX_BODY_BYTES)),
+        )
+        .route(
+            // Detecting changes is read-only; accepting a new baseline is a
+            // POST and admin only (the handler guards it).
+            "/sites/{slug}/integrity",
+            get(integrity::page).post(integrity::accept),
         )
         .route(
             "/sites/{slug}/delete",
@@ -328,7 +619,54 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(users::delete_confirm).post(users::destroy),
         )
         .with_state(state)
+        // Outermost layer: the address filter must run before a handler can
+        // touch the database, the daemon or a form.
+        .layer(axum::middleware::from_fn_with_state(gate, network_gate))
         .fallback(fallback)
+}
+
+/// Refuse every request whose client address is outside `allowed_networks`.
+///
+/// A middleware rather than a check inside `guard_*`, because the login page
+/// and every read-only page are reachable without a session. `/healthz` stays
+/// open: a proxy on the same host probes it from loopback, which is exactly the
+/// address an external filter excludes — a health check that reports the panel
+/// as down because of the panel's own filter would be a trap.
+async fn network_gate(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if request.uri().path() == "/healthz" {
+        return next.run(request).await;
+    }
+
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .cloned();
+    let ip = state::client_ip(&state, request.headers(), peer.map(Extension).as_ref());
+    let parsed = ip.addr.parse::<std::net::IpAddr>().ok();
+    let allowed = state
+        .policy
+        .read()
+        .map(|policy| policy.allows(parsed))
+        .unwrap_or(true);
+    if !allowed {
+        return html(
+            StatusCode::FORBIDDEN,
+            view::notice(
+                "Nicht erlaubt",
+                "Adresse nicht erlaubt",
+                "Diese Adresse ist nicht im Adressfilter der Einstellungen. \
+                 Ein Administrator muss sie unter /settings freigeben.",
+                "/",
+                "Zum Dashboard",
+            ),
+        );
+    }
+
+    next.run(request).await
 }
 
 /// Axum only accepts async handlers, so the shared 404 builder gets a shim.

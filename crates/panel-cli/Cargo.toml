@@ -22,6 +22,9 @@ anyhow = { workspace = true }
 argon2 = "0.5"
 clap = { workspace = true }
 getrandom = "0.2"
+# SIGPIPE back to SIG_DFL: without it every `panelctl … | head`/`| grep -q`
+# turns into a panic instead of a normal exit (see `restore_sigpipe`).
+libc = "0.2"
 panel-core = { workspace = true }
 panel-ipc = { workspace = true }
 panel-system = { workspace = true }

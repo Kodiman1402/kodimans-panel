@@ -33,6 +33,7 @@ wait_secs=600
 keep=0
 run_smoke=1
 run_verify=1
+run_drill=1
 pve=""
 vmid=""
 snapshot=1
@@ -62,6 +63,7 @@ usage: push-and-test.sh --host user@ip [options]
   --no-snapshot      never take a snapshot, even with --pve/--vmid
   --skip-smoke       install and start only
   --skip-verify      skip verify-vm.sh after the smoke test
+  --skip-drill       skip uptime-drill.sh (it kills nginx.service on purpose)
   --keep             leave the copied files in the guest's /tmp
   -h, --help         this text
 EOF
@@ -80,6 +82,7 @@ while [ $# -gt 0 ]; do
     --no-snapshot) snapshot=0; shift ;;
     --skip-smoke) run_smoke=0; shift ;;
     --skip-verify) run_verify=0; shift ;;
+    --skip-drill) run_drill=0; shift ;;
     --keep) keep=1; shift ;;
     -h | --help) usage; exit 0 ;;
     *) die "unknown argument: $1 (see --help)" ;;
@@ -112,6 +115,13 @@ fi
 # SC2029 ("expands on the client side") is intended here.
 # shellcheck disable=SC2029
 on_vm() { ssh "${ssh_opts[@]}" "$target" "$@"; }
+# A second variant that forces a pty on the guest. Its stdio is line buffered,
+# so every line reaches the caller while the step is still running — a plain
+# pipe is block buffered, and that is why the log sat at 76 bytes on 3.12.2026
+# while the guest kept building. `sudo -n` goes with it: with a pty an
+# unconfigured sudo would sit there asking for a password instead of failing.
+# shellcheck disable=SC2029
+on_vm_tty() { ssh -tt "${ssh_opts[@]}" "$target" "$@"; }
 # shellcheck disable=SC2029
 on_pve() { ssh "${ssh_opts[@]}" "$pve" "$@"; }
 
@@ -154,7 +164,33 @@ newest_deb() {
   printf '%s' "$best"
 }
 
+# The guest build is the first time this code is compiled for Linux: a missing
+# `cfg(target_os = "linux")` guard, a typo in a systemd path or a crate that
+# only builds on Linux costs a full guest build (15+ minutes) before anyone sees
+# it. Check locally against a Linux target when one is installed; say so plainly
+# when it is not, instead of letting the macOS build look like proof.
+linux_preflight() {
+  local tgt=x86_64-unknown-linux-gnu installed
+  step "Linux pre-flight ($tgt)"
+  if ! command -v cargo >/dev/null 2>&1; then
+    warn "cargo is not installed here - the guest build is the first Linux compile"
+    return
+  fi
+  installed=$(rustup target list --installed 2>/dev/null || true)
+  if ! printf '%s\n' "$installed" | grep -qx "$tgt"; then
+    warn "$tgt is not installed here (rustup target add $tgt) - the guest build"
+    warn "is the first Linux compile, so Linux-only errors surface after 15 minutes"
+    return
+  fi
+  # check, not build: no linker for the target is needed and it is a minute
+  # instead of a quarter of an hour.
+  cargo check --workspace --all-targets --target "$tgt" \
+    || die "cargo check for $tgt failed - fix that before spending a guest build"
+  printf '  %s check passed\n' "$tgt"
+}
+
 pack_workspace() {
+  linux_preflight
   step "packing the workspace"
   payload="$root/target/vm-test/panel-src.tar.gz"
   install -d "$(dirname "$payload")"
@@ -232,6 +268,7 @@ scp -q "${ssh_opts[@]}" \
   "$payload" \
   "$root/packaging/proxmox/vm-bootstrap.sh" \
   "$root/packaging/proxmox/verify-vm.sh" \
+  "$root/packaging/proxmox/uptime-drill.sh" \
   "$target:/tmp/"
 
 # The smoke test looks for its archives next to itself (`fixtures/`), so the
@@ -242,7 +279,7 @@ on_vm "rm -rf /tmp/panel-smoke && mkdir -p /tmp/panel-smoke"
 scp -q "${ssh_opts[@]}" "$root/packaging/smoke-test.sh" "$target:/tmp/panel-smoke/"
 scp -q "${ssh_opts[@]}" -r "$root/packaging/fixtures" "$target:/tmp/panel-smoke/"
 
-cmd="sudo bash /tmp/vm-bootstrap.sh --mode $mode"
+cmd="sudo -n bash /tmp/vm-bootstrap.sh --mode $mode"
 cmd="$cmd${version:+ --version $version}"
 if [ "$mode" = deb ]; then
   cmd="$cmd --deb /tmp/$(basename "$deb")"
@@ -256,22 +293,55 @@ fi
 
 install -d "$root/dist"
 log="$root/dist/vm-test-$(date -u +%Y%m%dT%H%M%SZ).log"
+: >"$log"
+
+# Stream a remote command into the log line by line. The pty variant from above
+# does the work: without it a long step looks exactly like a dead one, because
+# the guest's stdout is block buffered and the caller sees nothing for minutes
+# (the 3.12.2026 run: 76 bytes while the whole job finished). The pty turns
+# newlines into CRLF, hence the tr; the exit code comes from PIPESTATUS.
+stream_guest() {
+  local out=$1
+  shift
+  on_vm_tty "$@" 2>&1 | tr -d '\r' | tee -a "$out"
+  return "${PIPESTATUS[0]}"
+}
+
+# When a step fails, the interesting part is often the guest's own log: stdout
+# only carries what the bootstrap printed, while systemd/apt/dpkg write their
+# diagnostics into the journal or into /var/log/kodimans-vm-test.log.
+guest_log() {
+  local lines=${1:-60}
+  warn "last $lines lines of /var/log/kodimans-vm-test.log in the guest:"
+  on_vm "sudo -n tail -n $lines /var/log/kodimans-vm-test.log" 2>&1 | sed 's/^/  | /' || true
+}
+
 step "installing and testing inside the VM"
 set +e
-on_vm "$cmd" 2>&1 | tee "$log"
-rc=${PIPESTATUS[0]}
+stream_guest "$log" "$cmd"
+rc=$?
 # A second ssh call, not `&&` behind the first: in a chained run the session
 # stayed open without delivering anything after the bootstrap (the 15-minute
 # build keeps the channel idle), and the report was lost. Two calls, two exit
 # codes, one log - and the report gets a channel of its own.
 if [ "$rc" -eq 0 ] && [ "$run_verify" -eq 1 ]; then
   step "checking the installed state"
-  on_vm "sudo bash /tmp/verify-vm.sh" 2>&1 | tee -a "$log"
-  rc=${PIPESTATUS[0]}
+  stream_guest "$log" "sudo -n bash /tmp/verify-vm.sh"
+  rc=$?
+fi
+if [ "$rc" -eq 0 ] && [ "$run_verify" -eq 1 ] && [ "$run_drill" -eq 1 ]; then
+  # Deliberately kills nginx.service and starts it again, so it runs last: no
+  # later step sees a host with the UI down. The drill proves the unit half of
+  # the uptime cache (SIGKILL -> `failed` -> `active`); the site half stays a
+  # manual `systemctl stop nginx` (see the WORKLOG).
+  step "uptime drill (kills nginx.service on purpose)"
+  stream_guest "$log" "sudo -n bash /tmp/uptime-drill.sh --unit nginx.service --yes"
+  rc=$?
 fi
 set -e
 
 if [ "$rc" -ne 0 ]; then
+  guest_log 60
   if [ "$snapshot_taken" -eq 1 ]; then
     warn "test failed; rolling VM $vmid back to '$snapname'"
     on_pve "qm stop $vmid --skiplock >/dev/null 2>&1 || true; qm rollback $vmid $snapname" >/dev/null \

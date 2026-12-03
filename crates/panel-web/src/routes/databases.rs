@@ -48,6 +48,11 @@ fn flash(query: &FlashQuery) -> Option<Flash<'static>> {
             ok: true,
             text: "Datenbank und Benutzer gelöscht.",
         }),
+        (Some("restored"), _) => Some(Flash {
+            ok: true,
+            text: "Dump eingespielt. Die vorherige Fassung wurde vorher als Sicherung \
+                   im Dump-Verzeichnis des Servers abgelegt.",
+        }),
         (_, Some("database")) => Some(Flash {
             ok: false,
             text: "MariaDB hat die Anfrage abgelehnt — Details im Journal \
@@ -390,6 +395,161 @@ pub async fn drop(
         }
         Err(DaemonError::Remote(error)) => {
             render(
+                &state,
+                &session,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                None,
+                Some(&error.message),
+            )
+            .await
+        }
+        Err(error) if error.is_unavailable() => super::daemon_down(&state, &session, &error),
+        Err(error) => internal_error(&anyhow::anyhow!(error.message())),
+    }
+}
+
+// ------------------------------------------------------------ slow queries --
+
+#[derive(Debug, Deserialize)]
+pub struct SlowForm {
+    pub csrf: String,
+    /// Seconds as typed; parsed here so a typo gets a German message instead of
+    /// an extractor rejection.
+    #[serde(default)]
+    pub long_query_time: String,
+    /// A ticked checkbox sends `1`; an unticked one sends nothing at all.
+    #[serde(default)]
+    pub enabled: Option<String>,
+}
+
+/// `/databases/slow`: the server's slow-query log.
+///
+/// This is the one database page without a site: a slow query is the server's,
+/// and the operator usually looks for the query that makes *everything* slow.
+pub async fn slow_page(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(query): Query<FlashQuery>,
+) -> Response {
+    let Some(session) = state::session(&state, &headers).await else {
+        return redirect("/login");
+    };
+    if !session.can_write() {
+        return forbidden();
+    }
+
+    let flash = match query.ok.as_deref() {
+        Some("saved") => Some(Flash {
+            ok: true,
+            text: "Gespeichert. Die Datei gilt ab dem nächsten Start, SET GLOBAL hat den Wert \
+                   sofort gesetzt.",
+        }),
+        _ => None,
+    };
+    render_slow(&state, &session, StatusCode::OK, flash, None).await
+}
+
+/// Read the report and render the page; every path out of the handlers ends
+/// here, so a refusal looks like the page it came from.
+async fn render_slow(
+    state: &AppState,
+    session: &state::Session,
+    status: StatusCode,
+    flash: Option<Flash<'_>>,
+    error: Option<&str>,
+) -> Response {
+    let (report, remote) = match state::call(state, &Request::DatabaseSlow).await {
+        Ok(IpcResponse::DatabaseSlow(report)) => (Some(report), None),
+        Ok(other) => {
+            tracing::warn!(?other, "unexpected DatabaseSlow response");
+            (None, None)
+        }
+        Err(DaemonError::Remote(error)) => (None, Some(error.message)),
+        Err(error) if error.is_unavailable() => return super::daemon_down(state, session, &error),
+        Err(error) => return internal_error(&anyhow::anyhow!(error.message())),
+    };
+
+    let message = error.map(str::to_string).or(remote);
+    let csrf = session.csrf(state);
+    let page = page_for(state, session, &csrf, "Langsame Abfragen", Nav::Databases);
+    html(
+        status,
+        view::database_slow(&page, report.as_ref(), flash.as_ref(), message.as_deref()),
+    )
+}
+
+/// `POST /databases/slow` — write the drop-in and switch the log live; audited.
+pub async fn slow_save(
+    State(state): State<SharedState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Form(form): Form<SlowForm>,
+) -> Response {
+    let (session, ip) = match guard_write(&state, &headers, peer.as_ref(), &form.csrf).await {
+        Ok(guard) => (guard.session, guard.ip),
+        Err(response) => return *response,
+    };
+
+    // A comma is what a German keyboard offers; `0.5` and `0,5` mean the same
+    // here. Everything else is a typo the operator should see.
+    let typed = form.long_query_time.trim().replace(',', ".");
+    let seconds = match typed.parse::<f64>() {
+        Ok(seconds) if seconds.is_finite() => seconds,
+        _ => {
+            return render_slow(
+                &state,
+                &session,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                None,
+                Some(&format!(
+                    "`{}` ist keine Zahl. Erwartet wird eine Zeit in Sekunden, zum Beispiel `0.5`.",
+                    form.long_query_time.trim()
+                )),
+            )
+            .await
+        }
+    };
+    // The range is checked in the daemon (one source of truth); an absurd value
+    // is passed on as `0`, which the daemon refuses with its own message.
+    let hundredths = if (0.0..=600.0).contains(&seconds) {
+        (seconds * 100.0).round() as u16
+    } else {
+        0
+    };
+    let enabled = form.enabled.is_some();
+
+    match state::call(
+        &state,
+        &Request::DatabaseSlowSave {
+            enabled,
+            long_query_time_hundredths: hundredths,
+        },
+    )
+    .await
+    {
+        Ok(IpcResponse::DatabaseSlow(report)) => {
+            audit(
+                &state,
+                &session.user.username,
+                "database_slow",
+                None,
+                Some(&format!(
+                    "slow-query-log {}, long_query_time {:.2} s, Log {}",
+                    if report.enabled { "an" } else { "aus" },
+                    f64::from(report.long_query_time_hundredths) / 100.0,
+                    report.log_file
+                )),
+                &ip,
+            )
+            .await;
+            redirect("/databases/slow?ok=saved")
+        }
+        Ok(other) => {
+            tracing::error!(?other, "unexpected DatabaseSlowSave response");
+            internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
+        }
+        Err(DaemonError::Remote(error)) => {
+            render_slow(
                 &state,
                 &session,
                 StatusCode::UNPROCESSABLE_ENTITY,

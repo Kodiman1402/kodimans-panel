@@ -11,11 +11,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Form;
 use panel_core::{SiteKind, SiteSpec, Slug};
-use panel_ipc::{LogKind, Request, Response as IpcResponse, DEFAULT_LOG_LINES, MAX_LOG_LINES};
+use panel_ipc::{
+    LogKind, Request, Response as IpcResponse, DEFAULT_LOG_LINES, DEFAULT_SITE_HISTORY_DAYS,
+    DEFAULT_SITE_STATS_DAYS, MAX_LOG_LINES, SITE_HISTORY_WINDOWS, SITE_STATS_WINDOWS,
+};
 use serde::Deserialize;
 
+use crate::csv;
 use crate::db::{unix_now, NewSite};
-use crate::http::{forbidden, html, internal_error, not_found, redirect};
+use crate::http::{attachment, forbidden, html, internal_error, not_found, redirect};
 use crate::routes::{guard_write, page_for};
 use crate::siteform::SiteDraft;
 use crate::state::{self, AppState, DaemonError, SharedState};
@@ -44,6 +48,40 @@ pub struct SiteForm {
     pub tls: String,
     #[serde(default)]
     pub php: String,
+    /// Unchecked boxes arrive as nothing at all.
+    #[serde(default)]
+    pub websocket: Option<String>,
+    #[serde(default)]
+    pub assets_cache: Option<String>,
+    #[serde(default)]
+    pub max_body_mb: String,
+    #[serde(default)]
+    pub timeout_secs: String,
+    /// Empty keeps the site served; otherwise every request is redirected.
+    #[serde(default)]
+    pub redirect_to: String,
+    /// Unchecked boxes arrive as nothing at all; `None` therefore means 302.
+    #[serde(default)]
+    pub redirect_permanent: Option<String>,
+    #[serde(default)]
+    pub hotlink: Option<String>,
+    /// Empty means no rate limit; otherwise requests per second per client.
+    #[serde(default)]
+    pub rate_rps: String,
+    #[serde(default)]
+    pub rate_burst: String,
+    #[serde(default)]
+    pub rate_conns: String,
+    /// Path rules of a reverse proxy, one per line.
+    #[serde(default)]
+    pub proxy_routes: String,
+    /// Protection switches; unchecked boxes arrive as nothing at all.
+    #[serde(default)]
+    pub protection_methods: Option<String>,
+    #[serde(default)]
+    pub protection_paths: Option<String>,
+    #[serde(default)]
+    pub protection_scanners: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,6 +119,18 @@ impl ImportForm {
 pub struct LogsQuery {
     pub which: Option<String>,
     pub lines: Option<u32>,
+}
+
+/// `?days=1|7|30` of the statistics page.
+#[derive(Debug, Default, Deserialize)]
+pub struct StatsQuery {
+    /// Raw value, parsed here on purpose: as `Option<u32>` serde would answer
+    /// `days=abc` with a 400, and a typo in a hand-written URL should land on
+    /// the default window instead of an error page.
+    pub days: Option<String>,
+    /// `format=csv` downloads the day table; anything else renders the page.
+    /// Only that one value is honoured, so a typo cannot produce a half export.
+    pub format: Option<String>,
 }
 
 /// Redirect feedback. Only fixed strings are rendered, never query input.
@@ -192,6 +242,8 @@ pub async fn list(
         .await
         .ok()
         .map(|report| report.sites);
+    // Same for the probe cache; without it the column simply shows no value.
+    let uptime = state::uptime(&state).await.ok();
 
     let csrf = session.csrf(&state);
     let page = page_for(&state, &session, &csrf, "Sites", Nav::Sites);
@@ -201,6 +253,7 @@ pub async fn list(
             &page,
             &sites,
             active.as_deref(),
+            uptime.as_ref(),
             session.can_write(),
             flash(&query).as_ref(),
         ),
@@ -322,6 +375,10 @@ pub async fn import(
             docroot: &docroot,
             last_error,
             domains: &hit.domains,
+            // Imported vhosts keep the defaults; the form can tune them.
+            vhost: Default::default(),
+            // A scanned directory has no path rules the panel could know.
+            routes: &[],
         };
         if let Err(err) = state.db.save_site(&record, unix_now()).await {
             return internal_error(&err);
@@ -390,6 +447,8 @@ fn new_site<'a>(
         docroot,
         last_error,
         domains,
+        vhost: spec.vhost.clone(),
+        routes: &spec.routes,
     }
 }
 
@@ -405,6 +464,20 @@ impl From<SiteForm> for SiteDraft {
             preset: form.preset,
             tls: form.tls,
             php: form.php,
+            websocket: form.websocket.is_some(),
+            assets_cache: form.assets_cache.is_some(),
+            max_body_mb: form.max_body_mb,
+            timeout_secs: form.timeout_secs,
+            redirect_to: form.redirect_to,
+            redirect_permanent: form.redirect_permanent.is_some(),
+            hotlink: form.hotlink.is_some(),
+            rate_rps: form.rate_rps,
+            rate_burst: form.rate_burst,
+            rate_conns: form.rate_conns,
+            proxy_routes: form.proxy_routes,
+            protection_methods: form.protection_methods.is_some(),
+            protection_paths: form.protection_paths.is_some(),
+            protection_scanners: form.protection_scanners.is_some(),
         }
     }
 }
@@ -649,6 +722,138 @@ pub async fn logs(
         Err(DaemonError::Remote(error)) => html(
             StatusCode::OK,
             view::site_logs_failed(&page, &site, which, lines, &error.message),
+        ),
+        Err(error) if error.is_unavailable() => super::daemon_down(&state, &session, &error),
+        Err(error) => internal_error(&anyhow::anyhow!(error.message())),
+    }
+}
+
+/// Read-only access-log statistics of one site.
+///
+/// Counting happens in the daemon for the same reason as reading the log: the
+/// file belongs to nginx. The day window arrives as `?days=`, is matched against
+/// the three the page offers and otherwise falls back to 30 — a hand-written
+/// `days=99999` must not turn a cheap query into a full-log scan.
+pub async fn stats(
+    State(state): State<SharedState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<StatsQuery>,
+) -> Response {
+    let Some(session) = state::session(&state, &headers).await else {
+        return redirect("/login");
+    };
+    let Ok(slug) = Slug::parse(&slug) else {
+        return not_found();
+    };
+
+    let site = match state.db.site_by_slug(slug.as_str()).await {
+        Ok(Some(site)) => site,
+        Ok(None) => return not_found(),
+        Err(err) => return internal_error(&err),
+    };
+
+    let days = match query
+        .days
+        .as_deref()
+        .and_then(|raw| raw.parse::<u32>().ok())
+    {
+        Some(days) if SITE_STATS_WINDOWS.contains(&days) => days,
+        _ => DEFAULT_SITE_STATS_DAYS,
+    };
+
+    let csrf = session.csrf(&state);
+    let page = page_for(&state, &session, &csrf, "Statistik", Nav::Sites);
+
+    let request = Request::SiteStats {
+        slug: slug.as_str().to_string(),
+        days,
+    };
+
+    match state::call(&state, &request).await {
+        Ok(IpcResponse::SiteStats(report)) => {
+            // The export carries exactly the numbers the page shows for the same
+            // window, so nothing can drift between reading and downloading.
+            if query.format.as_deref() == Some("csv") {
+                let filename =
+                    format!("{}-statistik-{}tage.csv", slug.as_str(), report.window_days);
+                return attachment(csv::stats(&report), "text/csv; charset=utf-8", &filename);
+            }
+            html(StatusCode::OK, view::site_stats(&page, &site, &report))
+        }
+        Ok(other) => {
+            tracing::error!(?other, "unexpected SiteStats response");
+            internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
+        }
+        Err(DaemonError::Remote(error)) => html(
+            StatusCode::OK,
+            view::site_stats_failed(&page, &site, &error.message),
+        ),
+        Err(error) if error.is_unavailable() => super::daemon_down(&state, &session, &error),
+        Err(error) => internal_error(&anyhow::anyhow!(error.message())),
+    }
+}
+
+/// Stored day-by-day history of one site.
+///
+/// The statistics page counts the live log; this page reads what the daemon
+/// keeps in `<root>/stats/<slug>.log`, so it still answers after logrotate has
+/// emptied the file. `?days=` is matched against the three offered windows;
+/// `format=csv` downloads exactly the rows the page shows.
+pub async fn stats_history(
+    State(state): State<SharedState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<StatsQuery>,
+) -> Response {
+    let Some(session) = state::session(&state, &headers).await else {
+        return redirect("/login");
+    };
+    let Ok(slug) = Slug::parse(&slug) else {
+        return not_found();
+    };
+
+    let site = match state.db.site_by_slug(slug.as_str()).await {
+        Ok(Some(site)) => site,
+        Ok(None) => return not_found(),
+        Err(err) => return internal_error(&err),
+    };
+
+    let days = match query
+        .days
+        .as_deref()
+        .and_then(|raw| raw.parse::<u32>().ok())
+    {
+        Some(days) if SITE_HISTORY_WINDOWS.contains(&days) => days,
+        _ => DEFAULT_SITE_HISTORY_DAYS,
+    };
+
+    let csrf = session.csrf(&state);
+    let page = page_for(&state, &session, &csrf, "Statistik", Nav::Sites);
+
+    let request = Request::SiteStatsHistory {
+        slug: slug.as_str().to_string(),
+        days,
+    };
+
+    match state::call(&state, &request).await {
+        Ok(IpcResponse::SiteStatsHistory(report)) => {
+            if query.format.as_deref() == Some("csv") {
+                let filename = format!("{}-verlauf-{}tage.csv", slug.as_str(), report.window_days);
+                return attachment(csv::history(&report), "text/csv; charset=utf-8", &filename);
+            }
+            html(
+                StatusCode::OK,
+                view::site_stats_history(&page, &site, &report),
+            )
+        }
+        Ok(other) => {
+            tracing::error!(?other, "unexpected SiteStatsHistory response");
+            internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
+        }
+        Err(DaemonError::Remote(error)) => html(
+            StatusCode::OK,
+            view::site_stats_history_failed(&page, &site, &error.message),
         ),
         Err(error) if error.is_unavailable() => super::daemon_down(&state, &session, &error),
         Err(error) => internal_error(&anyhow::anyhow!(error.message())),

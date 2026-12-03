@@ -17,6 +17,10 @@ pub enum SiteKind {
     /// Serve files from the release directory.
     Static,
     /// Forward all requests to a local application server.
+    ///
+    /// Extra path rules live in [`SiteSpec::routes`]: they are part of the
+    /// site, not of the enum, so a site can switch its main target without
+    /// losing them.
     ReverseProxy { upstream: Upstream },
 }
 
@@ -26,6 +30,78 @@ impl SiteKind {
             SiteKind::Static => "static",
             SiteKind::ReverseProxy { .. } => "reverse_proxy",
         }
+    }
+}
+
+/// One path rule of a reverse proxy: requests below `path` reach `upstream`.
+///
+/// The path always starts and ends with `/`: `/api/` then cannot silently
+/// capture `/apix`, and there is no rule that competes with the catch-all
+/// `location /` of the site's main upstream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyRoute {
+    /// `"/api/"`, `"/socket/"`, …
+    pub path: String,
+    pub upstream: Upstream,
+}
+
+impl ProxyRoute {
+    /// How many path rules one site may have.
+    ///
+    /// Each rule is a `location` in the vhost; a form that produces twenty of
+    /// them is a configuration file wearing a web form.
+    pub const MAX_ROUTES: usize = 8;
+    pub const MAX_PATH_LEN: usize = 64;
+
+    /// Validate a path and a target typed into the form.
+    pub fn parse(path: &str, upstream: &str) -> Result<Self, ValidationError> {
+        let route = Self {
+            path: path.trim().to_string(),
+            upstream: Upstream::parse(upstream)?,
+        };
+        route.validate()?;
+        Ok(route)
+    }
+
+    /// Re-check a value that came back from the database or the daemon.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        let path = self.path.as_str();
+        if path.is_empty() {
+            return Err(ValidationError::VhostOptions(
+                "a proxy route needs a path".to_string(),
+            ));
+        }
+        if path.len() > Self::MAX_PATH_LEN {
+            return Err(ValidationError::VhostOptions(format!(
+                "a proxy path is longer than {} characters",
+                Self::MAX_PATH_LEN
+            )));
+        }
+        if !path.starts_with('/') || !path.ends_with('/') {
+            return Err(ValidationError::VhostOptions(format!(
+                "a proxy path has to start and end with `/` (`{path}`)"
+            )));
+        }
+        if path == "/" {
+            return Err(ValidationError::VhostOptions(
+                "the path `/` belongs to the main upstream; use a sub-path such as `/api/`"
+                    .to_string(),
+            ));
+        }
+        if path.contains("//") || path.contains("..") {
+            return Err(ValidationError::VhostOptions(format!(
+                "a proxy path may not contain `..` or `//` (`{path}`)"
+            )));
+        }
+        if let Some(bad) = path
+            .chars()
+            .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '~')))
+        {
+            return Err(ValidationError::VhostOptions(format!(
+                "a proxy path may not contain `{bad}`"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -238,6 +314,427 @@ impl FromStr for PhpVersion {
     }
 }
 
+/// How the vhost is tuned, independent of kind and preset.
+///
+/// One struct rather than five loose fields: it travels as JSON in
+/// `sites.vhost`, crosses the IPC boundary as one object and has exactly one
+/// `validate`, so the web form and the daemon cannot disagree about the limits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VhostOptions {
+    /// Send every request to another URL (`return 301`/`302`).
+    ///
+    /// `None` serves the site itself. The ACME challenge path and the dotfile
+    /// rule stay local either way, so a redirect cannot break a renewal.
+    #[serde(default)]
+    pub redirect: Option<Redirect>,
+    /// Refuse asset requests whose `Referer` is a foreign host.
+    ///
+    /// Only meaningful for a static site: a reverse proxy serves the upstream's
+    /// files, so [`SiteSpec::validate`] refuses the option there.
+    #[serde(default)]
+    pub hotlink: bool,
+    /// Forward `Upgrade`/`Connection` and use HTTP/1.1 towards the upstream.
+    ///
+    /// Default `true`: the two headers are harmless for an upstream that speaks
+    /// no WebSocket, while a forgotten checkbox breaks every live update. It is
+    /// the pre-existing behaviour of every reverse-proxy site.
+    #[serde(default = "default_true")]
+    pub websocket: bool,
+    /// `expires 7d` + `Cache-Control: immutable` for static assets. Off by
+    /// default: a deployment that overwrites `app.css` in place would serve the
+    /// old file from the browser cache.
+    #[serde(default)]
+    pub assets_cache: bool,
+    /// `client_max_body_size <n>m`; `None` keeps nginx's default (1 MiB).
+    #[serde(default)]
+    pub max_body_mb: Option<u32>,
+    /// `proxy_read_timeout` / `send_timeout` in seconds; `None` keeps 60.
+    #[serde(default)]
+    pub timeout_secs: Option<u16>,
+    /// `limit_req` / `limit_conn` for this site; `None` leaves nginx unlimited.
+    #[serde(default)]
+    pub rate_limit: Option<RateLimit>,
+    /// Refuse requests that only a scanner or a broken client sends.
+    ///
+    /// `None` (the default) keeps every request allowed — protection is opt-in
+    /// per site, because a rule that is wrong for one site must not be switched
+    /// on for all of them by an upgrade.
+    #[serde(default)]
+    pub protection: Option<Protection>,
+}
+
+/// Protection rules that are pure nginx, one switch per category.
+///
+/// Deliberately **not** a rule language: every category is a fixed list the
+/// panel can explain, test and take back. A free-text regex in a vhost is a
+/// configuration nobody can review, and a rule set loaded from the internet is
+/// a rule set nobody can withdraw.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Protection {
+    /// Only `GET`, `HEAD`, `POST` and `OPTIONS`; everything else is `405`.
+    #[serde(default)]
+    pub methods: bool,
+    /// Never serve configuration dumps and backup archives
+    /// (`wp-config.php`, `*.sql`, `*.bak`, `*.zip`, …).
+    #[serde(default)]
+    pub guard_paths: bool,
+    /// Refuse empty user agents and known scan tools (`sqlmap`, `nikto`, …).
+    #[serde(default)]
+    pub block_scanners: bool,
+}
+
+impl Protection {
+    /// User-agent fragments that only a scanner sends.
+    ///
+    /// Fixed in the binary on purpose: the list is short, reviewable and ships
+    /// with the tests. A file on the host would be a second configuration to
+    /// keep in sync, and a downloaded list would change without a release.
+    pub const SCANNERS: &'static [&'static str] = &[
+        "sqlmap",
+        "nikto",
+        "nmap",
+        "masscan",
+        "acunetix",
+        "nessus",
+        "wpscan",
+        "dirbuster",
+        "gobuster",
+        "nuclei",
+        "zgrab",
+        "morfeus",
+    ];
+
+    /// True when at least one rule is on.
+    pub fn is_active(&self) -> bool {
+        self.methods || self.guard_paths || self.block_scanners
+    }
+
+    /// Name of the `map` variable a rendered vhost references.
+    ///
+    /// nginx accepts letters, digits and `_` in a variable name; a slug may
+    /// contain `-`, so it is replaced. The prefix keeps the variable apart from
+    /// anything an operator defines by hand.
+    pub fn scanner_variable(slug: &Slug) -> String {
+        format!("kodimans_scanner_{}", slug.as_str().replace('-', "_"))
+    }
+
+    /// The `map` block for the `http` context (one line per pattern).
+    ///
+    /// A `map` is a lookup, not a rule chain: `nginx -t` checks it, and the
+    /// rendered vhost only asks whether the variable is `1`. An empty
+    /// `User-Agent` arrives as `-` in nginx, so both spellings are listed.
+    pub fn map_definition(&self, slug: &Slug) -> String {
+        let variable = Self::scanner_variable(slug);
+        let mut out = format!(
+            "# user-agent classes for `{slug}` (written by the panel)\n\
+             map $http_user_agent ${variable} {{\n    default 0;\n    \"\" 1;\n    \"-\" 1;\n"
+        );
+        for needle in Self::SCANNERS {
+            out.push_str(&format!("    ~*{needle} 1;\n"));
+        }
+        out.push_str("}\n");
+        out
+    }
+
+    /// The lines the server block drops in, in front of every `location`.
+    ///
+    /// `if` is only used with `return`, which nginx documents as safe: a
+    /// rewrite or a return inside `if` runs in the rewrite phase, long before a
+    /// file is looked up.
+    pub fn server_directives(&self, slug: &Slug) -> String {
+        let mut out = String::new();
+        if self.methods {
+            out.push_str(
+                "    # protection: only the methods a site needs\n\
+                 \x20   if ($request_method !~ ^(GET|HEAD|POST|OPTIONS)$) {\n        return 405;\n    }\n",
+            );
+        }
+        if self.block_scanners {
+            out.push_str(&format!(
+                "    # protection: empty user agents and scan tools\n\
+                 \x20   if (${variable}) {{\n        return 403;\n    }}\n",
+                variable = Self::scanner_variable(slug),
+            ));
+        }
+        if self.guard_paths {
+            out.push_str(
+                "    # protection: configuration dumps and backup archives are never served\n\
+                 \x20   location ~* /(?:wp-config\\.php|.*\\.(?:sql|bak|old|orig|swp|zip|tar\\.gz|tgz))$ {\n        deny all;\n    }\n",
+            );
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// Per-site request limits (`limit_req` and `limit_conn`).
+///
+/// nginx defines a zone in the `http` context and references it in the server
+/// block. A zone carries exactly one rate, so every site gets a zone of its
+/// own — two sites cannot share one without sharing the limit. The definitions
+/// live in a file of their own below `conf.d` (written by `paneld`), never in
+/// the distribution's `nginx.conf`: that file belongs to the package and the
+/// next nginx update would overwrite it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimit {
+    /// Sustained requests per second, per client address.
+    pub rps: u32,
+    /// Requests a client may send in a burst before nginx starts refusing.
+    #[serde(default)]
+    pub burst: u32,
+    /// Simultaneous connections per client address; `None` leaves
+    /// `limit_conn` out entirely.
+    #[serde(default)]
+    pub conns: Option<u32>,
+}
+
+impl RateLimit {
+    pub const MIN_RPS: u32 = 1;
+    pub const MAX_RPS: u32 = 10_000;
+    pub const MAX_BURST: u32 = 10_000;
+    pub const MIN_CONNS: u32 = 1;
+    pub const MAX_CONNS: u32 = 10_000;
+    /// Shared memory per zone. 10 MiB track roughly 160k addresses, far more
+    /// than one host serves per second; the two zones of a site are separate.
+    pub const ZONE_SIZE: &'static str = "10m";
+
+    /// A limit of one request per second with no burst still lets a browser
+    /// load a page with ten assets, so the defaults stay forgiving.
+    pub const DEFAULT_BURST: u32 = 20;
+
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !(Self::MIN_RPS..=Self::MAX_RPS).contains(&self.rps) {
+            return Err(ValidationError::VhostOptions(format!(
+                "rate limit must be between {} and {} requests per second",
+                Self::MIN_RPS,
+                Self::MAX_RPS
+            )));
+        }
+        if self.burst > Self::MAX_BURST {
+            return Err(ValidationError::VhostOptions(format!(
+                "the burst must be at most {} requests",
+                Self::MAX_BURST
+            )));
+        }
+        if let Some(conns) = self.conns {
+            if !(Self::MIN_CONNS..=Self::MAX_CONNS).contains(&conns) {
+                return Err(ValidationError::VhostOptions(format!(
+                    "the connection limit must be between {} and {}",
+                    Self::MIN_CONNS,
+                    Self::MAX_CONNS
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `(limit_req, limit_conn)` zone names of one site.
+    ///
+    /// nginx accepts letters, digits and `_` in a zone name; a slug may contain
+    /// `-`, so it is replaced. The prefix keeps the zones apart from any zone an
+    /// operator defines by hand.
+    pub fn zone_names(slug: &Slug) -> (String, String) {
+        let base = format!("kodimans_{}", slug.as_str().replace('-', "_"));
+        (format!("{base}_req"), format!("{base}_conn"))
+    }
+
+    /// The two zone definitions for the `http` context, one per line.
+    pub fn zone_definitions(&self, slug: &Slug) -> String {
+        let (req, conn) = Self::zone_names(slug);
+        format!(
+            "limit_req_zone $binary_remote_addr zone={req}:{size} rate={rps}r/s;\n\
+             limit_conn_zone $binary_remote_addr zone={conn}:{size};\n",
+            size = Self::ZONE_SIZE,
+            rps = self.rps,
+        )
+    }
+
+    /// `burst=<n> nodelay` — the fragment the server block drops in.
+    ///
+    /// `nodelay` answers a burst immediately instead of queueing it: a queued
+    /// request looks like a hang to a browser that is loading a page.
+    pub fn burst_argument(&self) -> String {
+        format!("burst={} nodelay", self.burst)
+    }
+}
+
+/// Where a site sends every request, instead of serving it.
+///
+/// The target is a complete `http(s)://` URL. nginx variables are allowed, but
+/// only from [`Redirect::VARIABLES`]: a typo such as `$requst_uri` would
+/// otherwise expand to the empty string and redirect to the bare host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Redirect {
+    /// Absolute target; may contain `$request_uri` and the other allowed
+    /// variables.
+    pub target: String,
+    /// `true` renders `return 301`, `false` `return 302`.
+    #[serde(default)]
+    pub permanent: bool,
+}
+
+impl Redirect {
+    /// Longer than any sane URL that still fits a `Location` header.
+    pub const MAX_LEN: usize = 512;
+    /// nginx variables a target may contain.
+    const VARIABLES: [&str; 6] = ["request_uri", "uri", "host", "args", "is_args", "scheme"];
+
+    /// Validate a raw form value and build the option.
+    pub fn parse(target: &str, permanent: bool) -> Result<Self, ValidationError> {
+        let redirect = Self {
+            target: target.trim().to_string(),
+            permanent,
+        };
+        redirect.validate()?;
+        Ok(redirect)
+    }
+
+    /// HTTP status the redirect answers with.
+    pub fn code(&self) -> u16 {
+        if self.permanent {
+            301
+        } else {
+            302
+        }
+    }
+
+    /// Re-check a value that came back from the database as JSON.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        let target = self.target.trim();
+        if target.is_empty() {
+            return Err(ValidationError::VhostOptions(
+                "a redirect needs a target".to_string(),
+            ));
+        }
+        if target.len() > Self::MAX_LEN {
+            return Err(ValidationError::VhostOptions(format!(
+                "the redirect target is longer than {} characters",
+                Self::MAX_LEN
+            )));
+        }
+        if !(target.starts_with("http://") || target.starts_with("https://")) {
+            return Err(ValidationError::VhostOptions(
+                "the redirect target has to start with http:// or https://".to_string(),
+            ));
+        }
+        if let Some(bad) = target.chars().find(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '\\' | ';' | '{' | '}' | '<' | '>' | '|' | '`'
+                )
+        }) {
+            return Err(ValidationError::VhostOptions(format!(
+                "the redirect target may not contain `{bad}`"
+            )));
+        }
+
+        // Every `$name` has to be a variable nginx knows and we allow.
+        let mut rest = target;
+        while let Some(at) = rest.find('$') {
+            let after = &rest[at + 1..];
+            let len = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            let name = &after[..len];
+            if !Self::VARIABLES.contains(&name) {
+                return Err(ValidationError::VhostOptions(format!(
+                    "unknown variable `${name}` in the redirect target (allowed: {})",
+                    Self::VARIABLES.join(", ")
+                )));
+            }
+            rest = &after[len..];
+        }
+        Ok(())
+    }
+}
+
+/// `true` for a field that has to default to on (see `websocket`).
+fn default_true() -> bool {
+    true
+}
+
+impl Default for VhostOptions {
+    fn default() -> Self {
+        Self {
+            redirect: None,
+            hotlink: false,
+            websocket: true,
+            assets_cache: false,
+            max_body_mb: None,
+            timeout_secs: None,
+            rate_limit: None,
+            protection: None,
+        }
+    }
+}
+
+/// Zone name of the `wp-login.php` brake of a WordPress site.
+///
+/// One zone per site: a shared zone would let one site's login attempts slow
+/// another site's logins down. The name follows the same scheme as the rate
+/// limit zones (`kodimans_<slug>_<part>`) so the generated file stays readable.
+pub fn login_zone_name(slug: &Slug) -> String {
+    format!("kodimans_{}_login", slug.as_str().replace('-', "_"))
+}
+
+/// The `http`-context definition of that zone.
+///
+/// Five attempts per minute and client: a human logging in rarely needs more,
+/// and a password spray needs thousands. `burst=10` leaves room for a browser
+/// that retries a redirect and a form post in quick succession.
+pub fn login_zone_definition(slug: &Slug) -> String {
+    format!(
+        "limit_req_zone $binary_remote_addr zone={}:10m rate=5r/m;\n",
+        login_zone_name(slug)
+    )
+}
+
+impl VhostOptions {
+    /// Largest upload the form may allow: above this a request is a denial of
+    /// service against the whole host, not a feature.
+    pub const MAX_BODY_MB: u32 = 4096;
+    pub const MIN_TIMEOUT_SECS: u16 = 5;
+    pub const MAX_TIMEOUT_SECS: u16 = 3600;
+    /// Value the proxy timeout falls back to.
+    pub const DEFAULT_TIMEOUT_SECS: u16 = 60;
+
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(mb) = self.max_body_mb {
+            if mb == 0 || mb > Self::MAX_BODY_MB {
+                return Err(ValidationError::VhostOptions(format!(
+                    "client_max_body_size must be between 1 and {} MiB",
+                    Self::MAX_BODY_MB
+                )));
+            }
+        }
+        if let Some(secs) = self.timeout_secs {
+            if !(Self::MIN_TIMEOUT_SECS..=Self::MAX_TIMEOUT_SECS).contains(&secs) {
+                return Err(ValidationError::VhostOptions(format!(
+                    "timeout must be between {} and {} seconds",
+                    Self::MIN_TIMEOUT_SECS,
+                    Self::MAX_TIMEOUT_SECS
+                )));
+            }
+        }
+        if let Some(redirect) = &self.redirect {
+            redirect.validate()?;
+        }
+        if let Some(limit) = &self.rate_limit {
+            limit.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Timeout for the rendered `proxy_read_timeout`.
+    pub fn proxy_timeout(&self) -> u16 {
+        self.timeout_secs.unwrap_or(Self::DEFAULT_TIMEOUT_SECS)
+    }
+}
+
 /// Everything `paneld` needs to render and apply one nginx server block.
 ///
 /// The struct is the IPC boundary: it is validated on construction *and* on
@@ -249,6 +746,12 @@ pub struct SiteSpec {
     #[serde(default)]
     pub aliases: Vec<Domain>,
     pub kind: SiteKind,
+    /// Path rules of a reverse proxy; empty for a static site.
+    ///
+    /// Each rule renders a `location <path>` in front of the catch-all, so an
+    /// API on another port can live next to the app without a second site.
+    #[serde(default)]
+    pub routes: Vec<ProxyRoute>,
     #[serde(default)]
     pub preset: RewritePreset,
     #[serde(default)]
@@ -257,6 +760,9 @@ pub struct SiteSpec {
     /// `return 404` for PHP files.
     #[serde(default)]
     pub php: Option<PhpVersion>,
+    /// Upload limit, proxy timeout, asset cache and WebSocket forwarding.
+    #[serde(default)]
+    pub vhost: VhostOptions,
 }
 
 impl SiteSpec {
@@ -285,6 +791,8 @@ impl SiteSpec {
             preset,
             tls: TlsState::Plain,
             php: None,
+            vhost: VhostOptions::default(),
+            routes: Vec::new(),
         };
         spec.validate()?;
         Ok(spec)
@@ -299,6 +807,12 @@ impl SiteSpec {
     /// Run the site's PHP through its own FPM pool (builder style).
     pub fn with_php(mut self, php: Option<PhpVersion>) -> Self {
         self.php = php;
+        self
+    }
+
+    /// Attach the vhost options (builder style).
+    pub fn with_vhost(mut self, vhost: VhostOptions) -> Self {
+        self.vhost = vhost;
         self
     }
 
@@ -321,6 +835,43 @@ impl SiteSpec {
         if self.php.is_some() && !matches!(self.kind, SiteKind::Static) {
             return Err(ValidationError::PhpNeedsStaticSite);
         }
+
+        // Hotlink protection belongs to the file server: with a reverse proxy
+        // the assets come from the upstream and nginx never sees them.
+        if self.vhost.hotlink && !matches!(self.kind, SiteKind::Static) {
+            return Err(ValidationError::VhostOptions(
+                "hotlink protection needs a static site (a reverse proxy serves the upstream's files)"
+                    .to_string(),
+            ));
+        }
+
+        if !self.routes.is_empty() {
+            if !matches!(self.kind, SiteKind::ReverseProxy { .. }) {
+                return Err(ValidationError::VhostOptions(
+                    "path rules need a reverse proxy (a static site serves every path from its files)"
+                        .to_string(),
+                ));
+            }
+            if self.routes.len() > ProxyRoute::MAX_ROUTES {
+                return Err(ValidationError::VhostOptions(format!(
+                    "a reverse proxy takes at most {} path rules",
+                    ProxyRoute::MAX_ROUTES
+                )));
+            }
+            let mut seen: Vec<&str> = Vec::with_capacity(self.routes.len());
+            for route in &self.routes {
+                route.validate()?;
+                if seen.contains(&route.path.as_str()) {
+                    return Err(ValidationError::VhostOptions(format!(
+                        "the proxy path `{}` is listed twice",
+                        route.path
+                    )));
+                }
+                seen.push(route.path.as_str());
+            }
+        }
+
+        self.vhost.validate()?;
 
         Ok(())
     }
@@ -550,6 +1101,247 @@ mod tests {
     }
 
     #[test]
+    fn vhost_options_are_bounded() {
+        let mut vhost = VhostOptions::default();
+        vhost.validate().unwrap();
+        assert!(vhost.websocket, "WebSocket is on by default");
+
+        vhost.max_body_mb = Some(0);
+        assert!(vhost.validate().is_err());
+        vhost.max_body_mb = Some(VhostOptions::MAX_BODY_MB + 1);
+        assert!(vhost.validate().is_err());
+        vhost.max_body_mb = Some(VhostOptions::MAX_BODY_MB);
+        vhost.validate().unwrap();
+
+        vhost.timeout_secs = Some(VhostOptions::MIN_TIMEOUT_SECS - 1);
+        assert!(vhost.validate().is_err());
+        vhost.timeout_secs = Some(VhostOptions::MAX_TIMEOUT_SECS + 1);
+        assert!(vhost.validate().is_err());
+        vhost.timeout_secs = Some(120);
+        vhost.validate().unwrap();
+        assert_eq!(vhost.proxy_timeout(), 120);
+        assert_eq!(VhostOptions::default().proxy_timeout(), 60);
+    }
+
+    #[test]
+    fn a_spec_rejects_broken_vhost_options() {
+        let broken = VhostOptions {
+            max_body_mb: Some(0),
+            ..VhostOptions::default()
+        };
+        assert_eq!(
+            spec("Demo", "example.com", &[])
+                .unwrap()
+                .with_vhost(broken)
+                .validate()
+                .unwrap_err(),
+            ValidationError::VhostOptions(
+                "client_max_body_size must be between 1 and 4096 MiB".into()
+            )
+        );
+    }
+
+    #[test]
+    fn rate_limits_are_bounded() {
+        let ok = RateLimit {
+            rps: 10,
+            burst: RateLimit::DEFAULT_BURST,
+            conns: Some(20),
+        };
+        ok.validate().unwrap();
+
+        // Zero would refuse every request; above the cap is decoration.
+        for rps in [0, RateLimit::MAX_RPS + 1] {
+            let bad = RateLimit { rps, ..ok };
+            assert!(bad.validate().is_err(), "rps {rps}");
+        }
+        assert!(RateLimit {
+            burst: RateLimit::MAX_BURST + 1,
+            ..ok
+        }
+        .validate()
+        .is_err());
+        assert!(RateLimit {
+            conns: Some(0),
+            ..ok
+        }
+        .validate()
+        .is_err());
+        assert!(RateLimit {
+            conns: Some(RateLimit::MAX_CONNS + 1),
+            ..ok
+        }
+        .validate()
+        .is_err());
+        // No connection limit is a valid state.
+        RateLimit { conns: None, ..ok }.validate().unwrap();
+    }
+
+    #[test]
+    fn rate_limit_zones_are_named_after_the_slug() {
+        let slug = Slug::parse("demo").unwrap();
+        let (req, conn) = RateLimit::zone_names(&slug);
+        assert_eq!(req, "kodimans_demo_req");
+        assert_eq!(conn, "kodimans_demo_conn");
+
+        // A slug may contain `-`; a zone name may not.
+        let dashed = Slug::parse("my-app").unwrap();
+        let (req, _) = RateLimit::zone_names(&dashed);
+        assert_eq!(req, "kodimans_my_app_req");
+
+        let limit = RateLimit {
+            rps: 5,
+            burst: 10,
+            conns: Some(8),
+        };
+        let body = limit.zone_definitions(&slug);
+        assert!(
+            body.contains(
+                "limit_req_zone $binary_remote_addr zone=kodimans_demo_req:10m rate=5r/s;"
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains("limit_conn_zone $binary_remote_addr zone=kodimans_demo_conn:10m;"),
+            "{body}"
+        );
+        assert_eq!(limit.burst_argument(), "burst=10 nodelay");
+    }
+
+    #[test]
+    fn a_spec_rejects_a_broken_rate_limit() {
+        let vhost = VhostOptions {
+            rate_limit: Some(RateLimit {
+                rps: 0,
+                burst: 0,
+                conns: None,
+            }),
+            ..VhostOptions::default()
+        };
+        assert!(spec("Demo", "example.com", &[])
+            .unwrap()
+            .with_vhost(vhost)
+            .validate()
+            .is_err());
+    }
+
+    #[test]
+    fn rate_limits_default_to_off_and_survive_serde() {
+        assert_eq!(VhostOptions::default().rate_limit, None);
+
+        let vhost = VhostOptions {
+            rate_limit: Some(RateLimit {
+                rps: 30,
+                burst: 60,
+                conns: Some(10),
+            }),
+            ..VhostOptions::default()
+        };
+        let json = serde_json::to_string(&vhost).unwrap();
+        assert_eq!(serde_json::from_str::<VhostOptions>(&json).unwrap(), vhost);
+
+        // An old row without the field still deserialises.
+        let mut value = serde_json::to_value(&vhost).unwrap();
+        value.as_object_mut().unwrap().remove("rate_limit");
+        let old: VhostOptions = serde_json::from_value(value).unwrap();
+        assert_eq!(old.rate_limit, None);
+    }
+
+    #[test]
+    fn proxy_paths_are_narrow() {
+        for (path, upstream) in [
+            ("/api/", "127.0.0.1:9000"),
+            ("/v1/users/", "127.0.0.1:9001"),
+            ("/ws/", "app.internal:8080"),
+        ] {
+            let route = ProxyRoute::parse(path, upstream).unwrap();
+            assert_eq!(route.path, path);
+            assert_eq!(route.upstream.authority(), upstream);
+        }
+
+        for bad in [
+            "",
+            "api/",
+            "/api",
+            "/",
+            "//api/",
+            "/api//v1/",
+            "/../etc/",
+            "/api v1/",
+            "/api/;",
+            "/api/{x}/",
+            "/api/\"",
+        ] {
+            assert!(
+                ProxyRoute::parse(bad, "127.0.0.1:9000").is_err(),
+                "path `{bad}` must be refused"
+            );
+        }
+
+        // The upstream is validated like everywhere else.
+        assert!(ProxyRoute::parse("/api/", "127.0.0.1").is_err());
+        assert!(ProxyRoute::parse("/api/", "127.0.0.1:0").is_err());
+    }
+
+    #[test]
+    fn a_spec_carries_its_path_rules() {
+        let mut app = SiteSpec::new(
+            "App",
+            "app.example.com",
+            Vec::new(),
+            SiteKind::ReverseProxy {
+                upstream: Upstream::parse("127.0.0.1:3000").unwrap(),
+            },
+            RewritePreset::None,
+        )
+        .unwrap();
+        assert!(app.routes.is_empty());
+
+        app.routes = vec![ProxyRoute::parse("/api/", "127.0.0.1:9000").unwrap()];
+        app.validate().unwrap();
+
+        // The same path twice is a typo, not a rule.
+        app.routes
+            .push(ProxyRoute::parse("/api/", "127.0.0.1:9001").unwrap());
+        assert!(app.validate().is_err());
+
+        // Too many rules: a vhost is not a router table.
+        app.routes = (0..=ProxyRoute::MAX_ROUTES)
+            .map(|i| ProxyRoute::parse(&format!("/r{i}/"), "127.0.0.1:9000").unwrap())
+            .collect();
+        assert!(app.validate().is_err());
+
+        // A static site serves every path from its files.
+        let mut plain = spec("Demo", "example.com", &[]).unwrap();
+        plain.routes = vec![ProxyRoute::parse("/api/", "127.0.0.1:9000").unwrap()];
+        assert!(plain.validate().is_err());
+    }
+
+    #[test]
+    fn path_rules_survive_the_serde_roundtrip_and_default_to_empty() {
+        let mut spec = SiteSpec::new(
+            "App",
+            "app.example.com",
+            Vec::new(),
+            SiteKind::ReverseProxy {
+                upstream: Upstream::parse("127.0.0.1:3000").unwrap(),
+            },
+            RewritePreset::None,
+        )
+        .unwrap();
+        spec.routes = vec![ProxyRoute::parse("/api/", "127.0.0.1:9000").unwrap()];
+
+        let json = serde_json::to_string(&spec).unwrap();
+        assert_eq!(serde_json::from_str::<SiteSpec>(&json).unwrap(), spec);
+
+        // A spec from before the field still deserialises.
+        let mut value = serde_json::to_value(&spec).unwrap();
+        value.as_object_mut().unwrap().remove("routes");
+        let old: SiteSpec = serde_json::from_value(value).unwrap();
+        assert!(old.routes.is_empty());
+    }
+
+    #[test]
     fn serde_roundtrip_keeps_spec_intact() {
         let s = SiteSpec::new(
             "Demo",
@@ -567,5 +1359,110 @@ mod tests {
         let back: SiteSpec = serde_json::from_str(&json).unwrap();
         assert_eq!(back, s);
         back.validate().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod protection_tests {
+    use super::*;
+
+    fn slug() -> Slug {
+        Slug::parse("demo-shop").unwrap()
+    }
+
+    #[test]
+    fn nothing_ticked_is_an_inactive_protection() {
+        let protection = Protection::default();
+        assert!(!protection.is_active());
+        assert!(protection.server_directives(&slug()).is_empty());
+    }
+
+    #[test]
+    fn the_methods_switch_returns_405_instead_of_a_silent_drop() {
+        let protection = Protection {
+            methods: true,
+            ..Protection::default()
+        };
+        let out = protection.server_directives(&slug());
+        assert!(
+            out.contains("if ($request_method !~ ^(GET|HEAD|POST|OPTIONS)$) {"),
+            "{out}"
+        );
+        assert!(out.contains("return 405;"), "{out}");
+        // A 444 would be invisible in the access log; 403/405 are not.
+        assert!(!out.contains("444"), "{out}");
+    }
+
+    #[test]
+    fn the_scanner_map_refuses_an_empty_agent_and_every_listed_tool() {
+        let protection = Protection {
+            block_scanners: true,
+            ..Protection::default()
+        };
+        // A `-` in a slug becomes `_` in the variable name.
+        assert_eq!(
+            Protection::scanner_variable(&slug()),
+            "kodimans_scanner_demo_shop"
+        );
+
+        let map = protection.map_definition(&slug());
+        assert!(
+            map.contains("map $http_user_agent $kodimans_scanner_demo_shop {\n"),
+            "{map}"
+        );
+        assert!(map.contains("default 0;"), "{map}");
+        assert!(map.contains("\"\" 1;"), "{map}");
+        assert!(map.contains("\"-\" 1;"), "{map}");
+        for needle in Protection::SCANNERS {
+            assert!(map.contains(&format!("~*{needle} 1;")), "{map}");
+        }
+        // The server block only asks the question the map answers.
+        let directives = protection.server_directives(&slug());
+        assert!(
+            directives.contains("if ($kodimans_scanner_demo_shop) {"),
+            "{directives}"
+        );
+        assert!(directives.contains("return 403;"), "{directives}");
+    }
+
+    #[test]
+    fn the_path_guard_covers_the_files_that_leak_a_site() {
+        let protection = Protection {
+            guard_paths: true,
+            ..Protection::default()
+        };
+        let out = protection.server_directives(&slug());
+
+        assert!(out.contains("location ~*"), "{out}");
+        assert!(out.contains("deny all;"), "{out}");
+        for name in ["wp-config\\.php", "sql", "bak", "zip", "tar\\.gz", "tgz"] {
+            assert!(out.contains(name), "{name} missing in {out}");
+        }
+        // `.env` and `.git` are dotfiles and covered by the vhost already; a
+        // second rule for them would only shadow the existing one.
+        assert!(!out.contains(".env"), "{out}");
+    }
+
+    #[test]
+    fn a_vhost_without_protection_keeps_its_json_shape() {
+        // An older row has no `protection` key; deserializing must not fail and
+        // must not invent a rule.
+        let json = r#"{"websocket":true}"#;
+        let vhost: VhostOptions = serde_json::from_str(json).unwrap();
+        assert_eq!(vhost.protection, None);
+        vhost.validate().unwrap();
+
+        // A protection survives a round trip.
+        let with = VhostOptions {
+            protection: Some(Protection {
+                methods: true,
+                guard_paths: false,
+                block_scanners: true,
+            }),
+            ..VhostOptions::default()
+        };
+        let back: VhostOptions =
+            serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(back, with);
     }
 }

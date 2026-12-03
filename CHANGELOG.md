@@ -4,6 +4,1028 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionierung nach
 [SemVer](https://semver.org/lang/de/).
 
+## [Unreleased]
+
+## [0.3.1] - 3.12.2026
+
+### Behoben
+
+* **paneld konnte die SSH-Einstellungen nicht speichern (`/security/ssh`).** Der
+  fünfte VM-Lauf war 60/68 grün; alle acht Fehlschläge hatten eine Ursache: jedes
+  Speichern antwortete `422`, und `/etc/ssh/sshd_config.d/kodimans-ssh.conf`
+  entstand nie. Der Daemon war nicht schuld - `sshd -t` nahm das gerenderte
+  Fragment an (rc=0) -, und das Journal blieb leer, weil der Fehler nur als
+  IPC-Antwort zurückgeht. Die Ursache stand in der Unit: `ProtectSystem=strict`
+  macht alles read-only, was nicht in `ReadWritePaths` steht, und **`/etc/ssh`
+  fehlte** in der Liste. `write_atomic` scheiterte mit
+  „Read-only file system (os error 30)", bevor `sshd -t` überhaupt lief. Dieselbe
+  Lücke wie 0.2.1 bei der Slow-Query-Log-Datei. Betroffen war nicht nur die
+  Seite: die SFTP-Konten einer Site schreiben ihre `Match`-Blöcke nach
+  `/etc/ssh/sshd_config.d/kodimans-sftp-<slug>.conf`, also war auch Anlegen und
+  Ändern eines SFTP-Kontos auf einer echten Installation kaputt.
+  * `packaging/systemd/paneld.service`: `/etc/ssh` in `ReadWritePaths`.
+  * `packaging/debian/postinst`: legt `/etc/ssh/sshd_config.d` an - der Eintrag
+    steht ohne `-`, ein fehlendes Verzeichnis würde den Start verhindern.
+  * `packaging/smoke-test.sh` und `packaging/proxmox/verify-vm.sh`: prüfen den
+    Eintrag, damit die Lücke nicht wieder unbemerkt zurückkommt.
+  Beweis vor dem Lauf: `systemd-run` mit `ProtectSystem=strict` und
+  `ReadWritePaths=/etc/ssh` schreibt die Datei, ohne den Eintrag kommt genau die
+  Meldung, die als `422` zurückkam. Der sechste VM-Lauf ist **68/68 grün**
+  (`web acceptance passed.`); `sshd -T` folgt dem gespeicherten `MaxAuthTries`,
+  ein zweiter Save mit gleichen Werten lässt die Datei unangetastet.
+* **`acceptance-web.sh`: drei falsche Fehlschläge aus dem fünften Lauf.** Punkt
+  48 meldete drei Schutz-Prüfungen als offen, obwohl die Datei korrekt war, und
+  die SSH-Fehler verrieten ihren Grund nicht.
+  * **`nginx`-Reload ist asynchron.** `systemctl reload nginx` kehrt zurück,
+    bevor die neuen Worker die Verbindungen übernommen haben; eine einzelne
+    Abfrage direkt danach antwortet noch aus dem alten Kontext (gemessen: nach
+    dem Lauf lieferte derselbe Aufruf 403). Neues `web_expect` pollt mit 0,3 s
+    Abstand bis zu acht Sekunden, bis der erwartete Code steht, und gibt den
+    letzten Code zurück, damit ein echter Fehlschlag denselben Text behält. Alle
+    vier Prüfungen aus §48 nutzen es.
+  * **`mtime` war zu grob.** `stat -c %Y` hat Sekundenauflösung; „der zweite
+    Save darf die Datei nicht anfassen" war damit nicht entscheidbar. `mtime_of`
+    nimmt jetzt `stat -c '%y'` (Fallback `stat -f '%Fm'`, Nanosekunden), und ein
+    leerer Wert fällt sofort auf, statt zwei leere Strings zu vergleichen.
+  * **Der 422-Hinweis zeigte den Seitentitel.** `answer_hint` nahm die ersten
+    160 Zeichen des Bodys - also „Kodimans Server Panel — SSH /* Dark-Theme …".
+    Jetzt liest es zuerst den `<div class="alert">`-Block der gerenderten Seite
+    und schneidet das Stylesheet heraus; ein Klartext-Fehler aus der
+    Formularextraktion wird weiterhin durchgereicht.
+* **`acceptance-web.sh`: die Listenprüfung war nicht eindeutig.** Der zweite
+  VM-Lauf war 20/21 grün; der eine Fehlschlag („the rule is still listed after
+  removing it") war wieder das Skript: `ufw status` und `/etc/ufw/user.rules`
+  waren auf dem Host **sauber**, die Regel war wirklich weg. Zwei Ursachen sind
+  möglich, beide sind ausgeschlossen:
+  * `curl -o` lässt bei einem Transportfehler die **alte** Datei stehen — geprüft
+    wurde dann die Seite von vor dem Löschen. `req` leert den Body jetzt vor
+    jedem Aufruf, und beide Listenprüfungen verlangen `code = 200`.
+  * `grep '203.0.113.7'` traf jede Erwähnung der Adresse. Geprüft wird jetzt die
+    Zeile der Regel selbst (`name="from" value="203.0.113.7"`, das versteckte
+    Feld des Entfernen-Formulars aus `firewall_rule_row`). Ein Fehlschlag nennt
+    die Fundstelle (`where`) statt nur den Satz. Der dritte VM-Lauf ist damit
+    **21/21 grün** (`/root/acceptance-2026-12-03-3.log`); danach geprüft:
+    `docker.service` ohne Neustart, `ufw` und `/etc/ufw/user.rules` ohne Rest der
+    Testregel. Die Web-Abnahme für 0.3.0 ist vollständig.
+* **`acceptance-web.sh`: fünf falsche Fehlschläge im ersten echten Lauf.** Der
+  Bericht meldete „400" für jede Firewall-Aktion, „could not read the rendered
+  form" für die vier `<select>`-Felder und einen fehlgeschlagenen Logout — alles
+  Fehler im Prüfskript, nicht im Panel. Vier Ursachen:
+  * Der CSRF-Token wurde aus dem Cookie-Jar gelesen. Nach dem `301` auf `https`
+    liegen dort zwei `rp_csrf`-Einträge (http und https), der ältere trägt noch
+    den Gast-Token von vor der Anmeldung. Das Skript liest ihn jetzt aus dem
+    gerenderten Formular, also genau den Wert, den der Handler vergleicht.
+  * `token=$(csrf)` stand an drei Stellen **nach** einem POST; dort ist der Body
+    ein leerer Redirect. Die überflüssigen Abfragen sind entfernt — der Token
+    ist je Sitzung konstant (HMAC über die Sitzungs-ID).
+  * `select_value` hielt einen leeren Wert („nicht gesetzt") für ein fehlendes
+    Feld, deshalb galten `log_driver`, `cgroup_driver`, `iptables` und `ipv6`
+    als unlesbar. Existenz (`has_field`) und Wert sind jetzt getrennt.
+  * Ein `400` des CSRF-Wächters („Formular abgelaufen") wurde als inhaltliche
+    Ablehnung gewertet — `registry login`, „invalid log size" und der Logout
+    waren dadurch grün, obwohl das Formular verworfen wurde. `csrf_rejected`
+    unterscheidet beides; `bad` hängt den Hinweis `[CSRF: …]` an.
+* **`acceptance-web.sh`: Abbruch hinterlässt keine Sperre.** Wird die Regel für
+  `203.0.113.7` angelegt und der Lauf bricht danach ab, entfernt `cleanup` sie
+  wieder (`--keep-rule` ausgenommen).
+* **`acceptance-web.sh`: leeres Array unter `set -u`.** Ohne `--insecure` brach
+  die Erreichbarkeitsprüfung auf bash 3 mit `insecure_curl[@]: unbound variable`
+  ab; `${arr[@]+…}` macht das leere Array zulässig.
+* **`verify-vm.sh` verschluckte den Namen einer fehlgeschlagenen Unit.** Über
+  `ssh -tt` setzt systemd den Statusmarker `●` in eine eigene Spalte; die Prüfung
+  las nur die erste und meldete `1 failed: ●`, während `systemctl status ●` mit
+  „Invalid unit name" antwortete — der Name, auf den es ankommt, fehlte im
+  Bericht. Der Marker wird jetzt entfernt, notfalls die zweite Spalte gelesen;
+  der VM-Lauf nennt die Unit wieder beim Namen.
+
+### Geändert
+
+* **`acceptance-web.sh` sagt, wenn Docker nicht läuft.** Der Neustart-Check
+  vergleicht `ActiveEnterTimestampMonotonic`; ohne aktiven Daemon war das ein
+  stilles „ok". Jetzt steht dort eine `warn`-Zeile, und Liste/Löschprüfung der
+  Firewall entfallen sauber, wenn die Regel nicht angelegt wurde.
+
+## [0.3.0] - 2026-12-03
+
+Drei Wellen in einem Schnitt: Welle 7 (Rate-Limits je Site, SQL-Konsole nur
+lesend, Pfadregeln im Proxy), Welle 8 (Sicherheit und Betrieb: Uptime-Alarme,
+Härtungs-Check, Statistik-Ausbau, Integritätsmanifest) und Welle 9 und 10
+(zweiter Docker-Abgleich, dann echter Betrieb: Verlauf, Website-Schutz,
+SSH-Verwaltung, WordPress-Härtung, Datei-Upload und `chmod`). Die Version springt
+von 0.2.7 auf 0.3.0, weil das Verhalten an mehreren Stellen dazukommt, ohne
+etwas zu brechen: neue Seiten, neue IPC-Operationen, neue Dateien im
+Paket-Zuschnitt — kein Migrationsschritt für bestehende Installationen (neue
+Datenbankmigrationen laufen beim Start, `0009` bis `0011`).
+
+### Hinzugefügt
+
+* **`acceptance-web.sh`** (`packaging/proxmox/`). Die drei Abnahmewege, die eine
+  angemeldete Sitzung brauchen, sind jetzt ein Aufruf statt Handarbeit:
+  Registry-Login gegen `registry.invalid` (RFC 2606) mit der Zusicherung, dass
+  das Passwort weder in der Antwort noch auf der Seite steht, Logout eines
+  unbekannten Servers, Daemon-Einstellungen (ungültige Größe → 4xx; unveränderte
+  Werte → `ok=unchanged` und `ActiveEnterTimestampMonotonic` von
+  `docker.service` unverändert) und die Firewall-Regel ohne Port (ohne Quelle →
+  4xx mit Begründung, mit `--firewall` anlegen und wieder löschen). Das Passwort
+  kommt aus einer Datei mit `0600` und steht nie in der Prozessliste.
+
+* **Docker-Speicherbelegung** (`/docker`, Welle 9, Punkt 40). Karte
+  „Speicherbelegung“ aus `docker system df`: Größe und freigebbarer Anteil je
+  Objektart (Images, Container, Volumes, Build-Cache) mit Prozentbalken in CSS.
+  Gelesen wird die **Tabelle** und nicht `--format` — das Flag kennt `system df`
+  erst ab Docker 25, die Tabelle druckt seit 1.x dieselben Zeilen; die Zeile
+  wird von rechts gelesen, weil nur der Typ Leerzeichen enthält
+  (`Local Volumes`), und beide Formen der Prozent-Angabe sind akzeptiert. Kein
+  Prune-Knopf: `docker system prune` löscht Images, die kein Container mehr
+  benutzt. `panelctl docker df` und ein eigener `verify-vm.sh`-Schritt drucken
+  dieselben Zeilen.
+
+* **Registry-Zugänge** (`/docker/registries`, Welle 9, Punkt 41). Das Panel
+  speichert **kein** Registry-Passwort: die Seite zeigt die Server aus dockers
+  eigener `config.json` (nur Name und „hat Zugangsdaten“ — das `auth`-Feld ist
+  `base64(user:password)` und wird nie gelesen), meldet per
+  `docker login --password-stdin` an und per `docker logout <server>` ab. Damit
+  gibt es keinen zweiten Speicherort und nichts zu rotieren; das Passwort reist
+  über stdin, nie über die Kommandozeile. Server und Benutzer werden geprüft
+  (kein führendes `-`, keine Leerzeichen), ein Passwort mit Zeilenumbruch wird
+  abgelehnt. Admin-only, Audit `docker_registry_login`/`_logout` mit Server und
+  Benutzer, `credsStore`/`credHelpers` als Hinweis auf der Seite.
+
+* **Daemon-Einstellungen** (`/docker/daemon`, Welle 9, Punkt 42). Formular für
+  `registry-mirrors`, `log-driver` mit `log-opts.max-size`/`max-file`,
+  `cgroupdriver`, `iptables` und `ipv6` (jeweils drei Zustände: nicht gesetzt,
+  ja, nein). Gespeichert wird **gemerged**: fremde Schlüssel und fremde
+  `log-opts` bleiben stehen und werden auf der Seite benannt. Danach
+  `systemctl restart docker` und `docker version` — antwortet der Daemon nicht,
+  schreibt `paneld` die vorherige Datei zurück und startet erneut, statt den
+  Betreiber mit einer kaputten `daemon.json` und ohne Konsolenzugang
+  zurückzulassen. Ohne Änderung kein Neustart. `panelctl docker daemon` zeigt
+  den Zustand nur lesend.
+
+* **Firewall-Regel ohne Port** (`/firewall`, Welle 9, Punkt 43). Eine Regel
+  darf jetzt ohne Port gelten und deckt dann alle Ports einer Quelle
+  (`ufw deny from 203.0.113.7`) — eine Adresse in einer Zeile sperren statt
+  portweise. Im Formular bleibt das Portfeld leer, das Protokoll ist dann
+  „TCP+UDP“, und ohne Quelle lehnt sowohl die Seite als auch der Daemon ab
+  (sonst meint die Regel den ganzen Host). `ufw status` druckt solche Regeln mit
+  `Anywhere` im Ziel; der Parser erkennt sie, die Tabelle zeigt „alle Ports“,
+  und die Regel lässt sich wieder löschen. ICMP-Regeln und Port-Weiterleitung
+  bleiben zurückgestellt (Punkt 52).
+* **Dateirechte setzen** (`/sites/{slug}/files`, Welle 10, Punkt 51 — der
+  `chmod`-Teil). Ein eigenes Formular im Dateimanager setzt die Rechte einer
+  Datei oder eines Verzeichnisses im **aktiven Release**: Oktal (`644`, `0644`
+  oder `0o644`), `0o000`–`0o777`. `setuid`, `setgid` und `sticky` lehnt der
+  Daemon ab (eine `4755`-Datei im Docroot ist eine Rechteausweitung, keine
+  Reparatur), ebenso einen Symlink (sein Ziel gehört jemand anderem) und das
+  Release-Wurzelverzeichnis. Das Web parst die Oktalzahl selbst, damit ein
+  Tippfehler als `422` mit Begründung auf der Seite landet und den Daemon nie
+  erreicht; der Daemon prüft dieselbe Grenze erneut. Jede Änderung steht als
+  `file_chmod` mit Pfad und Modus im Audit-Log.
+
+* **Datei-Upload in den Dateimanager** (Welle 10, Punkt 51 — der Upload-Teil).
+  Ein Formular auf `/sites/{slug}/files` lädt eine Datei in das angezeigte
+  Verzeichnis des **aktiven** Releases. Das Web streamt
+  `multipart/form-data` in 512-KiB-Blöcken über vier typisierte Operationen
+  (`SiteFileUploadBegin`, `SiteFileUploadChunk`, `SiteFileUploadCommit`,
+  `SiteFileUploadAbort`); der Daemon staged die Bytes in `<root>/uploads`
+  (root-only, wird beim Start geleert) und veröffentlicht sie erst beim Commit:
+  Scratch-Datei im Zielverzeichnis, `0644`, Eigentümer des Verzeichnisses,
+  `hard_link` unter den Zielnamen. Ein vorhandener Name wird **nicht**
+  überschrieben, das Ziel läuft durch denselben Jail wie der Dateibrowser, nur
+  der Basisname des `filename` wird verwendet, und das Limit ist 64 MiB
+  (`client_max_body_size`, `MAX_UPLOAD_BYTES`) auf allen drei Ebenen. Jeder
+  Fehler bricht ab und räumt die Staging-Datei; Audit `file_upload` mit Pfad
+  und Größe.
+
+* **Integritätsmanifest je Release** (Welle 8, Punkt 38). Nach jedem Deploy
+  (ZIP, Git, Restore) schreibt `paneld` `<site_root>/manifests/<release>.json`
+  mit SHA-256, Größe und Pfad jeder regulären Datei — außerhalb des Docroots.
+  `/sites/{slug}/integrity` vergleicht den aktiven Release über denselben Jail
+  wie der Dateimanager und zeigt **neu**, **geändert** und **fehlt** (Zähler
+  vollständig, Listen auf 200 gekürzt); Grenzen sind 20 000 Dateien und 512 MiB,
+  darüber sagt die Seite den Grund statt minutenlang zu hashen. „Manifest neu
+  aufnehmen“ schreibt den aktuellen Stand neu, ist **admin**-only und steht als
+  `integrity_accept` im Audit-Log. `panelctl integrity <slug>` gibt dieselben
+  Zeilen aus (Exit 0 = unverändert, 2 = Abweichung), und der Alarm
+  `integrity:<slug>` läuft in einem eigenen Lauf alle sechs Stunden über die
+  vorhandene Notify-Pipeline — nur für Sites, die ein Manifest haben. Ein
+  Manifest ist eine Diagnose, keine Signatur: wer den Release schreiben darf,
+  darf auch das Manifest schreiben.
+
+* **WordPress-Härtung aus dem Preset** (Welle 10, Punkt 50). Eine statische Site
+  mit PHP und dem Preset `wordpress` bekommt vier Regeln in den Vhost, ohne
+  Plugin und ohne Datei im Release: `xmlrpc.php` antwortet `403` (die REST-API
+  bleibt erreichbar), `wp-config.php`, `readme.html` und `license.txt` werden
+  nicht ausgeliefert, in `wp-content/uploads/` wird kein PHP ausgeführt, und
+  `wp-login.php` ist auf **5 Anfragen pro Minute und Client** begrenzt (`429`,
+  `burst=10`) — über eine eigene `limit_req`-Zone `kodimans_<slug>_login`, die
+  im bestehenden `conf.d`-Fragment mitgeschrieben wird. Das Preset **ist** die
+  Entscheidung: kein zusätzliches Häkchen, keine Migration, und ein Deploy kann
+  die Regeln nicht überschreiben. Die WordPress-Seite zeigt, ob die Härtung
+  aktiv ist, und nennt jede Regel — oder sagt, welches Preset fehlt.
+  Ohne PHP bleibt es beim bisherigen Verhalten (`\.php$` → `404`).
+
+* **SSH-Einstellungen des Hosts** (`/security/ssh`, Welle 10, Punkt 49). Port,
+  `PasswordAuthentication`, `PermitRootLogin` und `MaxAuthTries` als eigenes
+  Fragment `<sshd_dir>/kodimans-ssh.conf` — das Panel schreibt nie in
+  `sshd_config` selbst. Vor jedem Reload läuft `sshd -t`; lehnt sshd die Datei
+  ab, wird die vorherige **byte-genau** zurückgeschrieben und die Seite nennt
+  den Grund. Die Seite zeigt zwei Spalten: was das Panel schrieb und was
+  `sshd -T` tatsächlich anwendet — eine spätere Drop-in-Datei der Distribution
+  gewinnt, und der Unterschied steht als Hinweis darunter. Port 80/443 werden
+  abgelehnt (die gehören nginx), `MaxAuthTries` ist auf 1–10 begrenzt; ein
+  Portwechsel öffnet **keine** Firewall-Regel — die Seite sagt das, statt still
+  einen Port zu öffnen. Dazu die autorisierten Schlüssel von root als Typ und
+  Kommentar (nie der Schlüsselkörper) und ein Hinweis auf das Auth-Log für die
+  letzten Anmeldungen. Lesen darf jede Rolle, Schreiben braucht Schreibrecht;
+  jede Änderung steht als `ssh_save` im Audit-Log. Ein Host ohne `sshd` (Dev,
+  Container) bekommt `available: false` mit Begründung statt einer Fehlerseite.
+
+* **Website-Schutz je Site** (Welle 10, Punkt 48). Das Formular „Site
+  bearbeiten“ hat ein Fieldset „Website-Schutz“ mit drei Schaltern, die alle
+  reines nginx sind und damit vor jedem Reload durch `nginx -t` geprüft werden:
+  `methods` erlaubt nur `GET`, `HEAD`, `POST` und `OPTIONS` (alles andere
+  antwortet `405`), `guard_paths` liefert `wp-config.php` sowie `*.sql`,
+  `*.bak`, `*.old`, `*.orig`, `*.swp`, `*.zip`, `*.tar.gz` und `*.tgz` nie aus
+  (`403`), `block_scanners` weist leere User-Agents und zwölf fest im Binary
+  stehende Scan-Werkzeuge (`sqlmap`, `nikto`, `nmap`, `masscan`, `acunetix`,
+  `nessus`, `wpscan`, `dirbuster`, `gobuster`, `nuclei`, `zgrab`, `morfeus`)
+  ab. Die User-Agent-Klasse ist ein `map` im `http`-Kontext und reist im
+  bestehenden Fragment `conf.d/kodimans-limits.conf` mit — eine Datei, ein
+  Include, keine Variable ohne Definition; ein ausgeschalteter Schalter
+  hinterlässt weder Fragment noch `if`. Bewusst nicht dabei: Freitext-Regexe,
+  ModSecurity/CRS und eine globale Referrer-Sperre (die deckt `hotlink` für
+  Assets; global bräche sie mehr, als sie schützt). Ein Vhost ohne
+  Schutz-Angabe bleibt Byte für Byte derselbe — das Feld ist `Option` mit
+  `serde(default)`.
+
+* **Statistik-Verlauf** (Welle 10, Punkt 47). `/sites/{slug}/stats/history`
+  beantwortet die Frage, die die Live-Statistik nicht kann: „wie war der letzte
+  Monat?“. Der Daemon rechnet alle zehn Minuten die letzten acht Tage des
+  Access-Logs nach und merged das Ergebnis in `<root>/stats/<slug>.log` — ein
+  Tag wird dabei **ersetzt**, nie doppelt gezählt, also ohne Offset-Buchhaltung
+  und ohne Zustand nach einem Neustart; geschrieben wird nur, wenn sich etwas
+  geändert hat, und zwar über `…tmp` + `rename`. Eine Zeile je Tag mit Requests,
+  Bytes, 4xx, 5xx, Besuchern und Crawler-Zugriffen, nur Tage mit Traffic,
+  Aufbewahrung 90 Tage relativ zum neuesten Tag, Datei `0600`, Verzeichnis
+  `0700`. Die Seite zeigt Fenster 7/30/90 mit Balken je Tag, Summen, Ø pro
+  aktivem Tag, Fehlerquote und Crawler-Anteil; `?format=csv` exportiert genau
+  diese Zeilen. Gespeichert werden **nur Zähler** — die Besucherspalte ist die
+  Anzahl der Tages-Hashes, nie eine Adresse und nie ein Hash. Ältere Daemons
+  beantworten den neuen Request nicht; die Seite sagt dann, dass sie den Verlauf
+  nicht lesen konnte, statt eine leere Tabelle zu behaupten.
+
+* **Analyse der Site-Statistik** (Welle 8, Punkt 37). `/sites/{slug}/stats`
+  zählt aus demselben Access-Log wie bisher, aber mehr: Statusklassen (1xx–5xx)
+  mit Anteil und Balken, Top-Referrer, Top-Clients, Top-404 und Besucher je Tag.
+  Ein `Referer` wird auf **seinen Host** gekürzt — `example.com/suche` und
+  `example.com/kontakt` sind eine Quelle, ein Request ohne `Referer` heißt
+  `(direkt)`; ein User-Agent wird auf einen Namen reduziert (`Chrome`, `curl`,
+  `Googlebot`), Crawler tragen eine Marke, und `crawler_share` nennt ihren Anteil
+  in Prozent. Die **Unique Visitors** sind FNV-1a-Hashes aus Site, Tag und
+  Adresse: gezählt wird nur die Mächtigkeit der Menge, weder Adresse noch Hash
+  verlassen den Daemon, im Bericht steht eine Zahl je Tag — und der Slug salzt
+  den Hash, damit dieselbe Adresse auf zwei Sites zwei Besucher ist. Je Liste
+  bleiben zehn Zeilen bei stabiler Sortierung (Treffer, dann alphabetisch),
+  `skipped` und das Fenster 1/7/30 Tage sind unverändert. `?format=csv` lädt die
+  Tages-Tabelle als Datei (RFC 4180, CRLF, Felder escapt, Formeln neutralisiert);
+  der Export geht durch denselben `Request::SiteStats` wie die Seite, damit
+  gelesene und heruntergeladene Zahlen nicht auseinanderlaufen. Die Summen der
+  alten Felder (`requests`, `bytes`, `client_errors`, `server_errors`) sind
+  unverändert — dieselbe Logdatei liefert dieselben Zahlen, und ein älterer
+  Daemon ohne die neuen Felder lässt die Seite einfach ohne die neuen Tabellen.
+
+* **Ein-Klick-Vorlagen und ein Katalog im Panel** (Welle 9, Punkt 46). `/docker`
+  zeigt jede Vorlage als eigene Karte mit Image, Ports, Verzeichnissen und
+  Umgebung — und mit einem eigenen Formular. „Installieren“ legt den Container
+  an und startet ihn; bleibt das Namensfeld leer, leitet der Daemon den Namen
+  ab (`<präfix><vorlage>-1`, dann `-2`, … bis zum ersten freien) und prüft die
+  Kollision **vor** dem Anlegen der Host-Verzeichnisse. Der Browser schickt
+  weiterhin nur Vorlage, Name und Tag. Dazu bringt das Panel einen eigenen
+  Katalog mit (`panel-system::catalog`: nginx, redis, adminer, whoami), der ohne
+  Eintrag in `panel.toml` installierbar ist: zustandslose Images ohne
+  Zugangsdaten, Ports nur auf `127.0.0.1`. Eine `[[docker_templates]]`-Vorlage
+  gewinnt gegen den Katalog-Eintrag desselben Namens, damit nicht zwei Karten
+  mit einer Beschriftung dasselbe Formular öffnen; Datenbanken bleiben in
+  `panel.toml`, weil sie ein Passwort brauchen und ein Klartext-Secret nicht in
+  den Quelltext gehört. Ohne `docker_allowed_prefixes` stehen die Karten weiter
+  da, aber ohne Knopf — was möglich wäre, ist die Information. `panelctl docker
+  create --template nginx` funktioniert ohne `--name` (derselbe abgeleitete
+  Name). Der Katalog selbst ist getestet: `cargo test` schickt jeden Eintrag
+  durch dieselben Prüfungen wie eine Vorlage aus `panel.toml`.
+
+* **Erreichbarkeit und Dienst-Zustand** (Welle 8, Punkt 36). Ein eigener Thread
+  im Daemon prüft alle 60 s je Site `http://127.0.0.1:<port>/` mit
+  `Host: <domain>` (5 s Timeout, höchstens acht Sites je Lauf) und je Unit des
+  Dienst-Katalogs `systemctl is-failed`. `/sites` bekommt die Spalte
+  „Erreichbarkeit“ (Punkt + Antwortzeit), `/monitoring` eine Karte mit Zustand,
+  Antwortzeit, Fehlschlägen und dem letzten Erfolg sowie den fehlgeschlagenen
+  Diensten. Drei Fehlschläge in Folge melden `site-down:<slug>` (Warning), ein
+  fehlgeschlagener Dienst `unit-failed:<unit>` (Critical für
+  `nginx`/`paneld`/`mariadb`/`panel-web`, sonst Warning); der nächste Erfolg
+  schließt das Thema wie bei den übrigen Alarmen. Beide Seiten lesen nur den
+  Cache — keine Anfrage wartet auf einen Site-Timeout, ein älterer Daemon ohne
+  `Request::Uptime` lässt die Spalte neutral. `panelctl uptime` druckt denselben
+  Stand und endet mit Code 2, wenn etwas unten ist. Der Smoke-Test liest das als
+  eigenen Schritt und wartet dabei die erste Probe-Runde ab (bis 90 s), statt an
+  „the first probe round has not finished yet“ zu scheitern — genau das passierte
+  im ersten VM-Lauf. Kein Verlauf in V1, `metrics.log` bleibt unverändert.
+
+* **Docker-Auslastung, Volumes und Netzwerke** (`/docker`). Die Container-Tabelle
+  bekommt eine Spalte „Auslastung“: je laufendem Container ein Messpunkt aus
+  `docker stats --no-stream` (CPU in Prozent, RAM mit Grenze), ein gestoppter
+  Container zeigt `—` statt einer erfundenen Null. Darunter eine Karte
+  „Volumes und Netzwerke“ aus `docker volume ls` (Name, Treiber, Pfad) und
+  `docker network ls` (Name, Treiber, Geltungsbereich), gekappt auf 50 Zeilen je
+  Liste — der Rest steht als Satz daneben. Alle drei Aufrufe sind **nur lesend**
+  und dürfen die Seite nicht kaputt machen: ein alter Daemon ohne `stats`, ein
+  fehlendes Recht oder ein Timeout wird zu einer Zeile neben der Liste, die
+  Container bleiben stehen. `docker volume rm`/`prune` und `daemon.json` bleiben
+  bewusst der Shell — das eine löscht Daten unwiederbringlich, das andere gilt
+  für jeden Container auf dem Host. `panelctl docker inventory` zeigt dieselben
+  Zeilen ohne Browser, `verify-vm.sh` liest den Befehl als eigenen Schritt (ohne
+  docker nur eine Notiz).
+* **`uptime-drill.sh`** (`packaging/proxmox/`). Der VM-Nachweis für Punkt 36 als
+  Skript: `systemctl kill -s KILL` auf eine Unit, warten bis `panelctl uptime`
+  sie als `failed` meldet, `systemctl start`, warten bis sie wieder `active` ist
+  — mit `trap`, damit ein Abbruch die Unit nicht unten lässt. Die Annahme aus dem
+  Plan („`kill -STOP` → `unit-failed`“) war falsch: ein eingefrorener Prozess
+  bleibt für systemd `active`, das sieht nur die HTTP-Probe (`site-down`). Der
+  Drill trennt die beiden Signale und `verify-vm.sh` liest `panelctl uptime`
+  zusätzlich als eigenen Schritt. Auf der Test-VM durchgelaufen: `before` active
+  → `failed` (die nächste Runde sah es) → `active`, `drill passed`. Derselbe
+  Lauf belegt die Site-Seite: `systemctl stop nginx` bei laufender Site `demo`
+  ergab nach drei Runden `demo  down  3 failed in a row`, Exit 2, und nach
+  `systemctl start nginx` wieder `demo  up  1 ms`, Exit 0. `push-and-test.sh`
+  kopiert das Skript mit und ruft es nach `verify-vm.sh` auf, abschaltbar über
+  `--skip-drill` — es läuft zuletzt, weil es nginx absichtlich killt.
+* **`panelctl docker inventory`**. Die drei neuen Messungen (`docker stats`,
+  `volume ls`, `network ls`) waren bisher nur über die Seite zu sehen, also nur
+  mit Sitzung. Der Unterbefehl druckt dieselben Zeilen in eine SSH-Sitzung:
+  Auslastung je gemessenem Container, dann beide Listen mit Anzahl, am Ende der
+  Satz des Daemons über einen fehlgeschlagenen Aufruf. Er liest ausschließlich;
+  `docker list` bleibt die Container-Tabelle.
+
+* **Härtungs-Check** (`/security`). Zwölf Prüfungen, die ausschließlich lesen:
+  SSH-Login per Passwort und als root (`sshd -T`), Bindeadresse des Panels,
+  Rechte von `panel.toml` und `panel.db`, Zertifikat und Restlaufzeit je Site
+  (aus `sites-enabled`), `ufw` inklusive offener Datenbank-Ports,
+  fail2ban-`sshd`-Jail, offene Panel-Updates, Alter der jüngsten Sicherung,
+  zweiter Faktor der Admin-Konten und PHP-Wartungsende gegen eine Tabelle im
+  Code (Stand 2026-12-03, keine Netzabfrage). Jeder Befund nennt Grund und
+  Handlung; die Seite sortiert `critical → warn → ok`, die Karte auf `/` zählt.
+  **Kein Auto-Fix**: die Operation ist `Request::SecurityAudit`, sie schreibt
+  nichts. Eine Prüfung, die nicht laufen konnte, ist eine Warnung — nicht
+  „in Ordnung“. Die Konten liegen in `panel.db`, die `paneld` nie öffnet,
+  deshalb reicht `panel-web` Name und bestätigten zweiten Faktor im Request
+  mit; die elf Host-Prüfungen werden im Daemon eine Minute gecacht, damit die
+  Zählkarte nicht bei jedem Aufruf `openssl` je Site startet.
+
+* **Rate-Limits je Site.** Das Site-Formular kennt drei Zahlenfelder
+  (Anfragen/Sekunde, Burst, gleichzeitige Verbindungen); `paneld` rendert daraus
+  `limit_req … nodelay` und optional `limit_conn`, beide mit Status **429** — 503
+  würde „Server kaputt“ behaupten. Die Zonen selbst gehören in den `http`-Block,
+  den das Distributionspaket besitzt; statt dort zu schreiben, legt `paneld` je
+  Site ein Fragment unter `<paneld>/limits/<slug>.conf` ab und daraus die
+  geladene Datei `conf.d/kodimans-limits.conf`. Zwei Sites teilen sich keine
+  Zone (eine Zone trägt genau eine Rate), `SiteRemove` räumt mit auf, ein
+  fehlgeschlagenes `apply` stellt die Zonendatei byteweise zurück, und eine
+  Produktions-Installation ohne `conf.d`-Include bekommt einen Fehler mit Pfad
+  statt einer Begrenzung, die nichts begrenzt.
+* **SQL-Konsole, nur lesend** (`/databases/{slug}/sql`, Admin/Operator). Ein
+  `SELECT`/`SHOW`/`DESCRIBE`/`EXPLAIN`/`TABLE`/`WITH … SELECT` pro Abfrage,
+  höchstens 200 Zeilen, 128 KiB Ausgabe, zehn Sekunden Wanduhr (`timeout(1)`).
+  Der Guard lehnt ein zweites Statement, Kommentare, `OUTFILE`/`DUMPFILE`,
+  `FOR UPDATE` **und jeden Backslash** ab: der `mysql`-Client führt `\!` als
+  Shell-Befehl aus, und `paneld` läuft als root. String-Literale werden beim
+  Prüfen übersprungen, damit `WHERE action = 'delete'` kein `DELETE` ist. Das
+  Statement geht über stdin, die Datenbank über `argv`; jede Zelle wird escapt,
+  `NULL` bleibt `NULL`, und der Audit-Log bekommt die gekürzte Abfrage
+  (`database_query`) — nicht ihre Daten.
+* **Pfadregeln im Reverse-Proxy.** Eine Site kann zusätzlich zum Haupt-Upstream
+  Pfade an andere Ziele geben (`/api/ 127.0.0.1:9000`, `/ws/ …`), höchstens
+  acht, mit Pfad **und** Endung `/` (sonst fängt `/api` auch `/apix`) und ohne
+  `//`, `..` oder Metazeichen. Ein Wechsel des Haupt-Upstreams verliert sie
+  nicht: sie liegen in einer eigenen Spalte (`sites.proxy_routes`, Migration
+  0011) und nicht in der Enum-Variante. Gerendert wird je Regel ein `location`
+  vor dem Catch-all, mit denselben Proxy-Headern, WebSocket-Upgrade und
+  Timeouts; `proxy_pass` trägt keinen URI-Teil, der Pfad bleibt also erhalten.
+  Eine statische Site lehnt Regeln ab — im Formular und im Daemon.
+
+### Behoben
+
+* **Der ssh-Kanal blieb nach einem erfolgreichen VM-Lauf offen** (`push-and-test.sh`
+  hing bei `==> base packages`, während der Gast längst `VM test passed` meldete).
+  Ursache war nicht ein Schritt, sondern die Ausgabeumleitung in
+  `vm-bootstrap.sh`: `exec > >(tee -a "$log") 2>&1` macht den `tee` zum Kind der
+  Shell, und jeder Prozess, der das Skript überlebt, hält das Schreibende dieser
+  Pipe — `ssh` wartet dann auf ein EOF, das erst mit dem letzten Enkel kommt. Auf
+  der Test-VM gemessen: ein `setsid sleep 20 &` hinter derselben Umleitung ließ
+  `ssh` 20 s länger warten, mit `>/dev/null` beim Kind kehrte es sofort zurück.
+  Jetzt merkt sich das Skript die PID der Substitution (`tee_pid=$!`), schließt
+  am Ende über einen `EXIT`-Trap die eigene Pipe und beendet den `tee` nach
+  höchstens 1 s Karenz; der Trap läuft auch über `die`. Derselbe Aufruf kehrt
+  damit in Sekunden zurück, unabhängig davon, was im Gast weiterläuft.
+
+* **„Speichern“ unter `/settings` scheiterte auf dem Server an einem
+  Read-only-Dateisystem.** Nach dem 405 kam der nächste echte Klick: „Die Datei
+  /etc/kodimans/panel.toml ließ sich nicht schreiben: i/o error on
+  /etc/kodimans/panel.toml.tmp: Read-only file system (os error 30)“. Richtig so
+  — `panel-web` läuft als `panelweb`, und `ProtectSystem=strict` macht `/etc` für
+  diese Unit read-only. Statt `/etc/kodimans` an die UI zu geben (ein
+  kompromittiertes Frontend könnte dann `profile`, `root`, `sites_enabled` oder
+  `php_etc` umlenken, die der Daemon als root auflöst), rendert die UI das
+  Dokument jetzt nur noch und schickt es als `Request::ConfigWrite` an `paneld`;
+  geschrieben wird es von der Unit, die es ohnehin liest. `paneld.service` hat
+  `/etc/kodimans` in `ReadWritePaths`, `panel-web.service` ausdrücklich nicht —
+  `smoke-test.sh` und `verify-vm.sh` prüfen beide Richtungen, die Web-Tests
+  prüfen, dass die Datei nach einem Speichervorgang unverändert ist und der
+  gerenderte Text im Request steht. `/notifications` geht denselben Weg; ohne
+  erreichbaren Daemon meldet die Seite den Fehler, statt `stored` zu behaupten.
+  Ein `ConfigWrite` ohne `profile` wird abgelehnt, damit kein Dokument
+  entsteht, das stillschweigend auf `local-nginx` zurückfällt.
+* **„Speichern“ unter `/settings` endete in einem 405.** Das Formular schickte
+  auf `/settings`, diese Route beantwortet aber nur `GET` (gespeichert wird
+  unter `/settings/save`) — der Browser sah „Method Not Allowed“, und in
+  `panel.toml` landete nichts. Die Handler-Tests hatten den Fehler nicht
+  gefunden, weil sie `/settings/save` direkt aufriefen statt das Formular zu
+  benutzen. Ein neuer Test rendert die Seite, nimmt die `action` aus dem Markup
+  und postet genau dorthin; ein zweiter prüft für alle Seiten mit Formularen,
+  dass hinter jeder gerenderten `action` eine `POST`-Route liegt (falscher
+  CSRF-Token, also ohne Nebenwirkung). Alle übrigen Formulare waren in Ordnung.
+
+* **Der VM-Lauf schwieg, obwohl der Gast weiterarbeitete** (`push-and-test.sh`,
+  3.12.2026). Das Protokoll blieb nach `==> base packages` bei 76 Byte stehen, der
+  Lauf wurde als Hänger abgebrochen — im Gast lief er weiter und endete mit
+  `VM test passed`. Die Ursache ist die Pufferung, nicht ein Schritt: `ssh` ohne
+  `-t` gibt dem Gast eine Pipe, deren stdio blockgepuffert ist, also kommt minutenlang
+  nichts an, während `apt`/`cargo` arbeiten. `stream_guest` fordert deshalb ein PTY
+  (`ssh -tt`), filtert die CRLF-Zeilenenden mit `tr -d '\r'` und reicht die Zeilen
+  sofort an den Log weiter; `sudo -n` gehört dazu, weil ein PTY ein unkonfiguriertes
+  `sudo` nach einem Passwort fragen ließe, statt zu scheitern. Zusätzlich schreibt
+  `step` die Laufzeit mit (`==> smoke test (+7m12s)`), und ein Heartbeat setzt alle
+  30 Sekunden eine Zeile in den Log, solange ein langer Schritt läuft — damit ist
+  Stille eine Aussage über den Kanal und nicht über den Build. Der Heartbeat wird in
+  `close_log` zuerst beendet, sonst hielte er das Schreibende der Pipe offen (genau
+  der Hänger, der mit `close_log` schon behoben war). Scheitert ein Schritt, holt das
+  Skript die letzten 60 Zeilen von `/var/log/kodimans-vm-test.log` aus dem Gast, weil
+  apt/dpkg/systemd ihre Diagnose dorthin schreiben und nicht auf stdout.
+
+* **Fremde `log-opts` in `daemon.json` wurden nicht benannt** (`/docker/daemon`,
+  Welle 9, Punkt 42). Eine Datei mit `{"log-opts": {"max-size": "10m",
+  "tag": "{{.Name}}", "compress": "true"}}` behielt beim Speichern `tag` und
+  `compress`, die Seite und `panelctl docker daemon` schwiegen aber darüber —
+  obwohl CHANGELOG und Roadmap zusagen, dass fremde Schlüssel stehen bleiben
+  **und benannt werden**. `Settings::other_log_opts` sammelt jetzt jeden
+  `log-opts`-Schlüssel außer `max-size`/`max-file` (sortiert, im IPC-Feld
+  `other_log_opts` mit `#[serde(default)]`, damit ältere Clients weiter
+  deserialisieren); die Seite schreibt „In `log-opts` bleiben zusätzlich stehen:
+  …“, `panelctl` druckt `untouched log-opts: compress, tag`. Gefunden vom
+  VM-Durchlauf, nicht von den Unit-Tests.
+
+## [0.2.7] - 2026-12-02
+
+### Hinzugefügt
+
+* **Docker-Images: sehen, ziehen, löschen.** `/docker` zeigte bisher nur
+  Container; wer ein Image brauchte, musste auf die Shell. Jetzt listet
+  `DockerStatus` zusätzlich `docker images` (ID, Repository, Tag, Größe, Alter —
+  eine `<none>`-Schicht bleibt über ihre ID adressierbar), `DockerImagePull`
+  zieht eine Referenz und `DockerImageRemove` löscht sie. Zwei Entscheidungen
+  sind festgehalten: **ein Pull wartet nie auf eine Seite.** Er läuft als
+  eigene transiente Unit (`kodimans-docker-pull-<slug>`, `systemd-run
+  --collect`), und die Seite liest danach `ActiveState` und den Journal-Tail —
+  dieselbe Form, die `/update` für `apt-get` benutzt; ein zweiter Pull derselben
+  Referenz wird abgelehnt, solange der erste läuft. **`rmi` läuft nie mit
+  `--force`** und wird abgelehnt, solange ein Container das Image benutzt: ein
+  Container, dessen Image verschwindet, ist eine Seite, die über ihren Inhalt
+  lügt. Die Referenz wird gegen die aktuelle Liste aufgelöst — die Seite darf
+  veralten, der Runner bekommt nie die Eingabe. Beides ist Admin-Sache (ein
+  Image gehört dem Host, keine Allowlist grenzt den Docker-Store ein) und steht
+  im Audit-Log (`docker_image_pull`, `docker_image_remove`).
+
+* **Compose-Stapel — die Datei schreibt der Daemon, nie der Browser.**
+  `docker_stacks` in `panel.toml` beschreibt einen Stapel als Liste von
+  Diensten (Image, Tag, Ports, Container-Pfade, `KEY=value`); `paneld` erzeugt
+  daraus `<root>/compose/<stapel>/docker-compose.yml` und fährt ihn mit den
+  drei Verben `up -d`, `down` und `restart`. Dass es **keinen** YAML-Editor
+  gibt, ist die eigentliche Entscheidung: `privileged`, `network_mode: host`,
+  `cap_add`, `devices` und jeder Bind-Mount wären eigene Prüfungen, und ein
+  vergessener Schlüssel wäre root über ein Formular — bei `docker.sock` als
+  Nachbar. Die Werte laufen deshalb durch dieselben Validatoren wie eine
+  Vorlage (Ports nur an `127.0.0.1`), jede Host-Seite eines Verzeichnisses ist
+  relativ (`./<dienst>/<n>`) und wird vor dem Lauf angelegt, `depends_on` folgt
+  der Reihenfolge in der Datei. `up` prüft die erzeugte Datei vorher mit
+  `docker compose config --quiet`, jeder Lauf geht als
+  `kodimans-compose-<stapel>` an `systemd-run`, weil `up` Images ziehen darf.
+  Fehlt das Compose-Plugin (auf Debian `docker-compose-v2`), sagt die Karte das
+  und bietet keine Knöpfe; fehlt der Präfix in `docker_allowed_prefixes`, sagt
+  sie ebenfalls, warum die Container-Tabelle für diese Container keine
+  Starten/Stoppen-Knöpfe hat. Ohne Browser: `panelctl docker images`,
+  `docker pull <ref>`, `docker rmi <ref>` und
+  `docker compose list|up|down|restart`.
+
+* **`/system` — Prozesse, Datenträger, Netz-Diagnose.** Der Abgleich mit aaPanel
+  ließ hier die größte Betriebslücke: Ohne SSH war nicht zu sehen, was die CPU
+  hält und ob ein Port überhaupt erreichbar ist. `ProcessList` liest
+  `/proc/<pid>/{stat,status}` (Benutzer über `/etc/passwd`, `utime+stime` in
+  Millisekunden, RSS aus der Seitengröße), sortiert nach verbrauchter CPU-Zeit
+  und sagt „x von y" statt eine endlose Tabelle zu bauen. `ProcessKill{pid,force}`
+  ruft `kill(2)` **direkt** — kein `sh`, kein Quoting — und verweigert PID 1,
+  den Daemon selbst und eine feste Namensliste (`systemd`, `init`, `sshd`,
+  `paneld`, `panel-web`, `mysqld`, `mariadbd`): ein `SIGKILL` auf eine Datenbank
+  ist Datenverlust, auf `sshd` eine Aussperrung. Nur Admins, jede Aktion im
+  Audit-Log. `DiskList` filtert `/proc/mounts` gegen virtuelle Dateisysteme
+  (`tmpfs` meldet den RAM, keine Platte), `NetProbe{target,port}` löst über
+  `ToSocketAddrs` auf oder öffnet eine TCP-Verbindung mit 3 s Timeout — ein
+  abgelehnter Port ist ein Bericht, kein Fehler. Bewusst **kein** ICMP: rohe
+  Sockets gehören nicht in ein Panel.
+
+* **Dateimanager schreibt.** `/sites/{slug}/files` konnte nur lesen; wer eine
+  Zeile in `robots.txt` ändern wollte, musste neu deployen. Neu:
+  `SiteFileMkdir`, `SiteFileWrite{text}`, `SiteFileRename{from,to}` und
+  `SiteFileDelete` (Antwort `FileChanged`). Alle vier laufen durch denselben
+  Jail wie das Lesen: `..` und Steuerzeichen werden abgelehnt, der Elternpfad
+  wird per `walk` **ohne** Symlink-Folgen aufgebaut, und ein Ziel, das eine
+  Verknüpfung ist, wird verweigert — sonst würde ein Schreibvorgang die Freigabe
+  verlassen. Grenzen: 256 KiB Text (darüber „lokal ändern und deployen"),
+  `mkdir` genau eine Ebene, Löschen **nicht** rekursiv (ein volles Verzeichnis
+  ist eine Antwort, kein erzwungenes `rm -r`), Umbenennen überschreibt nie.
+  Jede Aktion steht im Audit-Log, jede Ablehnung erscheint als `422` mit ihrem
+  Grund.
+
+* **Weiterleitung und Hotlink-Schutz je Site.** `VhostOptions` trägt jetzt
+  `redirect: Option<Redirect>` und `hotlink: bool`. `Redirect::parse` prüft
+  Schema (`http(s)://`), Länge und **jede** Variable gegen eine Whitelist
+  (`$request_uri`, `$uri`, `$host`, `$args`, `$is_args`, `$scheme`) — ein
+  Tippfehler würde sonst still zu einer leeren Zeichenkette und die Seite
+  umleitungslos umleiten. Gerendert wird `location / { return 301|302 …; }`
+  statt eines `return` auf Server-Ebene, damit die ACME-Challenge und die
+  `.git`/`.env`-Sperre wirksam bleiben und eine Weiterleitung die
+  Zertifikatserneuerung nicht bricht. Der Hotlink-Schutz teilt sich die
+  `location` mit dem Asset-Cache (`valid_referers`, `$invalid_referer → 403`):
+  zwei Regex-Locations für dieselbe Dateiliste würden einander verdecken.
+
+* **`panelctl docker create` — derselbe Weg wie das Formular, ohne Sitzung.**
+  `docker list` und `docker remove` hatten kein Gegenstück für das Anlegen; wer
+  ohne Browser arbeitet, musste `docker run` von Hand nachbauen (und dabei die
+  Regeln der Vorlage umgehen). `panelctl docker create --template nginx --name
+  web-1 [--tag 1.27]` schickt `Request::DockerCreate` und meldet den neuen
+  Container mit ID und Zustand; ohne `--tag` entscheidet die Vorlage. Bild,
+  Ports und Verzeichnisse kommen weiterhin nur aus `panel.toml`.
+
+* **`/docker` erklärt ein fehlendes Formular.** Bisher verschwand das
+  Anlege-Formular ohne `docker_templates` (oder ohne
+  `docker_allowed_prefixes`) wortlos — auf einem frisch installierten Host sah
+  es aus, als könne das Panel keine Container anlegen, obwohl in der Datei nur
+  zwei Schlüssel fehlten. Jetzt steht dort, welcher der beiden fehlt, mit
+  Beispiel und dem Hinweis auf `panelctl docker create`. Lesende Konten und
+  Hosts ohne erreichbaren Daemon sehen den Hinweis nicht (dort ist nicht die
+  Konfiguration das Problem).
+
+* **Container anlegen — aber nur aus einer Vorlage.** `/docker` konnte bisher
+  starten, stoppen und neu starten. Neu beschreibt `docker_templates` in
+  `panel.toml` Image, Tag, Ports, Umgebung und Container-Pfade; das Formular
+  wählt Vorlage, Name und Tag (`Request::DockerCreate`, Audit
+  `docker_create`). Image, Ports und Host-Pfade kommen nie aus dem Browser:
+  Ports müssen an `127.0.0.1` binden (Docker schreibt veröffentlichte Ports an
+  `ufw` vorbei), und die Host-Seite eines Verzeichnisses leitet `paneld` aus dem
+  Containernamen ab (`<root>/docker/<name>/<n>`, angelegt vor `docker run`).
+  Eine Vorlage kann damit weder `/`, `/etc` noch `docker.sock` binden, und ein
+  Name ohne erlaubtes Präfix wird abgelehnt, bevor irgendetwas angelegt wird.
+  `Config::validate` prüft jede Vorlage beim Start — eine Vorlage, die docker
+  ablehnen würde, wäre ein Knopf, der immer scheitert. `exec` und Compose
+  bleiben der Shell.
+
+* **`/docker` löscht jetzt auch — aber nur Gestopptes.** `docker rm` ersetzt den
+  Satz „`rm` bleibt der Shell“: das Löschformular erscheint nur bei einem
+  Container aus `docker_allowed_prefixes`, der nicht läuft (aufgeklappt über
+  `<details>`, ohne JavaScript), und der Daemon lehnt einen laufenden ab, bevor
+  er docker aufruft. `--force` gibt es nicht — ein Doppelklick kann damit keinen
+  laufenden Container treffen. Audit `docker_remove`.
+
+* **Updates für Panel und Docker (`/update`).** Neue Seite und zwei
+  IPC-Aufrufe (`UpdateStatus`, `UpdateStart`) zeigen die installierte und die
+  von apt angebotene Version von `kodimans-panel` und von Docker (`docker-ce`,
+  sonst `docker.io` — das installierte Paket gewinnt, weil beide
+  `/usr/bin/docker` mitbringen) und starten das Upgrade. Der Lauf ist
+  **abgekoppelt**: er startet als transiente systemd-Unit (`systemd-run`,
+  `kodimans-update-panel` bzw. `-docker`), weil ein Panel-Upgrade `paneld` neu
+  startet — eine synchrone Anfrage könnte ihr eigenes Ergebnis nie melden. Der
+  Befehl ist ein Argumentvektor ohne Shell, `--only-upgrade` für das Panel,
+  `install -y` für Docker (Installation ist dort das Ziel), mit
+  `DPkg::Lock::Timeout=120` gegen den Lock von `unattended-upgrades`. Die Seite
+  zeigt danach `ActiveState` und den Journal-Tail der Unit; ein zweiter Start
+  während eines Laufs und ein bereits aktuelles Ziel werden abgelehnt. Nur
+  Admins, Audit `update_start`. `docker` steht außerdem im Katalog von
+  `/services` (start/stop/restart).
+
+* **`panelctl update status|start`.** Dieselben zwei IPC-Aufrufe
+  (`UpdateStatus`, `UpdateStart`) von der Konsole aus: für Hosts ohne
+  Browsersitzung und für einen Nachweis, der ohne Passwort auskommt. `start`
+  gibt wie die Seite nur den Anstoß zurück und verweist auf
+  `journalctl -u kodimans-update-…`; Ziel ist Pflicht (`panel` oder `docker`),
+  es gibt keinen stillen Standard. Dazu `panelctl docker list` und
+  `panelctl docker remove <id>` — derselbe `rm`-Pfad wie das Formular, also
+  Allowlist und „nie `--force`“ an genau einer Stelle geprüft — sowie
+  `panelctl service list|start|stop|restart|reload <unit>` für den Katalog von
+  `/services` (der Daemon behält die Liste der erlaubten Units).
+
+* **Paketindex aktualisieren (`UpdateRefresh`, `panelctl update refresh`).**
+  Die Spalte „Verfügbar“ kommt aus dem Index, den `apt-get update` zuletzt
+  geschrieben hat. Ein gerade veröffentlichtes Paket tauchte deshalb gar nicht
+  erst auf — und ohne Angebot gab es auch keinen Knopf, also keinen Weg aus der
+  Seite heraus. `/update` hat jetzt „Index aktualisieren“: derselbe abgekoppelte
+  Lauf wie ein Upgrade, aber nur `apt-get update` in der transienten Unit
+  `kodimans-update-index`, ohne Installation, admin-only, Audit
+  `update_refresh`. Der Lauf steht wie die anderen im Journal-Tail der Seite.
+  Zusätzlich führt **jeder** Update-Lauf `apt-get update` als `ExecStartPre`
+  aus: der Kandidat wird weiterhin vor dem Start geprüft, aber die Installation
+  entscheidet nicht mehr auf einer Woche alten Listen. Läuft schon ein Lauf,
+  lehnen Refresh und Upgrade einander ab, statt um den dpkg-Lock zu
+  konkurrieren.
+
+### Behoben
+
+* **Neue Einträge im Dateimanager gehörten `root`.** `mkdir` und `write_text`
+  in `panel-system::files` legten Ordner und Dateien mit dem Benutzer des
+  Daemons an — auf der Test-VM stand ein über die Seite erzeugtes Verzeichnis als
+  `0755 root:root` da, und der Site-Benutzer (`www-data`) konnte danach weder
+  hineinschreiben noch die Datei ändern. Ein frischer Eintrag erbt jetzt den
+  Besitzer seines Elternverzeichnisses; das ist derselbe Gedanke, den
+  `ownership::chown_tree` für ganze Releases umsetzt, nur einen Eintrag groß. Ein
+  Test prüft, dass Ordner und Datei danach dem Elternverzeichnis gehören.
+
+* **Der Compose-Hinweis zitierte docks kompletten Hilfetext.** Fehlt
+  `docker-compose-v2`, antwortet `docker compose version` mit `unknown flag:
+  --short` **und** seinem Usage-Block auf stderr; die Stack-Karte zeigte beides,
+  also vier Zeilen Hilfe statt einer Diagnose. Der Hinweis nennt jetzt die erste
+  Zeile des Fehlers und den Paketnamen — der Usage-Block bleibt, wo er hingehört
+  (im Journal des Aufrufs). Der Stub im Test liefert dafür denselben
+  mehrzeiligen stderr wie das echte `docker`.
+
+* **Der Smoke-Test schrieb seinen Testschlüssel ans Dateiende.** Für die
+  Retention-Prüfung hängte `packaging/smoke-test.sh` ein `audit_keep_days = 1`
+  an `panel.toml`. Endet die Datei mit einer Tabelle — auf der Test-VM
+  `[[docker_stacks.services]]` aus dem Welle-6-Durchgang —, gehört der Schlüssel
+  beim Parsen zu dieser Tabelle statt zu `[audit]`, und `panel-web` startet
+  danach nicht mehr; der Lauf meldete das als Ausfall der Retention, nicht als
+  seinen eigenen Fehler. Der Schlüssel wird jetzt vor die erste
+  Tabellenkopfzeile gesetzt.
+
+* **Die Log-Seite hing am Host, nicht am Profil.** `hostlog` las `auth.log`,
+  `syslog` und fail2ban fest aus `/var/log` — auch im Sandkasten. Zwei Tests
+  fragten damit die Maschine ab statt den Code: auf dem Ubuntu-24.04-Runner
+  fehlte die Datei (grün), auf 26.04 gibt es sie — und die beiden Tests, die
+  ihr Fehlen erwarten, wurden rot. Die Pfade hängen jetzt an
+  `Layout::host_logs` (`/var/log` in Produktion, `<root>/host-log` im
+  Sandkasten), wie die nginx-Logs an `Layout::logs`; ein neuer Test schreibt
+  seine eigene `syslog` und liest sie. Im Sandkasten bleibt das Verzeichnis
+  leer, die Seite sagt dort „fehlt“ — dieselbe Antwort wie auf einem Host ohne
+  die Datei, nur reproduzierbar.
+
+* **`panelctl update status` verschwieg die Unit, die den Index auffrischt.**
+  Ein Lauf ohne Journal und ohne Zustand bekommt bewusst keine Karte — für
+  `kodimans-update-index` ist das aber genau der Zustand einer frischen
+  Installation, und ohne die Zeile erfährt niemand, dass `panelctl update
+  refresh` der Weg aus einer veralteten „Verfügbar“-Spalte ist. Statt der Karte
+  steht jetzt eine Zeile mit Unit-Namen und Befehl da; die Seite zeigt an
+  dieser Stelle den Knopf „Index aktualisieren“. `packaging/smoke-test.sh`
+  prüft genau diese Zeile und war deshalb auf `main` rot.
+
+* **`README.md` widersprach dem eigenen Stand.** Unter „Offen" standen
+  Query-Kill, Slow-Query-Log und SMTP als ausstehend, obwohl Welle 4 sie gebaut
+  hat und derselbe Text sie weiter oben als fertig beschreibt; die
+  Zwei-Faktor-Anmeldung fehlte in „Was heute funktioniert", obwohl sie unter
+  `/account/2fa` läuft. Beides korrigiert, die Lücken aus dem aaPanel-Abgleich
+  als Welle 5 in [`docs/ROADMAP.md`](docs/ROADMAP.md) nachgetragen.
+
+* **`panelctl docker remove` versprach einen Namen, den es nicht nimmt.** Die
+  Hilfe sagte „Container id or name“; `paneld` prüft aber `valid_id`
+  (Hex, 12–64 Zeichen) und lehnt `docker remove kodiman-web-1` mit „ist keine
+  Container-ID“ ab — auch auf der Test-VM reproduziert. Die Hilfe nennt jetzt
+  die ID aus `docker list`, und `README`/`INSTALL-UBUNTU` zeigen eine Kurz-ID
+  statt eines Namens im Beispiel.
+
+Vier Fehler, die erst der erste echte Durchlauf auf der Test-VM gefunden hat:
+
+* **`panelctl … | grep -q` panickte.** `SIGPIPE` bleibt in Rust ignoriert, also
+  wurde das nächste `println!` nach dem schließenden Leser zu
+  „failed printing to stdout: Broken pipe“ samt Backtrace. `panelctl` setzt den
+  Handler jetzt auf `SIG_DFL` zurück und endet wie jedes andere Unix-Werkzeug —
+  der Smoke-Test (`panelctl git key … | grep -q '^ssh-ed25519 '`) lief deshalb
+  auf 0.2.3 nicht durch.
+* **`panelctl service restart docker.service` wurde abgelehnt**, obwohl
+  `service list` die Unit kurz davor als steuerbar zeigte: der Katalog führt
+  `docker` (so postet es die Seite), die Shell tippt `docker.service`. Der
+  Suffix fällt jetzt vor der Prüfung weg — und die Sperre für `paneld`/
+  `panel-web` ebenfalls, sonst wäre `paneld.service` der eine Name, der an ihr
+  vorbeikäme.
+* **`panelctl docker remove <volle ID>`** antwortete „gibt es nicht (mehr)“,
+  weil nur die 12-stellige Kurz-ID aus `docker ps` akzeptiert wurde. Jetzt
+  zählt jeder Präfix, der genau einen Container trifft; mehrdeutige Eingaben
+  werden benannt statt geraten.
+* **Der Journal-Tail auf `/update` zeigte Rauschen**: die `\r`-Fortschrittszeile
+  von dpkg („(Lese Datenbank … 5%…100%)“) stand als eine absurde Zeile da, und
+  nach `--collect` protokollierte systemd wiederholt „Failed to open
+  /run/systemd/transient/…“, was wie ein Fehlschlag aussah. Beides fällt jetzt
+  heraus, die Zeile behält ihr letztes Fortschrittssegment.
+
+Dazu ist `packaging/smoke-test.sh` wiederholbar: der `ssh deploy key`-Schritt
+räumt den Key vorher weg, statt an einem Rest des abgebrochenen Laufs zu
+scheitern. Der Smoke-Test prüft außerdem, dass `panelctl update status` einen
+Bericht mit beiden Zielen und der Index-Unit liefert — das ist der einzige
+Regressionstest, der die IPC-Antwort auf einem echten Host sieht.
+
+## [0.2.2] - 2026-12-02
+
+Der erste Speicherversuch auf der Test-VM scheiterte mit „Read-only file
+system“: `paneld.service` fährt mit `ProtectSystem=strict`, und `/etc/mysql`
+lag außerhalb der erlaubten Pfade — dieselbe Fehlerklasse wie bei `/etc/cron.d`
+in 0.1.14. Dazu kam, dass `/var/log/mysql` dort gar nicht existierte: ein
+Drop-in hätte MariaDB beim nächsten Start an `slow_query_log_file` scheitern
+lassen, aus einer Panel-Einstellung wäre ein Datenbankausfall geworden.
+
+### Behoben
+
+* **`paneld` darf die Slow-Log-Konfiguration schreiben.** `/etc/mysql` und
+  `/var/log/mysql` stehen jetzt in `ReadWritePaths`; das `postinst` legt
+  `/var/log/mysql` als `mysql:mysql 0750` an, aber nur, wenn es den Benutzer
+  `mysql` gibt.
+* **Einschalten ohne Log-Verzeichnis ist ein Fehler, kein halber Zustand.**
+  `slowlog::write` verweigert das Einschalten mit deutscher Begründung (das
+  Abschalten bleibt erlaubt), und `slowlog::set_script` setzt
+  `slow_query_log_file` nur beim Einschalten — vorher scheiterte das Abschalten
+  auf einem Host ohne Log-Verzeichnis an `ERROR 1231`.
+* **`slow` ist ein reservierter Slug.** Sonst verschluckte `/databases/slow`
+  die Datenbankseite einer Site mit genau diesem Slug.
+
+### Tests
+
+* `smoke-test.sh` und `verify-vm.sh` prüfen beide Pfade (Drop-in und
+  Log-Verzeichnis), `push-and-test.sh` bekommt einen Linux-Vorlauf
+  (`cargo check` gegen `x86_64-unknown-linux-gnu`), damit ein reines
+  macOS-`cargo test` nicht als Beweis für den Daemon durchgeht.
+
+## [0.2.1] - 2026-12-01
+
+Zwei Befunde aus dem ersten Durchlauf auf der Test-VM, beide in der
+Oberfläche und beide noch am selben Tag behoben wie `0.2.0`.
+
+### Behoben
+
+* **`/logs` ohne Quelle war eine Sackgasse.** Ein Klick auf „Logs“ in der
+  Navigation schickt eine leere Quelle an den Daemon (`source: ""`), der sie
+  als unbekannt ablehnte: „Der Daemon konnte das Log nicht lesen: unknown log
+  source `` “. Der angebotene Link „Zur ersten Quelle“ zeigte auf `/logs` —
+  also genau auf denselben Fehler. Der Vertrag war in Doku und Web-Test längst
+  formuliert („an empty source asks the daemon for its default“), nur der
+  Daemon kannte ihn nicht. Neu: `HostLogSource::default_source()` liefert die
+  erste Quelle aus `Source::ALL`; `paneld` liest eine leere (oder nur aus
+  Leerzeichen bestehende) Quelle als „keine Vorliebe“ und antwortet mit
+  `paneld` (Daemon-Log). Ein **falscher Name** (`dmesg`) bleibt ein Fehler:
+  nur die leere Anfrage darf zurückfallen, sonst läse ein Tippfehler still ein
+  anderes Log als das angeklickte.
+* **Container-Seite stotterte den Pfad.** Die Notiz lautete „`/usr/bin/docker`
+  antwortet nicht: `/usr/bin/docker` ist nicht installiert oder nicht im
+  PATH“. Jetzt ist die Notiz der Fehlertext selbst („`/usr/bin/docker` ist
+  nicht installiert oder nicht im PATH“), bei laufendem Daemon aber nicht
+  erreichbarem Socket die Meldung von `docker version`.
+* **`Request::HostLog`-Doku** sagt jetzt, dass eine leere `source` die Vorgabe
+  meint, und der Doc-Kommentar von `LogQuery` behauptete ein Zurückfallen bei
+  *unbekannten* Namen, das es bewusst nicht gibt.
+
+### Tests
+
+* `paneld`: vier neue Tests in `hostlogs` — leere Quelle, nur Leerzeichen,
+  Tippfehler, Zeilen-Clamp.
+* `panel-system`: `default_source` ist der erste Eintrag; ein fehlendes Binary
+  nennt sich in der Notiz genau einmal.
+* `panel-web`: `the_log_page_defaults_to_the_first_source` prüft jetzt auch die
+  gerenderte Seite (Log-Seite mit `paneld`, keine Fehlerseite) statt nur den
+  IPC-Request.
+
+## [0.2.0] - 2026-12-01
+
+Diese Version fasst die Wellen 3 und 4 zusammen: Projekte (Node/Python/Go),
+WordPress light, SFTP-Konten, Remote-Backups und Container auf der einen, die
+vier Datenbank-Punkte auf der anderen Seite.
+
+Welle 4 schließt die Datenbank-Lücke: ein Dump lässt sich nicht nur
+herunterladen, sondern auch wieder einspielen, die Rechte des
+Datenbank-Benutzers lassen sich ohne `mysql`-Sitzung zuschneiden, und eine
+hängende Abfrage lässt sich vom Panel aus beenden.
+
+Welle 4 ist damit vollständig: Dumps lassen sich einspielen, Rechte je
+Datenbank-Benutzer zuschneiden, hängende Abfragen beenden, langsame Abfragen
+protokollieren, und Mails gehen auf Wunsch über `msmtp` statt `sendmail`.
+
+### Hinzugefügt
+
+* **Slow-Query-Log** (`/databases/slow`, Welle 4). Die Seite ist serverweit
+  (nicht je Site) und schaltet `slow_query_log` ein oder aus, setzt
+  `long_query_time` (0,1–60 s) und zeigt die letzten Einträge mit Dauer,
+  Benutzer, Host und Abfrage. Das Panel besitzt genau eine Datei in MariaDBs
+  Konfigurationsbaum, `<mysql_etc>/conf.d/kodimans-slow.cnf` (gerendert,
+  atomar geschrieben, `0644`); `my.cnf` wird nur gelesen. Fehlt dort das
+  `!includedir` auf `conf.d`, ist das ein Zustand (`available:false` plus Grund
+  und die drei Pfade) und die Seite zeigt **kein** Formular — ein Schalter, den
+  MariaDB nie liest, wäre eine Lüge. Gespeichert wird zweifach, mit **einem**
+  `SET GLOBAL`-Skript und ohne Reload (ein Reload würde jede Verbindung jeder
+  Site trennen): die Datei gilt ab dem nächsten Start, `SET GLOBAL` setzt
+  `slow_query_log`, `long_query_time` und `slow_query_log_file` sofort; ein
+  gescheitertes `SET GLOBAL` meldet, dass die Datei trotzdem geschrieben ist.
+  Der Daemon liest nur die letzten 256 KiB der Logdatei und höchstens 20
+  Einträge — ein Slow-Log wächst, bis jemand es kürzt. Neue Schlüssel:
+  `database_etc` (`/etc/mysql`) und `database_slow_log`
+  (`/var/log/mysql/kodimans-slow.log`), beide absolut. Nur Admin und Operator,
+  Audit `database_slow`.
+* **SMTP über `msmtp`** (`/notifications`, Welle 4). Zwei neue Schlüssel in
+  `panel.toml`: `notify_smtp_bin` und `notify_smtp_account`. Sind beide gesetzt,
+  geht dieselbe Nachricht als `msmtp -a <account> -t` raus statt als
+  `sendmail -t`; ohne sie bleibt alles wie bisher, eine bestehende Installation
+  ändert sich also nicht. Der Grund für den Umweg über `msmtp`: die
+  Zugangsdaten (Host, Benutzer, Passwort) stehen in `/etc/msmtprc`
+  (`0600 root`), `panel.toml` ist für die UI lesbar und nennt nur den
+  Kontonamen — eine Mail-Credential steht damit nirgends, wo das Panel sie
+  lesen könnte. Eine halb gesetzte Kombination ist ein Konfigurationsfehler
+  statt eines Kanals, der bei jeder Meldung scheitert, und der Kontoname wird
+  geprüft (`[A-Za-z0-9._-]`, kein führendes `-`, weil `msmtp -a` ihn aus argv
+  liest). `NotifyReport.mail_via` und die Karte auf dem Dashboard zeigen, über
+  welches Programm die Mail den Host verlässt; der Testknopf nutzt denselben
+  Transport.
+* **Query-Kill** (`/databases/{slug}/kill?id=N`, Welle 4). Die Verbindungstabelle
+  der Datenbankseite bekommt eine Spalte „Aktion“, aber nur für Zeilen, die der
+  **Daemon** als Panel-Datenbank markiert (`DatabaseProcessReport::panel_database`
+  aus `panel_system::database::is_panel_database`) — `mysql`,
+  `information_schema` und fremde Schemata bleiben ohne Knopf, und die Seite hat
+  dazu keine eigene Meinung. `DatabaseProcesses` liest zusätzlich `INFO`, damit
+  die Bestätigungsseite die **Abfrage** zeigen kann (auf 1200 Zeichen geklemmt),
+  neben Dauer, Host, Benutzer und Status. Der Kill ist zweistufig — ein `KILL`
+  ist nicht zurückzunehmen: erst die Seite, dann `DatabaseKill{id}` aus ihrem
+  Formular. Der Daemon liest die Prozessliste vor dem Kill **erneut** und lehnt
+  ab, was inzwischen verschwunden ist (`not_found`) oder einer fremden Datenbank
+  gehört (`validation`); in beiden Fällen geht nichts an MariaDB. Danach genau
+  ein `KILL <id>;` — die ID ist ein `u64` aus der Prozessliste. Nur Admin und
+  Operator, Audit `database_kill` („Verbindung 4711 (site_demo, 132 s) beendet“).
+* **Rechte je Datenbank-Benutzer** (`/databases/{slug}/grants`, Welle 4). Die
+  Seite liest `SHOW GRANTS` und zeigt die Rechte des Site-Kontos als Checkboxen
+  — eine feste Liste aus `panel_system::database::Privilege` (`select`,
+  `insert`, `update`, `delete`, `create`, `drop`, `alter`, `index`,
+  `lock_tables`, `references`); `TRIGGER`, `EXECUTE` und `GRANT OPTION` kann das
+  Formular nicht ausdrücken. Gespeichert wird in **einem** Lauf
+  (`DatabaseGrantSave{site,privileges}`): `GRANT USAGE ON db.*` (legt die
+  Datenbank-Zeile an, die das folgende `REVOKE` sonst nicht findet), `REVOKE ALL
+  PRIVILEGES ON db.*`, `GRANT <Liste> ON db.*`, `FLUSH PRIVILEGES`. Ein Recht auf
+  `*.*` bleibt unangetastet, eine leere Liste wird abgelehnt statt still alles zu
+  entziehen, und unbekannte Wörter scheitern an der Validierung, bevor SQL
+  entsteht (`ALL PRIVILEGES` und `select; DROP …` eingeschlossen). `SHOW GRANTS`
+  wird auf die eigene Datenbank gefiltert — ein fremdes Schema oder ein
+  `TRIGGER`-Recht hakt keine Box an. `create_script` bleibt bei `ALL PRIVILEGES`:
+  eine bestehende Site darf sich nicht ändern, weil das Panel ein Formular
+  dazugelernt hat. Nur Admin und Operator, Audit `database_grants`.
+* **Dump einspielen** (`/databases/{slug}/restore`, Welle 4). Der Upload läuft
+  über denselben gestreamten Chunk-Mechanismus wie ein ZIP-Deploy
+  (`DeployBegin`/`DeployChunk`, Deckel 64 MiB); den Abschluss bildet
+  `Request::DatabaseRestore` mit dem Upload als Argument statt `DeployCommit`.
+  Der Daemon schreibt **vorher** einen vollständigen `mysqldump` nach
+  `<dumps>/<db>-restore-<unix>.sql` (`create_new`, `0600`) und bricht ab, wenn
+  diese Sicherung scheitert — ohne Rückweg wird kein Datenbestand ersetzt. Die
+  Sicherung geht **gestreamt** in die Datei (`Runner::dump_to`), nicht wie der
+  Download durch einen `String`: eine Produktionsdatenbank ist größer als eine
+  Webseite, und ein 16-MiB-Deckel wäre hier ein Datenverlust. Ein fehlgeschlagener
+  Dump hinterlässt keine halbe Datei, zwei Restores in derselben Sekunde
+  bekommen `<…>-2.sql` statt eines Fehlers, und das Dump-Verzeichnis wird beim
+  ersten Einsatz angelegt. Der Import geht über stdin an `mysql <db>` (ein Dump
+  enthält Daten und oft Zugangsdaten; argv ist für jeden lokalen Benutzer in
+  `ps` lesbar), die Fehlerausgabe wird auf 2 KiB geklemmt. Der Staging-Pfad
+  heißt jetzt `<id>.upload` statt `.zip`, weil ihn zwei Verbraucher teilen. Nur
+  Admin und Operator, Audit `database_restore`.
+* **Projekte (Node, Python, Go)** (`/sites/{slug}/project`). `panel_core::AppProject`
+  trägt Laufzeit, Version, Startbefehl, Umgebung und Port; die Werte liegen als
+  JSON in `sites.project` (Migration 0010) und werden vom Daemon erneut geprüft
+  (`validate`: druckbares ASCII ohne `%`, Port 1024–65535, höchstens 32
+  Umgebungsvariablen, `PORT` kommt aus dem Portfeld). `ProjectInstaller`
+  rendert `kodimans-<slug>.service` mit `ProtectSystem=strict`,
+  `ReadWritePaths=<site_root>`, leerem `CapabilityBoundingSet`,
+  `SystemCallFilter=@system-service`, `Restart=always` und — ohne `web_user` —
+  `DynamicUser=yes`; `MemoryDenyWriteExecute` fehlt bewusst, weil V8 und PyPy
+  ausführbaren Speicher brauchen. Geschrieben wird atomar, danach
+  `daemon-reload`, `enable`, `restart`; ein Fehler stellt die vorherige Unit
+  byte-genau wieder her.
+* Die Seite zeigt Unit-Zustand, PID, Neustarts, Port (mit Probe, ob dort etwas
+  antwortet) und das Journal; Admin und Operator können starten, stoppen, neu
+  starten und das Projekt entfernen. Jede Aktion steht im Audit-Log
+  (`site_project_save`, `site_project_action`, `site_project_remove`).
+* Speichern verdrahtet den Proxy in der Reihenfolge Unit → Vhost: die Site wird
+  `reverse_proxy` auf `127.0.0.1:<port>`. Jeder Deploy (ZIP, Git, Restore)
+  startet die Unit neu, `SiteRemove` löscht sie mit.
+* **WordPress light** (`/sites/{slug}/wordpress`). Die Seite liest im
+  kanonisierten aktiven Release die Version (`wp-includes/version.php`), ob
+  `wp-config.php` existiert und welche Plugin- und Theme-Verzeichnisse es gibt,
+  und zeigt den Login-Link. Mit `wordpress_wp_bin` in `panel.toml` fragt sie
+  zusätzlich wp-cli nach offenen Kern-, Plugin- und Theme-Updates und nach den
+  Kern-Prüfsummen (`core verify-checksums`; ein abweichender Kern ist das
+  Ergebnis, kein Fehler). wp-cli ist opt-in, weil es PHP aus dem Docroot als
+  root ausführt: jeder Aufruf läuft mit `--skip-plugins --skip-themes` und einem
+  Zeitlimit von 30 Sekunden. Installiert wird nichts — ein Update gehört in
+  einen Deploy.
+* **SFTP-Konten je Site** (`/sites/{slug}/sftp`). Je Konto ein Systembenutzer
+  `kd_<slug>_<name>` (lange Slugs bekommen einen FNV-1a-Suffix, damit
+  `LOGIN_NAME_MAX` = 32 hält), Home `<site_root>/sftp/<name>` und ein
+  `Match`-Block in `sshd_config.d`. Das Chroot ist `<site_root>/sftp` — nicht
+  das Release, denn dort liegen `.env`, Deploy-Keys und `protect/htpasswd`.
+  **Nur öffentliche Schlüssel**; `authorized_keys` und `.ssh` gehören root,
+  damit ein Konto sich keinen Schlüssel nachlegen kann, und ein `options`-Feld
+  im Schlüssel (`command="…"`) wird verworfen. `ForceCommand internal-sftp`,
+  `PasswordAuthentication no`, kein Agent-/TCP-/X11-Forwarding. Die Kontenliste
+  für das gerenderte `sshd`-File kommt aus `getent passwd`, danach
+  `systemctl reload ssh`; fehlt das `Include` oder `useradd`, sagt die Seite
+  das, statt einen Zugang zu versprechen. Entfernen stoppt den Login und lässt
+  die Dateien liegen.
+* **Remote-Backups** (`/backups/remote`). Kopien des Backup-Verzeichnisses auf
+  einen zweiten Host über **`rclone`** (S3, SFTP, WebDAV …) — die Zugangsdaten
+  stehen in `rclone.conf`, `panel.toml` trägt nur `remote_backup_target`,
+  `remote_backup_keep` (1–365, Vorgabe 7) und den Pfad zum Binary. Ein Upload
+  nimmt die neueste lokale Kopie und prüft **danach** die Aufbewahrung; gelöscht
+  wird nur, was das Panel selbst geschrieben hat (`panel-…`, `www-…`, …), damit
+  ein geteiltes Prefix nichts Fremdes verliert. Ein Download legt die Kopie ins
+  lokale Verzeichnis, von wo der normale Wiederherstellen-Weg greift. Ohne Ziel
+  oder ohne `rclone` sagt die Seite, was fehlt.
+* **Container** (`/docker`). `docker ps -a` als Tabelle (Name, Image, Zustand,
+  Ports) und `docker logs --tail` über `?id=`. Start/Stopp/Neustart gibt es
+  **nur** für Container, deren Name mit einem Präfix aus
+  `docker_allowed_prefixes` beginnt — ohne Präfix ist die Seite
+  schreibgeschützt. Kein `rm`, kein `exec`, kein `compose`. Ein fehlender
+  Docker-Daemon ist ein Hinweis, kein Fehler.
+
+### Geändert
+
+* `Layout` kennt `units`: `/etc/systemd/system` in Produktion, `<root>/units` in
+  der Sandbox — eine Test- oder Entwicklerrunde legt damit keine Unit auf dem
+  Host an.
+* `Layout` kennt `sshd_dir`: `/etc/ssh/sshd_config.d` in Produktion,
+  `<root>/sshd` in der Sandbox.
+* Die Navigation hat einen Eintrag mehr („Container“ zwischen Dienste und
+  Cron); die Bearbeiten-Seite einer Site verlinkt zusätzlich PHP, Projekt,
+  WordPress und SFTP, die Backup-Seite die Remote-Kopien.
+
+### Behoben
+
+* **`panel-web` ließ sich auf Linux nicht kompilieren.** `apply_timezone` rief
+  `libc::tzset`, die libc-Crate 0.2.191 deklariert `tzset` aber nur für Windows
+  (`src/windows/mod.rs`); auf Unix gibt es das Symbol in der Crate nicht. Der
+  Aufruf stand hinter `#[cfg(target_os = "linux")]`, und auf der
+  Entwicklungsmaschine (macOS) wird dieser Zweig wegkonfiguriert — der Fehler
+  (`E0425`) war damit unsichtbar, bis der Paketbau in der Test-VM ihn zeigte.
+  Jetzt steht eine eigene `unsafe extern "C"`-Deklaration dahinter, aktiv auf
+  allen Unix-Zielen (glibc und Apples libc exportieren `tzset`); `libc` fällt
+  damit aus den Abhängigkeiten von `panel-web`.
+
+### Dokumentation
+
+* `README.md` und `docs/ROADMAP.md` beschreiben jetzt den echten Stand. Drei
+  Aussagen waren veraltet: Deploy-Keys/`ssh://` (seit 0.1.14 fertig), External
+  Account Binding (in `acme_eab_kid`/`acme_eab_hmac` fertig) und die Liste
+  „Offen (0.2.x)“ mit MariaDB-Verwaltung, Dateimanager und Node/Python — das
+  sind die fertigen Punkte 8, 3 und 15; TOTP ist seit 0.1.13 unter
+  `/account/2fa`. Beide Dateien trennen jetzt „umgesetzt“, „bewusst
+  zurückgestellt“ und „nicht geplant“.
+
+## [0.1.16] - 2026-12-01
+
+Die Oberfläche ist neu: dunkle Sidebar mit Icon-Navigation im Stil von aaPanel
+statt einer Textlink-Leiste unter dem Titel. Kein Verhalten geändert, nur
+Markup und Stylesheet in `crates/panel-web/src/view.rs`.
+
+### Geändert
+
+* **Neue Oberfläche im Stil von aaPanel.** Statt einer zentrierten Spalte mit
+  Textlink-Leiste unter dem Titel hat das Panel jetzt eine dunkle Sidebar links
+  (Logo, nach Gruppen sortierte Einträge mit Icon, Konto und Abmelden am Fuß),
+  eine Kopfzeile mit dem Titel der Seite und einen Inhaltsbereich aus Karten.
+  Primärfarbe ist das aaPanel-Grün (`#20a53a`), Links bleiben blau. Alle Farben,
+  Radien und Abstände stehen als CSS-Tokens in `:root` in
+  `crates/panel-web/src/view.rs` — ein Hell-Modus müsste nur diesen Block
+  überschreiben. Login, Einrichtung und Hinweisseiten haben keine Sitzung und
+  damit keine Sidebar; sie bleiben zentriert. Unter 56rem Breite wird die
+  Sidebar zur umbrechenden Kopfzeile, weiterhin ohne JavaScript.
+* Karten haben eine Kopfzeile mit Trennlinie; Listentabellen, die lose im
+  Inhalt stehen, bekommen denselben Rahmen per CSS (`main > table`), statt dass
+  jede Seite eine Karte um ihr Markup legt. Die Seiten liefern weiterhin nur
+  Inhalt, der Rahmen kommt aus `shell`.
+* `Nav::ENTRIES` trägt jetzt zusätzlich die Gruppe (`Nav::group`), die Icons
+  liegen als Inline-SVG in `ICONS`: keine Bilddateien, keine Icon-Schrift, und
+  `currentColor` färbt sie im aktiven Eintrag mit.
+* Die Inline-Abstände der Seiten (`style="margin-top:…"`) sind entfallen; die
+  Abstände kommen aus dem Stylesheet.
+
+### Hinzugefügt
+
+* `AGENTS.md`: verbindliche Regeln für Arbeit auf echten Servern — insbesondere,
+  dass Panel-Konten niemals ohne ausdrückliche Freigabe angelegt, geändert oder
+  gelöscht werden, und dass ein `purge` vorher angekündigt wird.
+
 ## [0.1.15] - 2026-12-01
 
 Zwei Fehler, die erst auf einem echten Host sichtbar wurden: Cron-Jobs ließen
@@ -940,6 +1962,14 @@ Erster Stand, der als Paket auf Ubuntu 24.04 installierbar ist.
 <!-- Vergleichslinks: nur für Versionen, die im öffentlichen Repository einen
      Tag haben. 0.1.0/0.1.1 liegen als .deb im APT-Repository, aber ohne Tag;
      0.1.3 bis 0.1.7 und 0.1.10 bis 0.1.12 waren interne Stände. -->
+[Unreleased]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.2.7...v0.3.0
+[0.2.7]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.2.2...v0.2.7
+[0.2.2]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.1.16...v0.2.0
+[0.1.16]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.1.15...v0.1.16
 [0.1.15]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.1.14...v0.1.15
 [0.1.14]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.1.13...v0.1.14
 [0.1.13]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.1.9...v0.1.13

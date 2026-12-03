@@ -77,6 +77,27 @@ in der Test-VM (`packaging/proxmox`), in CI oder auf einem Ubuntu-Host. Die
 Architektur kommt aus `uname -m` (`x86_64` → `amd64`, `arm64/aarch64` →
 `arm64`).
 
+Auf Ubuntu 24.04 ist `cargo` aus der Distribution 1.75 und kann die committete
+`Cargo.lock` (Format 4) nicht lesen. Der Build bricht dann mit
+
+```
+error: failed to parse lock file at: …/Cargo.lock
+Caused by:
+  lock file version 4 requires `-Znext-lockfile-bump`
+```
+
+ab — das klingt nach einem kaputten Lockfile, ist aber nur ein zu alter
+Compiler, und `--locked` hilft nicht dagegen. `build-deb.sh` braucht eine
+rustup-Toolchain im `PATH`. Unter `sudo` ist `PATH=~/.cargo/bin:…` der falsche
+Weg, weil die rustup-Shims das Home des aufrufenden Kontos erwarten; deshalb den
+Toolchain-Ordner direkt nennen (in der Test-VM liegt er unter
+`/home/kodiman/.rustup/…`):
+
+```bash
+sudo env PATH=$HOME/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:$PATH \
+  ./packaging/build-deb.sh
+```
+
 Das Skript baut `paneld`, `panel-web` und `panelctl` mit
 `cargo build --release --locked`, legt einen Staging-Baum unter
 `target/deb/<paket>_<version>_<arch>/` an und packt ihn mit

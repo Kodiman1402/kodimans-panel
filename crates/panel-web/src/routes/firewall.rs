@@ -189,13 +189,36 @@ async fn rejected(
 }
 
 /// The form's port as a number, or the sentence the operator gets to read.
-fn parse_port(raw: &str) -> Result<u16, String> {
+///
+/// Empty is a valid answer: a rule without a port covers every port of one
+/// source (`ufw deny from 203.0.113.7`). The daemon refuses that combination
+/// without a source, and the page says so before sending.
+fn parse_port(raw: &str) -> Result<Option<u16>, String> {
     let text = raw.trim();
     if text.is_empty() {
-        return Err("Bitte einen Port angeben (1 bis 65535).".into());
+        return Ok(None);
     }
-    text.parse::<u16>()
-        .map_err(|_| format!("`{}` ist kein Port — erlaubt sind 1 bis 65535.", text))
+    match text.parse::<u16>() {
+        Ok(0) => Err("Port 0 gibt es nicht — erlaubt sind 1 bis 65535.".into()),
+        Ok(port) => Ok(Some(port)),
+        Err(_) => Err(format!(
+            "`{}` ist kein Port — erlaubt sind 1 bis 65535, oder das Feld bleibt für \
+             „alle Ports“ leer.",
+            text
+        )),
+    }
+}
+
+/// How a rule reads in the audit log: `deny 22/tcp von 203.0.113.7`.
+fn describe(action: &str, port: Option<u16>, source: Option<&str>) -> String {
+    let target = match port {
+        Some(port) => port.to_string(),
+        None => "alle Ports".to_string(),
+    };
+    match source {
+        Some(source) => format!("{} {} von {}", action.trim(), target, source),
+        None => format!("{} {}", action.trim(), target),
+    }
 }
 
 /// Add one rule.
@@ -223,10 +246,17 @@ pub async fn add(
     };
 
     let from = Some(form.from.trim().to_string()).filter(|value| !value.is_empty());
-    let detail = match &from {
-        Some(source) => format!("{} {} von {}", form.action.trim(), port, source),
-        None => format!("{} {}", form.action.trim(), port),
-    };
+    if port.is_none() && from.is_none() {
+        return rejected(
+            &state,
+            &session,
+            &draft,
+            "Eine Regel ohne Port gilt für jede Adresse und jeden Port — bitte eine Quelle \
+             angeben oder einen Port.",
+        )
+        .await;
+    }
+    let detail = describe(&form.action, port, from.as_deref());
 
     let request = Request::FirewallAdd {
         action: form.action.trim().to_string(),
@@ -270,10 +300,7 @@ pub async fn remove(
     };
 
     let from = Some(form.from.trim().to_string()).filter(|value| !value.is_empty());
-    let detail = match &from {
-        Some(source) => format!("{} {} von {}", form.action.trim(), port, source),
-        None => format!("{} {}", form.action.trim(), port),
-    };
+    let detail = describe(&form.action, port, from.as_deref());
 
     let request = Request::FirewallRemove {
         action: form.action.trim().to_string(),

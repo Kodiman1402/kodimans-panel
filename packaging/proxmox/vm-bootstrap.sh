@@ -32,7 +32,43 @@ die() {
   exit 1
 }
 warn() { printf 'warning: %s\n' "$*" >&2; }
-step() { printf '\n==> %s\n' "$*"; }
+
+# Silence and death look the same from the caller's side: on 3.12.2026 the log
+# stopped after "base packages" while the guest kept building for another hour
+# and finished with "VM test passed". So every step says how long the run has
+# been going, and a heartbeat keeps writing while a long step (apt, rustup,
+# cargo) is busy — a line in the log then proves the channel is alive, not just
+# the process.
+started=$SECONDS
+current_step=""
+heartbeat_pid=""
+start_heartbeat() {
+  (
+    trap 'kill "${slp:-0}" 2>/dev/null; exit 0' TERM INT
+    while :; do
+      sleep 30 &
+      slp=$!
+      wait "$slp" || exit 0
+      now=$((SECONDS - started))
+      printf '  ... %dm%02ds, still in "%s"\n' "$((now / 60))" "$((now % 60))" "$current_step"
+    done
+  ) &
+  heartbeat_pid=$!
+}
+stop_heartbeat() {
+  if [ -n "$heartbeat_pid" ]; then
+    kill "$heartbeat_pid" 2>/dev/null || true
+    wait "$heartbeat_pid" 2>/dev/null || true
+    heartbeat_pid=""
+  fi
+}
+step() {
+  stop_heartbeat
+  now=$((SECONDS - started))
+  printf '\n==> %s (+%dm%02ds)\n' "$*" "$((now / 60))" "$((now % 60))"
+  current_step=$*
+  start_heartbeat
+}
 
 usage() {
   cat <<'EOF'
@@ -90,6 +126,35 @@ fi
 
 install -d "$(dirname "$log")"
 exec > >(tee -a "$log") 2>&1
+# The `tee` above is a child of this shell — and so is every process the script
+# starts. A child that survives the script (apt's daily job, a `setsid` from a
+# package, a build helper that leaves a daemon behind) keeps the write end of
+# that pipe open, and the caller's `ssh` then sits there long after "VM test
+# passed": its stdout never sees EOF. That was the "channel hung after a
+# successful run" in Lauf 2 (3.12.2026) — measured on the guest by starting a
+# `setsid sleep 20` behind the same redirect: ssh returned 20 s late while the
+# script itself had finished.
+#
+# `$!` is the pid of the substitution, so the end of the script can close our
+# own write end and then end the tee itself. Nothing else can: the pipe's
+# readers are gone once we stop writing, but a grandchild's copy lives on.
+tee_pid=$!
+# Close the channel on every exit path, `die` included: our write end goes
+# first, the tee gets a moment to flush, and then it is ended. A grandchild
+# holding the pipe can no longer keep the caller's session open — the script
+# says what it has to say and the channel closes.
+close_log() {
+  # The heartbeat holds another copy of the write end, so it has to go first —
+  # otherwise the caller's ssh waits for a pipe that is still open.
+  stop_heartbeat
+  exec 1>&- 2>&-
+  for _ in $(seq 1 20); do
+    kill -0 "$tee_pid" 2>/dev/null || return 0
+    sleep 0.05
+  done
+  kill -TERM "$tee_pid" 2>/dev/null || true
+}
+trap close_log EXIT
 printf '==> kodimans-panel VM test, %s, %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$(uname -m)"
 
 step "base packages"

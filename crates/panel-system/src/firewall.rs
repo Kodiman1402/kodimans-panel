@@ -129,7 +129,9 @@ impl Proto {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
     pub action: Action,
-    pub port: u16,
+    /// `None` is "every port" — only allowed together with a source, which is
+    /// how an address gets blocked everywhere at once (`ufw deny from <ip>`).
+    pub port: Option<u16>,
     pub proto: Proto,
     /// `None` is "Anywhere"; otherwise a literal address or CIDR block.
     pub from: Option<String>,
@@ -139,16 +141,43 @@ pub struct Rule {
 
 impl Rule {
     /// Validate and build a rule from untrusted parts.
-    pub fn new(action: Action, port: u16, proto: Proto, from: Option<&str>) -> Result<Self> {
-        if port == 0 {
+    pub fn new(
+        action: Action,
+        port: Option<u16>,
+        proto: Proto,
+        from: Option<&str>,
+    ) -> Result<Self> {
+        if port == Some(0) {
             return Err(SystemError::Invalid(
-                "Port 0 gibt es nicht — erlaubt sind 1 bis 65535.".into(),
+                "Port 0 gibt es nicht — erlaubt sind 1 bis 65535. Leer heißt „alle Ports“, \
+                 und das nur zusammen mit einer Quelle."
+                    .into(),
             ));
         }
         let from = match from.map(str::trim).filter(|raw| !raw.is_empty()) {
             Some(raw) => Some(validate_source(raw)?),
             None => None,
         };
+
+        if port.is_none() {
+            // `ufw deny` without a port and without a source blocks the whole
+            // host, `ufw allow` without both opens it — neither is a button the
+            // page should offer.
+            if from.is_none() {
+                return Err(SystemError::Invalid(
+                    "Eine Regel ohne Port braucht eine Quelle — ohne beides gilt sie für jede \
+                     Adresse und jeden Port."
+                        .into(),
+                ));
+            }
+            if proto != Proto::Any {
+                return Err(SystemError::Invalid(
+                    "Eine Regel ohne Port gilt für TCP und UDP — bitte das Protokoll auf \
+                     „TCP+UDP“ stellen."
+                        .into(),
+                ));
+            }
+        }
 
         Ok(Self {
             action,
@@ -160,21 +189,23 @@ impl Rule {
     }
 
     /// Parse the string fields of an IPC request.
-    pub fn parse(action: &str, port: u16, proto: &str, from: Option<&str>) -> Result<Self> {
+    pub fn parse(action: &str, port: Option<u16>, proto: &str, from: Option<&str>) -> Result<Self> {
         Self::new(Action::parse(action)?, port, Proto::parse(proto)?, from)
     }
 
-    /// `22/tcp`, `53` or `443/udp` — the way `ufw` prints the target.
+    /// `22/tcp`, `53`, `443/udp` or `alle Ports` — the way `ufw` prints the
+    /// target, with the portless case spelled out for the operator.
     pub fn target(&self) -> String {
-        match self.proto {
-            Proto::Any => self.port.to_string(),
-            other => format!("{}/{}", self.port, other.as_str()),
+        match (self.port, self.proto) {
+            (None, _) => "alle Ports".to_string(),
+            (Some(port), Proto::Any) => port.to_string(),
+            (Some(port), other) => format!("{port}/{}", other.as_str()),
         }
     }
 
     /// Whether this rule opens the SSH port for every source.
     pub fn allows_ssh(&self, ssh_port: u16) -> bool {
-        self.port == ssh_port
+        self.port == Some(ssh_port)
             && self.from.is_none()
             && matches!(self.action, Action::Allow | Action::Limit)
     }
@@ -427,23 +458,32 @@ fn require_available(runner: &dyn Runner) -> Result<()> {
     }
 }
 
-/// `ufw` speaks `allow 22/tcp` and `allow from 203.0.113.0/24 to any port 22 proto tcp`.
+/// `ufw` speaks `allow 22/tcp`, `allow from 203.0.113.0/24 to any port 22 proto
+/// tcp` and — without a port — `deny from 203.0.113.7`.
 fn rule_command(rule: &Rule) -> Vec<String> {
     let mut args = vec![rule.action.as_str().to_string()];
-    match &rule.from {
-        None => args.push(rule.target()),
-        Some(source) => {
+    match (&rule.from, rule.port) {
+        (None, Some(_)) => args.push(rule.target()),
+        (Some(source), Some(port)) => {
             args.push("from".to_string());
             args.push(source.clone());
             args.push("to".to_string());
             args.push("any".to_string());
             args.push("port".to_string());
-            args.push(rule.port.to_string());
+            args.push(port.to_string());
             if matches!(rule.proto, Proto::Tcp | Proto::Udp) {
                 args.push("proto".to_string());
                 args.push(rule.proto.as_str().to_string());
             }
         }
+        // Every port, for one source: `ufw` takes the bare source and applies
+        // the action to TCP and UDP.
+        (Some(source), None) => {
+            args.push("from".to_string());
+            args.push(source.clone());
+        }
+        // Refused in `Rule::new`; keep the function total anyway.
+        (None, None) => unreachable!("a rule without port and source is rejected"),
     }
     args
 }
@@ -611,11 +651,17 @@ fn parse_defaults(rest: &str) -> (String, String) {
     (incoming, outgoing)
 }
 
-/// `22/tcp`, `53`, `443/udp` → `(22, Tcp)`, `(53, Any)`.
+/// `22/tcp`, `53`, `443/udp`, `Anywhere` → `(Some(22), Tcp)`, `(Some(53), Any)`,
+/// `(None, Any)`.
 ///
-/// Anything else (`80,443/tcp`, `Apache Full`, `22:23/tcp`) is not a single
-/// port and therefore not manageable through the panel.
-fn parse_target(target: &str) -> Option<(u16, Proto)> {
+/// `Anywhere` in the target column is a portless rule (`ufw deny from <ip>`),
+/// which the panel shows and can delete. Anything else (`80,443/tcp`,
+/// `Apache Full`, `22:23/tcp`) is not a single port and therefore not
+/// manageable through the panel.
+fn parse_target(target: &str) -> Option<(Option<u16>, Proto)> {
+    if target == "Anywhere" {
+        return Some((None, Proto::Any));
+    }
     let (port, proto) = match target.split_once('/') {
         Some((port, proto)) => (port, Proto::from_status(proto)?),
         None => (target, Proto::Any),
@@ -625,7 +671,7 @@ fn parse_target(target: &str) -> Option<(u16, Proto)> {
         return None;
     }
     let port: u16 = port.parse().ok()?;
-    (port > 0).then_some((port, proto))
+    (port > 0).then_some((Some(port), proto))
 }
 
 /// Split a table row on runs of two or more spaces.
@@ -765,14 +811,14 @@ To                         Action      From
             vec![
                 Rule {
                     action: Action::Allow,
-                    port: 22,
+                    port: Some(22),
                     proto: Proto::Tcp,
                     from: None,
                     ipv6: true,
                 },
                 Rule {
                     action: Action::Allow,
-                    port: 80,
+                    port: Some(80),
                     proto: Proto::Tcp,
                     from: None,
                     ipv6: true,
@@ -876,11 +922,17 @@ To                         Action      From
     fn adding_a_rule_sends_the_ufw_syntax() {
         let runner = FakeUfw::new(ACTIVE);
 
-        let open = Rule::new(Action::Allow, 443, Proto::Tcp, None).unwrap();
+        let open = Rule::new(Action::Allow, Some(443), Proto::Tcp, None).unwrap();
         add(&runner, &open).unwrap();
         assert_eq!(runner.calls()[0], vec!["allow", "443/tcp"]);
 
-        let scoped = Rule::new(Action::Limit, 3306, Proto::Any, Some("203.0.113.0/24")).unwrap();
+        let scoped = Rule::new(
+            Action::Limit,
+            Some(3306),
+            Proto::Any,
+            Some("203.0.113.0/24"),
+        )
+        .unwrap();
         add(&runner, &scoped).unwrap();
         assert_eq!(
             runner.calls()[1],
@@ -895,7 +947,7 @@ To                         Action      From
             ]
         );
 
-        let udp = Rule::new(Action::Deny, 53, Proto::Udp, Some("198.51.100.7")).unwrap();
+        let udp = Rule::new(Action::Deny, Some(53), Proto::Udp, Some("198.51.100.7")).unwrap();
         add(&runner, &udp).unwrap();
         assert_eq!(
             runner.calls()[2],
@@ -916,11 +968,79 @@ To                         Action      From
     #[test]
     fn adding_without_ufw_is_an_error() {
         let runner = FakeUfw::missing();
-        let rule = Rule::new(Action::Allow, 22, Proto::Tcp, None).unwrap();
+        let rule = Rule::new(Action::Allow, Some(22), Proto::Tcp, None).unwrap();
 
         let err = add(&runner, &rule).unwrap_err();
         assert!(err.to_string().contains("ufw"), "got: {err}");
         assert!(runner.calls().is_empty());
+    }
+
+    /// A source without a port is "this address, everywhere" — the short form
+    /// `ufw deny from <ip>`, without `to any port`.
+    #[test]
+    fn a_source_rule_without_a_port_covers_every_port() {
+        let runner = FakeUfw::new(ACTIVE);
+        let rule = Rule::new(Action::Deny, None, Proto::Any, Some("203.0.113.7")).unwrap();
+
+        assert_eq!(rule.target(), "alle Ports");
+        add(&runner, &rule).unwrap();
+        assert_eq!(runner.calls()[0], vec!["deny", "from", "203.0.113.7"]);
+    }
+
+    /// Without a port, a source is mandatory and the protocol is both — the
+    /// two ways a portless rule could still mean "the whole host" are refused
+    /// before `ufw` sees them.
+    #[test]
+    fn a_portless_rule_needs_a_source_and_both_protocols() {
+        let err = Rule::new(Action::Deny, None, Proto::Any, None).unwrap_err();
+        assert!(err.to_string().contains("Quelle"), "got: {err}");
+
+        let err = Rule::new(Action::Deny, None, Proto::Any, Some("   ")).unwrap_err();
+        assert!(err.to_string().contains("Quelle"), "got: {err}");
+
+        let err = Rule::new(Action::Deny, None, Proto::Tcp, Some("203.0.113.7")).unwrap_err();
+        assert!(err.to_string().contains("TCP und UDP"), "got: {err}");
+
+        // Port 0 stays a mistake, not a second spelling of "every port".
+        let err = Rule::new(Action::Deny, Some(0), Proto::Any, Some("203.0.113.7")).unwrap_err();
+        assert!(err.to_string().contains("Port 0"), "got: {err}");
+    }
+
+    /// `ufw status` prints a portless rule with `Anywhere` in the target
+    /// column; the panel shows it as its own row and can delete it again.
+    #[test]
+    fn a_portless_rule_is_parsed_and_removable() {
+        let output = "\
+Status: active
+Default: deny (incoming), allow (outgoing), disabled (routed)
+
+To                         Action      From
+--                         ------      ----
+Anywhere                   DENY IN     203.0.113.0/24
+Anywhere (v6)              DENY IN     203.0.113.0/24
+22/tcp                     ALLOW IN    Anywhere
+";
+        let status = parse_status(output);
+        assert_eq!(status.rules.len(), 2, "{:?}", status.rules);
+        assert_eq!(status.rules[0].port, None);
+        assert_eq!(status.rules[0].action, Action::Deny);
+        assert_eq!(status.rules[0].from.as_deref(), Some("203.0.113.0/24"));
+        assert!(
+            status.rules[0].ipv6,
+            "die v6-Zeile gehört zur selben Regel: {:?}",
+            status.rules[0]
+        );
+        // A blocked source is not an open SSH port.
+        assert!(status.ssh_allowed(22));
+
+        let runner = FakeUfw::new(output);
+        let rule = Rule::new(Action::Deny, None, Proto::Any, Some("203.0.113.0/24")).unwrap();
+        remove(&runner, &rule, 22).unwrap();
+        assert_eq!(
+            runner.calls()[1],
+            vec!["delete", "deny", "from", "203.0.113.0/24"],
+            "gelöscht wird genau die portlose Regel"
+        );
     }
 
     #[test]
@@ -937,7 +1057,7 @@ To                         Action      From
     #[test]
     fn removing_a_rule_deletes_exactly_that_rule() {
         let runner = FakeUfw::new(ACTIVE);
-        let rule = Rule::new(Action::Allow, 80, Proto::Tcp, None).unwrap();
+        let rule = Rule::new(Action::Allow, Some(80), Proto::Tcp, None).unwrap();
 
         remove(&runner, &rule, 22).unwrap();
         assert_eq!(runner.calls()[1], vec!["delete", "allow", "80/tcp"]);
@@ -946,7 +1066,7 @@ To                         Action      From
     #[test]
     fn removing_an_unknown_rule_is_an_error_and_deletes_nothing() {
         let runner = FakeUfw::new(ACTIVE);
-        let rule = Rule::new(Action::Deny, 9999, Proto::Tcp, None).unwrap();
+        let rule = Rule::new(Action::Deny, Some(9999), Proto::Tcp, None).unwrap();
 
         let err = remove(&runner, &rule, 22).unwrap_err();
         assert!(matches!(err, SystemError::Invalid(_)));
@@ -956,7 +1076,7 @@ To                         Action      From
     #[test]
     fn the_last_ssh_rule_survives_while_the_firewall_is_active() {
         let runner = FakeUfw::new(ACTIVE);
-        let ssh = Rule::new(Action::Allow, 22, Proto::Tcp, None).unwrap();
+        let ssh = Rule::new(Action::Allow, Some(22), Proto::Tcp, None).unwrap();
 
         let err = remove(&runner, &ssh, 22).unwrap_err();
         assert!(err.to_string().contains("SSH"), "got: {err}");
@@ -976,7 +1096,7 @@ To                         Action      From
 22/tcp                     LIMIT IN    Anywhere
 ",
         );
-        let allow = Rule::new(Action::Allow, 22, Proto::Tcp, None).unwrap();
+        let allow = Rule::new(Action::Allow, Some(22), Proto::Tcp, None).unwrap();
 
         remove(&runner, &allow, 22).unwrap();
         assert_eq!(runner.calls()[1], vec!["delete", "allow", "22/tcp"]);
@@ -985,7 +1105,7 @@ To                         Action      From
     #[test]
     fn an_inactive_firewall_allows_removing_the_ssh_rule() {
         let runner = FakeUfw::new(INACTIVE_WITH_RULES);
-        let ssh = Rule::new(Action::Allow, 22, Proto::Tcp, None).unwrap();
+        let ssh = Rule::new(Action::Allow, Some(22), Proto::Tcp, None).unwrap();
 
         remove(&runner, &ssh, 22).unwrap();
         assert_eq!(runner.calls()[1], vec!["delete", "allow", "22/tcp"]);
@@ -1100,7 +1220,7 @@ ufw allow 22/udp
 
     #[test]
     fn rules_reject_zero_and_bad_sources() {
-        assert!(Rule::new(Action::Allow, 0, Proto::Tcp, None).is_err());
+        assert!(Rule::new(Action::Allow, Some(0), Proto::Tcp, None).is_err());
 
         for bad in [
             "Anywhere",
@@ -1110,7 +1230,7 @@ ufw allow 22/udp
             "1.2.3/24",
             "10.0.0.1/24/8",
         ] {
-            let err = Rule::new(Action::Allow, 22, Proto::Tcp, Some(bad)).unwrap_err();
+            let err = Rule::new(Action::Allow, Some(22), Proto::Tcp, Some(bad)).unwrap_err();
             assert!(
                 matches!(err, SystemError::Invalid(_)),
                 "{bad} should be rejected, got: {err}"
@@ -1121,29 +1241,29 @@ ufw allow 22/udp
     #[test]
     fn valid_sources_survive_and_blank_means_anywhere() {
         for good in ["203.0.113.0/24", "203.0.113.7", "2001:db8::/32"] {
-            let rule = Rule::new(Action::Allow, 22, Proto::Tcp, Some(good)).unwrap();
+            let rule = Rule::new(Action::Allow, Some(22), Proto::Tcp, Some(good)).unwrap();
             assert_eq!(rule.from.as_deref(), Some(good));
         }
 
-        let any = Rule::new(Action::Allow, 22, Proto::Tcp, Some("   ")).unwrap();
+        let any = Rule::new(Action::Allow, Some(22), Proto::Tcp, Some("   ")).unwrap();
         assert!(any.from.is_none());
     }
 
     #[test]
     fn ipc_strings_are_parsed_strictly() {
-        let rule = Rule::parse("allow", 22, "tcp", None).unwrap();
+        let rule = Rule::parse("allow", Some(22), "tcp", None).unwrap();
         assert_eq!(rule.action, Action::Allow);
         assert_eq!(rule.proto, Proto::Tcp);
 
-        assert!(Rule::parse("permit", 22, "tcp", None).is_err());
-        assert!(Rule::parse("allow", 22, "sctp", None).is_err());
+        assert!(Rule::parse("permit", Some(22), "tcp", None).is_err());
+        assert!(Rule::parse("allow", Some(22), "sctp", None).is_err());
     }
 
     #[test]
     fn targets_are_rendered_the_way_ufw_prints_them() {
-        let tcp = Rule::new(Action::Allow, 22, Proto::Tcp, None).unwrap();
-        let any = Rule::new(Action::Allow, 53, Proto::Any, None).unwrap();
-        let udp = Rule::new(Action::Allow, 443, Proto::Udp, None).unwrap();
+        let tcp = Rule::new(Action::Allow, Some(22), Proto::Tcp, None).unwrap();
+        let any = Rule::new(Action::Allow, Some(53), Proto::Any, None).unwrap();
+        let udp = Rule::new(Action::Allow, Some(443), Proto::Udp, None).unwrap();
 
         assert_eq!(tcp.target(), "22/tcp");
         assert_eq!(any.target(), "53");

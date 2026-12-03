@@ -32,8 +32,15 @@ rustls = { version = "0.23", default-features = false, features = [
 # CSPRNG for generated database passwords; the workspace already builds it for
 # the ACME client, so this adds no compile time and no download.
 ring = "0.17"
+# bcrypt for `auth_basic_user_file` (directory protection). nginx verifies the
+# hashes through `crypt(3)`, so the only format it accepts from a modern panel
+# is a `$2y$` bcrypt hash; pure Rust, no C toolchain.
+bcrypt = "0.19"
 serde = { workspace = true }
 serde_json = { workspace = true }
+# SHA-256 for the per-release integrity manifest. Already in the tree through
+# `panel-web` (CSRF/HMAC helpers), so this adds no download.
+sha2 = "0.10"
 # tar/gzip reader for restoring a site from its `www-*.tgz` backup. Pure Rust;
 # `default-features = false` drops the xattr helper, which needs a C shim.
 tar = { version = "0.4", default-features = false }
@@ -42,6 +49,7 @@ libc = "0.2"
 thiserror = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
+toml_edit = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

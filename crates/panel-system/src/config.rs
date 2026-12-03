@@ -48,6 +48,227 @@ impl ReloadStyle {
     }
 }
 
+/// One container template `/docker` may create.
+///
+/// Written by the operator in `panel.toml`, never by the browser: the page can
+/// only pick a template, a container name and a tag. That is the whole point —
+/// a form that accepts an image, ports or a host path is a form that hands out
+/// root, because `paneld` speaks `/var/run/docker.sock`.
+///
+/// Two consequences follow from that and are enforced in
+/// [`Config::validate`](Config::validate):
+/// * `ports` must bind to `127.0.0.1`. Docker writes published ports into its
+///   own iptables chain, past `ufw`; a `0.0.0.0` mapping would be invisible to
+///   the firewall page.
+/// * `volumes` names **container** paths only. The host side is derived as
+///   `<root>/docker/<container-name>/<n>`, so a template cannot bind `/`,
+///   `/etc` or the docker socket even by accident.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerTemplate {
+    /// Label in the form and the audit entry (`nginx`).
+    pub name: String,
+    /// Image without a tag (`nginx`, `ghcr.io/example/app`).
+    pub image: String,
+    /// Tag used when the form leaves its field empty (`alpine`).
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Published ports, each bound to `127.0.0.1` (`127.0.0.1:8080:8080`).
+    #[serde(default)]
+    pub ports: Vec<String>,
+    /// Container paths that get a writable directory on the host.
+    #[serde(default)]
+    pub volumes: Vec<String>,
+    /// `KEY=value` pairs passed as `-e`.
+    #[serde(default)]
+    pub env: Vec<String>,
+}
+
+/// One service of a [`DockerStack`].
+///
+/// Same shape as a [`DockerTemplate`] minus the label: inside a stack the
+/// service name is the label, and it becomes part of the container name
+/// (`<stack>-<service>-1`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerStackService {
+    /// Service name inside the stack (`web`, `db`).
+    pub name: String,
+    /// Image without a tag (`nginx`).
+    pub image: String,
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Published ports, each bound to `127.0.0.1`.
+    #[serde(default)]
+    pub ports: Vec<String>,
+    /// Container paths that get a directory on the host.
+    #[serde(default)]
+    pub volumes: Vec<String>,
+    /// `KEY=value` pairs.
+    #[serde(default)]
+    pub env: Vec<String>,
+}
+
+/// A compose stack the panel writes and starts.
+///
+/// Compose files are **generated**, never accepted: the browser picks a stack
+/// name and a verb, everything in the file comes from `panel.toml`. A panel
+/// that parses a YAML document from a form has to reason about `privileged`,
+/// `network_mode: host`, `cap_add` and bind mounts — one missed key and the
+/// form hands out root, because `paneld` speaks `/var/run/docker.sock`. Here
+/// the same validators as for [`DockerTemplate`] apply, and the host side of
+/// every volume is derived (`<root>/compose/<stack>/<service>/<n>`), so no
+/// value from the browser ever becomes a path or an argument.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerStack {
+    /// Stack and compose project name (`shop`); container names start with it.
+    pub name: String,
+    /// Services, in start order (`depends_on` follows this list).
+    pub services: Vec<DockerStackService>,
+}
+
+impl DockerStack {
+    /// Image reference of one service, `repo:tag`, as compose gets it.
+    pub fn image_ref(service: &DockerStackService) -> String {
+        match &service.tag {
+            Some(tag) if !tag.is_empty() => format!("{}:{}", service.image, tag),
+            _ => format!("{}:latest", service.image),
+        }
+    }
+}
+
+/// Checks the fields a template and a stack service share.
+///
+/// Both end up as arguments of `docker run` / `docker compose`, so both have to
+/// pass the same door: a value docker would reject is a button that always
+/// fails, and a port or path that escapes the panel's own directory is worse
+/// than that.
+fn check_service(
+    fail: &dyn Fn(&str) -> Result<()>,
+    image: &str,
+    tag: Option<&String>,
+    ports: &[String],
+    volumes: &[String],
+    env: &[String],
+) -> Result<()> {
+    if !crate::docker::valid_image(image) {
+        return fail(&format!(
+            "`{image}` is not an image reference (lowercase, no tag; `nginx`, `ghcr.io/x/y`)"
+        ));
+    }
+    if let Some(tag) = tag {
+        if !crate::docker::valid_tag(tag) {
+            return fail(&format!(
+                "`{tag}` is not a tag (letters, digits, `_`, `.`, `-`)"
+            ));
+        }
+    }
+    for port in ports {
+        if !crate::docker::valid_publish(port) {
+            return fail(&format!(
+                "`{port}` must be `127.0.0.1:HOST:CONTAINER[/tcp|udp]` — docker \
+                 publishes ports past ufw, so only localhost is allowed"
+            ));
+        }
+    }
+    for path in volumes {
+        if !crate::docker::valid_container_path(path) {
+            return fail(&format!(
+                "`{path}` is not an absolute container path (no `..`) — the host side \
+                 is created below `<root>/docker/<container>`, never named in the file"
+            ));
+        }
+    }
+    for pair in env {
+        if !crate::docker::valid_env(pair) {
+            return fail(&format!("`{pair}` is not `KEY=value`"));
+        }
+    }
+    Ok(())
+}
+
+impl DockerTemplate {
+    /// Reject everything docker would reject, at `paneld` start.
+    ///
+    /// The browser can only pick from a template, so a bad template would be a
+    /// button that always fails — with a docker error in a language nobody can
+    /// act on. The messages name the template.
+    pub(crate) fn validate(&self) -> Result<()> {
+        let fail = |what: &str| {
+            Err(SystemError::Config(format!(
+                "docker_templates `{}`: {what}",
+                self.name.trim()
+            )))
+        };
+        if !crate::docker::valid_name(self.name.trim()) {
+            return fail("a template name is made of letters, digits, `_`, `.` and `-`");
+        }
+        check_service(
+            &fail,
+            &self.image,
+            self.tag.as_ref(),
+            &self.ports,
+            &self.volumes,
+            &self.env,
+        )
+    }
+}
+
+impl DockerStack {
+    /// The same door as [`DockerTemplate::validate`], plus the two names a
+    /// compose project needs: the stack name (it becomes the project, the
+    /// directory and the container prefix) and the service names.
+    ///
+    /// Compose project names are lowercase — `docker compose -p Shop up` fails,
+    /// and a stack that cannot start is a button that always fails.
+    fn validate(&self) -> Result<()> {
+        let fail = |what: &str| {
+            Err(SystemError::Config(format!(
+                "docker_stacks `{}`: {what}",
+                self.name.trim()
+            )))
+        };
+
+        let name = self.name.trim();
+        if !crate::docker::valid_slug(name, 40) {
+            return fail(
+                "a stack name is lowercase letters, digits, `_` and `-` (it becomes the \
+                 compose project, the directory below `<root>/compose` and the container prefix)",
+            );
+        }
+        if self.services.is_empty() {
+            return fail("a stack needs at least one service");
+        }
+
+        for (index, service) in self.services.iter().enumerate() {
+            let service_name = service.name.trim();
+            if !crate::docker::valid_slug(service_name, 40) {
+                return fail(&format!(
+                    "service {}: `{service_name}` is not a service name (lowercase letters, \
+                     digits, `_`, `-`)",
+                    index + 1
+                ));
+            }
+            if self.services[..index]
+                .iter()
+                .any(|earlier| earlier.name.trim() == service_name)
+            {
+                return fail(&format!("service `{service_name}` is listed twice"));
+            }
+            check_service(
+                &fail,
+                &service.image,
+                service.tag.as_ref(),
+                &service.ports,
+                &service.volumes,
+                &service.env,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Effective configuration, merged from defaults and `panel.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -97,6 +318,23 @@ pub struct Config {
     /// prunes itself (no root, no timer), writes one `audit_prune` entry with
     /// the number of removed rows and needs a restart to pick up a change.
     pub audit_keep_days: Option<u32>,
+    /// Lifetime of a UI session in hours. Read by `panel-web` on start *and*
+    /// whenever `/settings` changes it, so a change does not need a restart.
+    pub session_hours: u32,
+    /// Shortest password the forms accept. The CLI keeps the stricter
+    /// `panel_core::MIN_PASSWORD_LEN`; this only moves the UI's own floor.
+    pub password_min_len: usize,
+    /// Addresses and ranges (`203.0.113.0/24`) that may reach the UI at all.
+    ///
+    /// Empty — the default — allows every address; the process still binds
+    /// loopback unless `listen` says otherwise. A non-empty list is checked
+    /// against the *client* address (after `trust_proxy`), and a value that
+    /// does not parse is a configuration error rather than a silent "allow
+    /// all".
+    pub allowed_networks: Vec<String>,
+    /// IANA zone (`Europe/Berlin`) used for the timestamps the panel shows.
+    /// Empty keeps the host's `/etc/localtime`.
+    pub timezone: String,
     /// Binary the firewall adapter calls. A path (or a name on `PATH`) so that
     /// the sandbox can point at a stub and the VM at `/usr/sbin/ufw`.
     pub firewall_bin: PathBuf,
@@ -109,6 +347,15 @@ pub struct Config {
     pub notify_from: Option<String>,
     /// Webhook URL, POSTed as JSON by `curl`; `None` disables the webhook.
     pub notify_webhook: Option<String>,
+    /// Telegram bot token and chat id (a numeric id or `@channelname`). Both
+    /// are needed; one half alone is ignored instead of failing on every
+    /// message. The token is a credential: the page shows only its bot id.
+    pub notify_telegram_token: Option<String>,
+    pub notify_telegram_chat: Option<String>,
+    /// Event classes the operator subscribed to. Empty sends everything; a
+    /// non-empty list drops the classes it does not name (except unclassified
+    /// topics, which are always sent).
+    pub notify_events: Vec<String>,
     /// Lowest level that leaves the host. `info` sends everything, `critical`
     /// only outages. The dashboard always shows all open topics.
     pub notify_min_level: Level,
@@ -116,13 +363,72 @@ pub struct Config {
     /// so a test can point them at stubs, like `firewall_bin`.
     pub notify_mail_bin: PathBuf,
     pub notify_webhook_bin: PathBuf,
+    /// `curl` used for the Telegram Bot API; separate so a test can point it at
+    /// a stub, like the webhook binary.
+    pub notify_telegram_bin: PathBuf,
+    /// `msmtp` and the account block of `/etc/msmtprc`.
+    ///
+    /// Both `None` (the default) sends mail through [`Config::notify_mail_bin`]
+    /// (`sendmail -t`). Both set sends `msmtp -a <account> -t`: the credentials
+    /// (host, user, password) live in `msmtprc` with mode `0600 root`, so
+    /// `panel.toml` — which is world-readable by design — never carries a
+    /// password. One half alone is a configuration error: it would look
+    /// configured and fail on every message.
+    pub notify_smtp_bin: Option<PathBuf>,
+    pub notify_smtp_account: Option<String>,
     /// `mysql` client the daemon calls for per-site databases.
     pub database_bin: PathBuf,
+    /// `mysqldump` for the download button on the database page.
+    pub database_dump_bin: PathBuf,
     /// MariaDB unix socket; `None` leaves the client's compiled-in default.
     pub database_socket: Option<PathBuf>,
+    /// MariaDB's configuration tree (`/etc/mysql` on Debian/Ubuntu).
+    ///
+    /// The panel only *reads* `my.cnf` from here (to see whether it includes
+    /// `conf.d`) and writes exactly one file of its own,
+    /// `conf.d/kodimans-slow.cnf`. Everything else in the tree belongs to the
+    /// distribution.
+    pub database_etc: PathBuf,
+    /// Where the slow-query log goes (`slow_query_log_file`).
+    pub database_slow_log: PathBuf,
+    /// `wp` binary for the WordPress toolkit. `None` disables it: running
+    /// wp-cli executes PHP from the site's docroot as root, so it is opt-in.
+    pub wordpress_wp_bin: Option<PathBuf>,
+    /// `fail2ban-client` the daemon calls for jails and bans. A path (or a name
+    /// on `PATH`) so the sandbox can point it at a stub.
+    pub fail2ban_bin: PathBuf,
+    /// fail2ban's configuration directory (`/etc/fail2ban`). Only read: jail
+    /// names come from `jail.conf`, `jail.local` and `jail.d/*.conf`, so a jail
+    /// that is currently stopped still appears on the page.
+    pub fail2ban_etc: PathBuf,
     /// Releases kept per site after a deploy, active one included. Raising it
     /// keeps more rollback targets; lowering it frees disk on the next deploy.
     pub release_keep: usize,
+    /// `rclone` target for the remote backup copies (`s3:bucket/path`,
+    /// `sftp:host:/path`). `None` disables the feature.
+    pub remote_backup_target: Option<String>,
+    /// Copies kept on the remote side.
+    pub remote_backup_keep: u32,
+    /// `rclone` binary the daemon calls.
+    pub remote_backup_rclone_bin: PathBuf,
+    /// `docker` binary the daemon calls for `/docker`.
+    pub docker_bin: PathBuf,
+    /// Container name prefixes that may be started, stopped or restarted.
+    /// Empty keeps the page read-only.
+    pub docker_allowed_prefixes: Vec<String>,
+    /// Templates `/docker` may create a container from.
+    ///
+    /// The operator writes them; the page only picks template, name and tag.
+    /// Empty leaves the form off (and the page read-only for creation).
+    pub docker_templates: Vec<DockerTemplate>,
+    /// Compose stacks the panel writes and starts (`up`, `down`, `restart`).
+    ///
+    /// The file `<root>/compose/<name>/docker-compose.yml` is generated from
+    /// these entries; a YAML document from the browser is never parsed, because
+    /// every key of that document (`privileged`, `network_mode: host`,
+    /// `cap_add`, bind mounts) is a way to hand out root. Empty — the default —
+    /// keeps the compose section off the page.
+    pub docker_stacks: Vec<DockerStack>,
     /// Hosts an `ssh://` deploy may talk to, e.g. `github.com` or
     /// `git.example.com:2222`.
     ///
@@ -131,6 +437,17 @@ pub struct Config {
     /// `<root>/git/keys/<slug>` plus a pinned `<root>/git/known_hosts` are
     /// required as well. See [`Config::git_ssh`].
     pub git_ssh_allowed_hosts: Vec<String>,
+    /// CPU usage in percent above which `paneld` opens the `cpu-high` alarm.
+    ///
+    /// The alarm needs the value in three consecutive one-minute samples, so a
+    /// single backup does not page anyone. See [`crate::monitor`].
+    pub monitor_cpu_percent: u8,
+    /// Memory usage in percent for the `memory-high` alarm.
+    pub monitor_memory_percent: u8,
+    /// Load average 1 m per core, in hundredths (`200` = `2.00`) for the
+    /// `load-high` alarm. A limit in percent would be meaningless here: 4.0 is
+    /// idle on sixteen cores and overloaded on one.
+    pub monitor_load_per_core_hundredths: u16,
 }
 
 /// On-disk representation. Every field is optional so that a minimal
@@ -155,18 +472,45 @@ struct FileConfig {
     db: Option<PathBuf>,
     trust_proxy: Option<bool>,
     audit_keep_days: Option<u32>,
+    session_hours: Option<u32>,
+    password_min_len: Option<usize>,
+    allowed_networks: Option<Vec<String>>,
+    timezone: Option<String>,
     firewall_bin: Option<PathBuf>,
     ssh_port: Option<u16>,
     notify_mail: Option<String>,
     notify_from: Option<String>,
     notify_webhook: Option<String>,
+    notify_telegram_token: Option<String>,
+    notify_telegram_chat: Option<String>,
+    notify_telegram_bin: Option<PathBuf>,
+    notify_smtp_bin: Option<PathBuf>,
+    notify_smtp_account: Option<String>,
+    notify_events: Option<Vec<String>>,
     notify_min_level: Option<Level>,
     notify_mail_bin: Option<PathBuf>,
     notify_webhook_bin: Option<PathBuf>,
     database_bin: Option<PathBuf>,
+    database_dump_bin: Option<PathBuf>,
     database_socket: Option<PathBuf>,
+    database_etc: Option<PathBuf>,
+    database_slow_log: Option<PathBuf>,
+    /// `wp` binary for the WordPress toolkit (opt-in, see [`Config`]).
+    wordpress_wp_bin: Option<PathBuf>,
+    fail2ban_bin: Option<PathBuf>,
+    fail2ban_etc: Option<PathBuf>,
     release_keep: Option<usize>,
+    remote_backup_target: Option<String>,
+    remote_backup_keep: Option<u32>,
+    remote_backup_rclone_bin: Option<PathBuf>,
+    docker_bin: Option<PathBuf>,
+    docker_allowed_prefixes: Option<Vec<String>>,
+    docker_templates: Option<Vec<DockerTemplate>>,
+    docker_stacks: Option<Vec<DockerStack>>,
     git_ssh_allowed_hosts: Option<Vec<String>>,
+    monitor_cpu_percent: Option<u8>,
+    monitor_memory_percent: Option<u8>,
+    monitor_load_per_core_hundredths: Option<u16>,
 }
 
 impl Config {
@@ -201,6 +545,10 @@ impl Config {
             ),
         };
 
+        // The alarm limits are the same numbers the page displays as "Grenze";
+        // `monitor::Thresholds` owns them, the config only makes them editable.
+        let thresholds = crate::monitor::Thresholds::default();
+
         Ok(Self {
             profile,
             root,
@@ -224,6 +572,12 @@ impl Config {
             db: None,
             trust_proxy: false,
             audit_keep_days: None,
+            // 12 hours, matching `panel_web::auth::SESSION_TTL_SECS`; a longer
+            // value is a deliberate decision, not the default.
+            session_hours: 12,
+            password_min_len: panel_core::MIN_PASSWORD_LEN,
+            allowed_networks: Vec::new(),
+            timezone: String::new(),
             firewall_bin: match profile {
                 ProfileKind::Production => PathBuf::from("/usr/sbin/ufw"),
                 _ => PathBuf::from("ufw"),
@@ -234,7 +588,12 @@ impl Config {
             notify_mail: None,
             notify_from: None,
             notify_webhook: None,
+            notify_telegram_token: None,
+            notify_telegram_chat: None,
             notify_min_level: Level::Warning,
+            // No subscriptions means "everything"; the page offers the five
+            // classes once an operator wants to narrow it down.
+            notify_events: Vec::new(),
             notify_mail_bin: match profile {
                 ProfileKind::Production => PathBuf::from("/usr/sbin/sendmail"),
                 _ => PathBuf::from("sendmail"),
@@ -243,9 +602,23 @@ impl Config {
                 ProfileKind::Production => PathBuf::from("/usr/bin/curl"),
                 _ => PathBuf::from("curl"),
             },
+            // Telegram goes through the same `curl` as the webhook; the two
+            // fields are filled in later so the two paths cannot drift apart.
+            notify_telegram_bin: match profile {
+                ProfileKind::Production => PathBuf::from("/usr/bin/curl"),
+                _ => PathBuf::from("curl"),
+            },
+            // SMTP through `msmtp` is opt-in: without it the mail channel keeps
+            // using `sendmail`, which every MTA package provides.
+            notify_smtp_bin: None,
+            notify_smtp_account: None,
             database_bin: match profile {
                 ProfileKind::Production => PathBuf::from("/usr/bin/mysql"),
                 _ => PathBuf::from("mysql"),
+            },
+            database_dump_bin: match profile {
+                ProfileKind::Production => PathBuf::from("/usr/bin/mysqldump"),
+                _ => PathBuf::from("mysqldump"),
             },
             // Debian's MariaDB listens here; the socket is the only credential
             // the client needs as root.
@@ -253,9 +626,44 @@ impl Config {
                 ProfileKind::Production => Some(PathBuf::from("/run/mysqld/mysqld.sock")),
                 _ => None,
             },
+            // Debian's MariaDB keeps its configuration here; only read, except
+            // for the one drop-in the slow-query page owns.
+            database_etc: PathBuf::from("/etc/mysql"),
+            database_slow_log: PathBuf::from("/var/log/mysql/kodimans-slow.log"),
+            // wp-cli stays off until an operator points at it: it runs PHP from
+            // the site's docroot as root.
+            wordpress_wp_bin: None,
+            // fail2ban is optional; the path is only used when the page is
+            // opened. Debian installs the client in `/usr/bin`.
+            fail2ban_bin: match profile {
+                ProfileKind::Production => PathBuf::from("/usr/bin/fail2ban-client"),
+                _ => PathBuf::from("fail2ban-client"),
+            },
+            fail2ban_etc: PathBuf::from("/etc/fail2ban"),
             release_keep: crate::deploy::KEEP_RELEASES,
+            // Remote copies stay off until an operator configures a target;
+            // `rclone.conf` holds the credentials, not `panel.toml`.
+            remote_backup_target: None,
+            remote_backup_keep: crate::remote::DEFAULT_KEEP,
+            remote_backup_rclone_bin: match profile {
+                ProfileKind::Production => PathBuf::from("/usr/bin/rclone"),
+                _ => PathBuf::from("rclone"),
+            },
+            // Docker is read-only until an operator lists a prefix: a container
+            // can hold anything, and "stop" on the wrong one is an outage.
+            docker_bin: match profile {
+                ProfileKind::Production => PathBuf::from("/usr/bin/docker"),
+                _ => PathBuf::from("docker"),
+            },
+            docker_allowed_prefixes: Vec::new(),
+            // Templates are opt-in: an empty list keeps the create form off.
+            docker_templates: Vec::new(),
+            docker_stacks: Vec::new(),
             // SSH deploys stay off until an admin lists a host.
             git_ssh_allowed_hosts: Vec::new(),
+            monitor_cpu_percent: thresholds.cpu_percent,
+            monitor_memory_percent: thresholds.memory_percent,
+            monitor_load_per_core_hundredths: thresholds.load_per_core_hundredths,
         })
     }
 
@@ -320,6 +728,18 @@ impl Config {
         if let Some(days) = file.audit_keep_days {
             config.audit_keep_days = Some(days);
         }
+        if let Some(hours) = file.session_hours {
+            config.session_hours = hours;
+        }
+        if let Some(len) = file.password_min_len {
+            config.password_min_len = len;
+        }
+        if let Some(networks) = file.allowed_networks {
+            config.allowed_networks = networks;
+        }
+        if let Some(zone) = file.timezone {
+            config.timezone = zone.trim().to_string();
+        }
         if let Some(bin) = file.firewall_bin {
             config.firewall_bin = bin;
         }
@@ -335,6 +755,28 @@ impl Config {
         if let Some(webhook) = file.notify_webhook {
             config.notify_webhook = non_empty(webhook);
         }
+        if let Some(token) = file.notify_telegram_token {
+            config.notify_telegram_token = non_empty(token);
+        }
+        if let Some(chat) = file.notify_telegram_chat {
+            config.notify_telegram_chat = non_empty(chat);
+        }
+        if let Some(bin) = file.notify_telegram_bin {
+            config.notify_telegram_bin = bin;
+        }
+        if let Some(bin) = file.notify_smtp_bin {
+            config.notify_smtp_bin = non_empty_path(bin);
+        }
+        if let Some(account) = file.notify_smtp_account {
+            config.notify_smtp_account = non_empty(account);
+        }
+        if let Some(events) = file.notify_events {
+            config.notify_events = events
+                .into_iter()
+                .map(|raw| raw.trim().to_string())
+                .filter(|raw| !raw.is_empty())
+                .collect();
+        }
         if let Some(level) = file.notify_min_level {
             config.notify_min_level = level;
         }
@@ -347,14 +789,66 @@ impl Config {
         if let Some(bin) = file.database_bin {
             config.database_bin = bin;
         }
+        if let Some(bin) = file.database_dump_bin {
+            config.database_dump_bin = bin;
+        }
         if let Some(socket) = file.database_socket {
             config.database_socket = non_empty_path(socket);
+        }
+        if let Some(etc) = file.database_etc {
+            config.database_etc = etc;
+        }
+        if let Some(log) = file.database_slow_log {
+            config.database_slow_log = log;
+        }
+        if let Some(bin) = file.wordpress_wp_bin {
+            config.wordpress_wp_bin = non_empty_path(bin);
+        }
+        if let Some(bin) = file.fail2ban_bin {
+            config.fail2ban_bin = bin;
+        }
+        if let Some(dir) = file.fail2ban_etc {
+            config.fail2ban_etc = dir;
         }
         if let Some(keep) = file.release_keep {
             config.release_keep = keep;
         }
+        if let Some(target) = file.remote_backup_target {
+            config.remote_backup_target = non_empty(target);
+        }
+        if let Some(keep) = file.remote_backup_keep {
+            config.remote_backup_keep = keep;
+        }
+        if let Some(bin) = file.remote_backup_rclone_bin {
+            config.remote_backup_rclone_bin = bin;
+        }
+        if let Some(bin) = file.docker_bin {
+            config.docker_bin = bin;
+        }
+        if let Some(prefixes) = file.docker_allowed_prefixes {
+            config.docker_allowed_prefixes = prefixes
+                .into_iter()
+                .map(|raw| raw.trim().to_string())
+                .filter(|raw| !raw.is_empty())
+                .collect();
+        }
+        if let Some(templates) = file.docker_templates {
+            config.docker_templates = templates;
+        }
+        if let Some(stacks) = file.docker_stacks {
+            config.docker_stacks = stacks;
+        }
         if let Some(hosts) = file.git_ssh_allowed_hosts {
             config.git_ssh_allowed_hosts = hosts;
+        }
+        if let Some(limit) = file.monitor_cpu_percent {
+            config.monitor_cpu_percent = limit;
+        }
+        if let Some(limit) = file.monitor_memory_percent {
+            config.monitor_memory_percent = limit;
+        }
+        if let Some(limit) = file.monitor_load_per_core_hundredths {
+            config.monitor_load_per_core_hundredths = limit;
         }
 
         config.validate()?;
@@ -395,6 +889,34 @@ impl Config {
         Self::for_profile(default_profile())
     }
 
+    /// The file [`Self::load_env`] would read, if there is one.
+    ///
+    /// `/settings` writes exactly this path; `None` means the UI runs on
+    /// profile defaults and the page must not invent a file to write.
+    pub fn path_env() -> Option<PathBuf> {
+        let explicit = std::env::var_os("PANEL_CONFIG").map(PathBuf::from);
+        Self::path_of(
+            explicit.as_deref(),
+            Path::new(LOCAL_CONFIG),
+            Path::new(PACKAGED_CONFIG),
+        )
+    }
+
+    /// Resolution order of [`Self::path_env`], with the candidates passed in so
+    /// the order is testable without touching the real filesystem.
+    fn path_of(explicit: Option<&Path>, local: &Path, packaged: &Path) -> Option<PathBuf> {
+        if let Some(path) = explicit {
+            return Some(path.to_path_buf());
+        }
+        if local.exists() {
+            return Some(local.to_path_buf());
+        }
+        if packaged.is_file() {
+            return Some(packaged.to_path_buf());
+        }
+        None
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.http_port == 0 || self.https_port == 0 {
             return Err(SystemError::Config(
@@ -422,6 +944,25 @@ impl Config {
                 "listen `{}` is not a socket address",
                 self.listen
             )));
+        }
+        // An alarm limit of 0 % or 0.00 load would fire on every host, and one
+        // above 100 % never fires: both are configuration mistakes, not limits.
+        if self.monitor_cpu_percent == 0 || self.monitor_cpu_percent > 100 {
+            return Err(SystemError::Config(format!(
+                "monitor_cpu_percent `{}` must be between 1 and 100",
+                self.monitor_cpu_percent
+            )));
+        }
+        if self.monitor_memory_percent == 0 || self.monitor_memory_percent > 100 {
+            return Err(SystemError::Config(format!(
+                "monitor_memory_percent `{}` must be between 1 and 100",
+                self.monitor_memory_percent
+            )));
+        }
+        if self.monitor_load_per_core_hundredths == 0 {
+            return Err(SystemError::Config(
+                "monitor_load_per_core_hundredths must be greater than 0".into(),
+            ));
         }
         if let Some(email) = &self.acme_email {
             if !valid_mail_address(email) {
@@ -469,6 +1010,29 @@ impl Config {
                 "audit_keep_days must be at least 1; omit it to keep the log forever".into(),
             ));
         }
+        if !(crate::settings::MIN_SESSION_HOURS..=crate::settings::MAX_SESSION_HOURS)
+            .contains(&self.session_hours)
+        {
+            return Err(SystemError::Config(format!(
+                "session_hours must be between {} and {}",
+                crate::settings::MIN_SESSION_HOURS,
+                crate::settings::MAX_SESSION_HOURS
+            )));
+        }
+        if !(crate::settings::MIN_PASSWORD_FLOOR..=crate::settings::MAX_PASSWORD_FLOOR)
+            .contains(&self.password_min_len)
+        {
+            return Err(SystemError::Config(format!(
+                "password_min_len must be between {} and {}",
+                crate::settings::MIN_PASSWORD_FLOOR,
+                crate::settings::MAX_PASSWORD_FLOOR
+            )));
+        }
+        // A typo in a range must not silently turn into "allow every address":
+        // the parse error is the only safe answer.
+        for raw in &self.allowed_networks {
+            crate::settings::Net::parse(raw)?;
+        }
         if self.firewall_bin.as_os_str().is_empty() {
             return Err(SystemError::Config(
                 "firewall_bin must not be empty; use `ufw` to look it up on PATH".into(),
@@ -512,10 +1076,89 @@ impl Config {
                 "notify_webhook_bin must not be empty; use `curl` to look it up on PATH".into(),
             ));
         }
+        if self.notify_telegram_bin.as_os_str().is_empty() {
+            return Err(SystemError::Config(
+                "notify_telegram_bin must not be empty; use `curl` to look it up on PATH".into(),
+            ));
+        }
+        // A token without a chat (or the other way round) would look configured
+        // and fail on every message; refusing is clearer.
+        if self.notify_telegram_token.is_some() != self.notify_telegram_chat.is_some() {
+            return Err(SystemError::Config(
+                "notify_telegram_token and notify_telegram_chat must be set together".into(),
+            ));
+        }
+        // Same rule for SMTP: `msmtp -a` needs an account that exists in
+        // `msmtprc`, and a binary without an account (or the other way round)
+        // would look configured and fail on the first message.
+        if self.notify_smtp_bin.is_some() != self.notify_smtp_account.is_some() {
+            return Err(SystemError::Config(
+                "notify_smtp_bin and notify_smtp_account must be set together".into(),
+            ));
+        }
+        if let Some(account) = &self.notify_smtp_account {
+            if !valid_smtp_account(account) {
+                return Err(SystemError::Config(format!(
+                    "notify_smtp_account `{account}` must be an account from msmtprc: \
+                     letters, digits, `.`, `_` and `-`, not starting with `-`"
+                )));
+            }
+        }
+        // An unknown class name would silently narrow the subscriptions to
+        // nothing; the operator's typo has to be visible instead.
+        for raw in &self.notify_events {
+            if crate::notify::EventClass::parse(raw).is_none() {
+                return Err(SystemError::Config(format!(
+                    "notify_events: `{raw}` is not one of certificate, backup, monitor, site, access"
+                )));
+            }
+        }
         if self.database_bin.as_os_str().is_empty() {
             return Err(SystemError::Config(
                 "database_bin must not be empty; use `mysql` to look it up on PATH".into(),
             ));
+        }
+        if self.database_dump_bin.as_os_str().is_empty() {
+            return Err(SystemError::Config(
+                "database_dump_bin must not be empty; use `mysqldump` to look it up on PATH".into(),
+            ));
+        }
+        // Both paths are used by `paneld` (root) and one of them is written:
+        // a relative path would resolve against the daemon's working directory.
+        if !self.database_etc.is_absolute() {
+            return Err(SystemError::Config(format!(
+                "database_etc `{}` must be an absolute path",
+                self.database_etc.display()
+            )));
+        }
+        if !self.database_slow_log.is_absolute() {
+            return Err(SystemError::Config(format!(
+                "database_slow_log `{}` must be an absolute path",
+                self.database_slow_log.display()
+            )));
+        }
+        // A path that is only whitespace would turn into a lookup of an empty
+        // program name, which fails at the first page instead of at load.
+        if let Some(bin) = &self.wordpress_wp_bin {
+            if bin.as_os_str().is_empty() {
+                return Err(SystemError::Config(
+                    "wordpress_wp_bin must not be empty; omit it to disable wp-cli".into(),
+                ));
+            }
+        }
+        if self.fail2ban_bin.as_os_str().is_empty() {
+            return Err(SystemError::Config(
+                "fail2ban_bin must not be empty; use `fail2ban-client` to look it up on PATH"
+                    .into(),
+            ));
+        }
+        if !self.fail2ban_etc.is_absolute() {
+            // The directory is only read, but a relative path would depend on
+            // the working directory of the daemon, which is `/`.
+            return Err(SystemError::Config(format!(
+                "fail2ban_etc `{}` must be an absolute path",
+                self.fail2ban_etc.display()
+            )));
         }
         // Zero would delete the release that is being deployed; one is the
         // smallest history that still allows the active release to exist.
@@ -523,6 +1166,75 @@ impl Config {
             return Err(SystemError::Config(
                 "release_keep must be at least 1 (the active release is always kept)".into(),
             ));
+        }
+        // A broken target would fail only when the backup runs, which is the
+        // wrong moment to learn about a typo.
+        if let Some(target) = &self.remote_backup_target {
+            crate::remote::RemoteConfig::valid_target(target).map_err(|message| {
+                SystemError::Config(format!("remote_backup_target: {message}"))
+            })?;
+        }
+        if !(1..=365).contains(&self.remote_backup_keep) {
+            return Err(SystemError::Config(format!(
+                "remote_backup_keep `{}` must be between 1 and 365",
+                self.remote_backup_keep
+            )));
+        }
+        if self.remote_backup_rclone_bin.as_os_str().is_empty() {
+            return Err(SystemError::Config(
+                "remote_backup_rclone_bin must not be empty; use `rclone` to look it up on PATH"
+                    .into(),
+            ));
+        }
+        if self.docker_bin.as_os_str().is_empty() {
+            return Err(SystemError::Config(
+                "docker_bin must not be empty; use `docker` to look it up on PATH".into(),
+            ));
+        }
+        // A prefix that can never match is a silent "read-only" the operator
+        // did not ask for; a name with a slash could never be a container.
+        for prefix in &self.docker_allowed_prefixes {
+            if !crate::docker::valid_name(prefix) {
+                return Err(SystemError::Config(format!(
+                    "docker_allowed_prefixes contains `{prefix}` — a prefix is made of \
+                     letters, digits, `_`, `.` and `-`"
+                )));
+            }
+        }
+        // A template that docker would reject fails at `paneld` start, not in
+        // the browser: the form only picks what is already valid.
+        let mut seen = std::collections::BTreeSet::new();
+        for template in &self.docker_templates {
+            if !seen.insert(template.name.as_str()) {
+                return Err(SystemError::Config(format!(
+                    "docker_templates contains `{}` twice — names must be unique",
+                    template.name
+                )));
+            }
+            template.validate()?;
+            // A template nobody may act on is a button that always errors: the
+            // name of the created container has to start with a prefix.
+            if self.docker_allowed_prefixes.is_empty() {
+                return Err(SystemError::Config(format!(
+                    "docker_templates `{}` needs a `docker_allowed_prefixes` entry — \
+                     without one the panel may not start or stop the container it creates",
+                    template.name
+                )));
+            }
+        }
+        // The same rule for stacks: the file the panel writes is built from
+        // these entries, so a value compose would reject must fail here and not
+        // in a container that half-started. A stack name is also a directory
+        // name below `<root>/compose`, hence the lowercase slug rule.
+        let mut seen_stacks = std::collections::BTreeSet::new();
+        for stack in &self.docker_stacks {
+            if !seen_stacks.insert(stack.name.trim()) {
+                return Err(SystemError::Config(format!(
+                    "docker_stacks contains `{}` twice — names must be unique",
+                    stack.name.trim()
+                )));
+            }
+            stack.validate()?;
         }
         // A malformed entry would silently never match, so an `ssh://` deploy
         // to that host would fail with "not allowed" long after the typo.
@@ -610,6 +1322,19 @@ fn valid_webhook_url(value: &str) -> bool {
         && !rest.is_empty()
         && !rest.starts_with('/')
         && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// An account name `msmtp -a` accepts as an argument.
+///
+/// `msmtp` reads `-a <account>` from argv, so a leading `-` would turn the name
+/// into an option, and whitespace or control characters could split it. The
+/// characters left are the ones `msmtprc` writes as a `[account]` heading.
+fn valid_smtp_account(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// Config file a Debian install ships; both units set `PANEL_CONFIG` to it.
@@ -739,6 +1464,153 @@ mod tests {
         let config = Config::load(&path).unwrap();
         assert_eq!(config.profile, ProfileKind::Dev);
         assert_eq!(config.http_port, 8080);
+    }
+
+    /// A template is checked at load: a bad one would be a button that always
+    /// errors, and the browser never sends an image or a port.
+    #[test]
+    fn docker_templates_are_checked_at_load() {
+        let mut config = Config::for_profile(ProfileKind::Dev).unwrap();
+        config.docker_allowed_prefixes = vec!["shop-".into()];
+        config.docker_templates = vec![DockerTemplate {
+            name: "nginx".into(),
+            image: "nginx".into(),
+            tag: Some("alpine".into()),
+            ports: vec!["127.0.0.1:8080:80".into()],
+            volumes: vec!["/usr/share/nginx/html".into()],
+            env: vec!["TZ=Europe/Berlin".into()],
+        }];
+        config.validate().unwrap();
+
+        // A tag in the image field would become `nginx:1.27:alpine`.
+        config.docker_templates[0].image = "nginx:1.27".into();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("not an image reference"), "{err}");
+
+        // Published ports go past ufw; only localhost is allowed.
+        config.docker_templates[0].image = "nginx".into();
+        config.docker_templates[0].ports = vec!["0.0.0.0:8080:80".into()];
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("127.0.0.1"), "{err}");
+
+        // The host side of a volume is derived, so only container paths are
+        // accepted — `/../etc` would escape `<root>/docker/<name>`.
+        config.docker_templates[0].ports.clear();
+        config.docker_templates[0].volumes = vec!["/../etc".into()];
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("container path"), "{err}");
+
+        // A name that appears twice cannot be addressed by the form.
+        config.docker_templates[0].volumes.clear();
+        config
+            .docker_templates
+            .push(config.docker_templates[0].clone());
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("twice"), "{err}");
+        config.docker_templates.truncate(1);
+
+        // Without an allowlist the panel may not start what it creates.
+        config.docker_allowed_prefixes.clear();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("docker_allowed_prefixes"), "{err}");
+    }
+
+    /// A stack becomes a generated compose file, so the same values a template
+    /// is checked for are checked here — plus the two names compose insists on.
+    #[test]
+    fn docker_stacks_are_checked_at_load() {
+        let service = |name: &str| DockerStackService {
+            name: name.into(),
+            image: "nginx".into(),
+            tag: Some("alpine".into()),
+            ports: vec!["127.0.0.1:8080:80".into()],
+            volumes: vec!["/usr/share/nginx/html".into()],
+            env: vec!["TZ=Europe/Berlin".into()],
+        };
+        let mut config = Config::for_profile(ProfileKind::Dev).unwrap();
+        config.docker_stacks = vec![DockerStack {
+            name: "shop".into(),
+            services: vec![service("web"), service("db")],
+        }];
+        config.validate().unwrap();
+
+        // Compose project names are lowercase: `-p Shop` fails.
+        config.docker_stacks[0].name = "Shop".into();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("lowercase"), "{err}");
+
+        // A stack name is a directory name and a container prefix.
+        config.docker_stacks[0].name = "../../etc".into();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("stack name"), "{err}");
+
+        // Two services with one name would overwrite each other in the file.
+        config.docker_stacks[0].name = "shop".into();
+        config.docker_stacks[0].services[1].name = "web".into();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("twice"), "{err}");
+
+        // The same door as a template: ports past ufw and escaping paths.
+        config.docker_stacks[0].services[1].name = "db".into();
+        config.docker_stacks[0].services[1].ports = vec!["0.0.0.0:3306:3306".into()];
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("127.0.0.1"), "{err}");
+
+        config.docker_stacks[0].services[1].ports.clear();
+        config.docker_stacks[0].services[1].volumes = vec!["/../etc".into()];
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("container path"), "{err}");
+
+        config.docker_stacks[0].services[1].volumes.clear();
+        config.docker_stacks[0].services[1].image = "Nginx".into();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("not an image reference"), "{err}");
+
+        // A stack without a service is a file without a `services:` entry.
+        config.docker_stacks[0].services[1].image = "nginx".into();
+        config.docker_stacks[0].services.truncate(1);
+        config.docker_stacks[0].services.clear();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("at least one service"), "{err}");
+
+        // Two stacks with one name would share the directory.
+        config.docker_stacks[0].services.push(service("web"));
+        let second = config.docker_stacks[0].clone();
+        config.docker_stacks.push(second);
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("docker_stacks contains"), "{err}");
+    }
+
+    /// `[[docker_stacks]]` and its `[[docker_stacks.services]]` survive the file
+    /// round trip; unknown keys are refused like everywhere else.
+    #[test]
+    fn docker_stacks_are_read_from_the_file() {
+        let (_dir, path) = write_config(
+            "profile = \"dev\"\n\
+             [[docker_stacks]]\n\
+             name = \"shop\"\n\
+             [[docker_stacks.services]]\n\
+             name = \"web\"\n\
+             image = \"nginx\"\n\
+             tag = \"alpine\"\n\
+             ports = [\"127.0.0.1:8080:80\"]\n",
+        );
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.docker_stacks.len(), 1);
+        assert_eq!(config.docker_stacks[0].name, "shop");
+        assert_eq!(config.docker_stacks[0].services.len(), 1);
+        assert_eq!(
+            DockerStack::image_ref(&config.docker_stacks[0].services[0]),
+            "nginx:alpine"
+        );
+
+        let (_dir, path) = write_config(
+            "profile = \"dev\"\n\
+             [[docker_stacks]]\n\
+             name = \"shop\"\n\
+             privileged = true\n",
+        );
+        assert!(Config::load(&path).is_err(), "unknown keys are refused");
     }
 
     #[test]
@@ -1002,6 +1874,49 @@ mod tests {
         // An empty value means "off", not "send to nowhere".
         let (_dir, path) = write_config("profile = \"dev\"\nnotify_mail = \"\"\n");
         assert_eq!(Config::load(&path).unwrap().notify_mail, None);
+    }
+
+    #[test]
+    fn smtp_is_opt_in_and_needs_both_halves() {
+        let dev = Config::for_profile(ProfileKind::Dev).unwrap();
+        assert_eq!(dev.notify_smtp_bin, None);
+        assert_eq!(dev.notify_smtp_account, None);
+
+        let (_dir, path) = write_config(
+            "profile = \"dev\"\n\
+             notify_smtp_bin = \"/usr/bin/msmtp\"\n\
+             notify_smtp_account = \"kodimans\"\n",
+        );
+        let config = Config::load(&path).unwrap();
+        assert_eq!(
+            config.notify_smtp_bin.as_deref(),
+            Some(Path::new("/usr/bin/msmtp"))
+        );
+        assert_eq!(config.notify_smtp_account.as_deref(), Some("kodimans"));
+
+        // One half alone would look configured and fail on every message.
+        for body in [
+            "profile = \"dev\"\nnotify_smtp_account = \"kodimans\"\n",
+            "profile = \"dev\"\nnotify_smtp_bin = \"/usr/bin/msmtp\"\n",
+        ] {
+            let (_dir, path) = write_config(body);
+            let err = Config::load(&path).unwrap_err();
+            assert!(err.to_string().contains("notify_smtp"), "got: {err}");
+        }
+
+        // The account is an argv value for `msmtp -a`: no leading dash, no
+        // whitespace, nothing that could become a second option.
+        for account in ["-t", "kodimans panel", "a;b", ""] {
+            let (_dir, path) = write_config(&format!(
+                "profile = \"dev\"\nnotify_smtp_bin = \"/usr/bin/msmtp\"\n\
+                 notify_smtp_account = \"{account}\"\n"
+            ));
+            let err = Config::load(&path).unwrap_err();
+            assert!(
+                err.to_string().contains("notify_smtp_account"),
+                "account `{account}`: {err}"
+            );
+        }
     }
 
     #[test]

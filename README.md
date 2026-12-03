@@ -108,10 +108,19 @@ Debian-Paket mit zwei gehärteten systemd-Units und getrennten Benutzern.
 * Auth: Argon2id (19 MiB, t=2), Session-Cookies `HttpOnly`/`SameSite=Strict`,
   in der DB liegt nur der SHA-256 des Tokens, CSRF-Schutz auf allen Formularen,
   Lockout nach fünf Fehlversuchen pro Konto und pro Client, Audit-Log in SQLite.
-* `panelctl` — CLI: `doctor`, `ping`, `config`, `render`, `nginx-test`,
-  `site apply`, `site remove`, `deploy zip`, `deploy git`,
+  **Zwei-Faktor-Anmeldung** (TOTP, `/account/2fa`): Einrichtung erst nach einem
+  gültigen Code, sechs Zeitfenster Toleranz, Abschalten nur mit Passwort; der
+  zweite Faktor wird als eigenes Ereignis auditiert.
+* `panelctl` — CLI: `doctor`, `ping`, `uptime`, `config`, `render`,
+  `nginx-test`, `site apply`, `site remove`, `deploy zip`, `deploy git`,
   `release list|activate|remove`, `account list`, `account password`
-  (Passwort zurücksetzen ohne Login, hebt alle Sitzungen des Kontos auf).
+  (Passwort zurücksetzen ohne Login, hebt alle Sitzungen des Kontos auf),
+  `update status`, `update start panel|docker`, `update refresh`,
+  `docker list`, `docker create`, `docker remove` (nur gestoppte Container aus
+  der Allowlist), `docker images`, `docker pull`, `docker rmi`,
+  `docker compose list|up|down|restart`, `docker inventory`, `docker df`,
+  `docker daemon` (liest die `daemon.json`),
+  `service list|start|stop|restart|reload`.
 * nginx-Vhosts generieren, atomar schreiben, per `nginx -t` prüfen, reloaden —
   **mit automatischem Rollback**, wenn der Test fehlschlägt.
 * Statische Sites (auch SPA/WordPress/Laravel-Presets) und Reverse-Proxys,
@@ -135,6 +144,188 @@ Debian-Paket mit zwei gehärteten systemd-Units und getrennten Benutzern.
   `known_hosts`); Submodules werden rekursiv Ebene für Ebene geprüft. Der
   Webhook (`POST /hooks/git/<slug>/<token>`) ist pro Site tokengeschützt und
   wird auditiert.
+* **Dienste** (`/services`): eine `systemctl show`-Abfrage je Seitenaufbau
+  liefert Status, letzter Start, RAM und Neustarts für `nginx`, `paneld`,
+  `panel-web`, `mariadb`, `fail2ban`, `cron`, `docker` und jede installierte
+  `php*-fpm`-Unit; Start/Stopp/Neustart/Reload nur für Admins, `paneld` und
+  `panel-web` sind sichtbar, aber nicht steuerbar.
+* **Updates** (`/update`): installierte und angebotene Version von
+  `kodimans-panel` und Docker (`apt-cache policy`), ein Knopf je Ziel und der
+  Journal-Tail des letzten Laufs. Der Lauf startet als eigene transiente
+  systemd-Unit (`systemd-run`, `kodimans-update-panel`/`-docker`) und überlebt
+  den `paneld`-Neustart, den ein Panel-Upgrade auslöst; `--only-upgrade` für das
+  Panel, `install -y` für Docker, kein `dist-upgrade`, kein Paketname aus dem
+  Browser. Nur Admins.
+* **Host-Logs** (`/logs`): `paneld`/`panel-web` über `journalctl`, dazu
+  `nginx`, `auth`, `syslog` und `fail2ban` aus Dateien; die Auswahl entsteht
+  aus der Antwort des Daemons, ein unbekannter Quellenname ist ein Fehler.
+* **Monitoring** (`/monitoring`): Last, CPU, RAM und Disk als Inline-SVG mit
+  Verlauf (1 h/24 h/7 d/30 d), dazu Alarme für `cpu-high`,
+  `memory-high` und `load-high` über dieselbe Benachrichtigungs-Pipeline.
+* **Firewall und Fail2ban**: `ufw`-Regeln lesen, hinzufügen, entfernen und
+  schalten (Admin), Jails lesen, Adressen sperren/entsperren und Jails
+  schalten; jede Änderung antwortet mit dem frischen Zustand.
+* **Härtungs-Check** (`/security`): zwölf Prüfungen, die nur lesen — SSH-Login
+  per Passwort und als root, Bindeadresse des Panels, Rechte von `panel.toml`
+  und `panel.db`, Zertifikat und Restlaufzeit je Site, `ufw` inklusive offener
+  Datenbank-Ports, fail2ban-`sshd`-Jail, offene Panel-Updates, Alter der
+  jüngsten Sicherung, zweiter Faktor der Admin-Konten und PHP-Wartungsende; je
+  Befund Grund und Handlung, Zähler auf `/`. Kein Auto-Fix.
+* **Datenbanken** (`/databases`): Datenbank und Benutzer je Site anlegen,
+  Passwort erneuern, löschen; die Detailseite zeigt Tabellen mit Größen, alle
+  Verbindungen des Servers, lädt einen `mysqldump` herunter (auditiert) und
+  spielt einen SQL-Dump wieder ein. Vor dem Einspielen sichert der Daemon die
+  aktuelle Fassung nach `<root>/dumps/<db>-restore-<unix>.sql` (`0600`,
+  gestreamt, ohne 16-MiB-Deckel); scheitert diese Sicherung, wird nichts
+  ersetzt. Die Rechte des Benutzers stehen auf `/databases/{slug}/grants` als
+  Checkboxen (feste Liste, gelesen aus `SHOW GRANTS`); gespeichert wird in einem
+  Lauf `REVOKE ALL PRIVILEGES` + `GRANT`, nur auf die eigene Datenbank. Eine
+  hängende Verbindung lässt sich auf `/databases/{slug}/kill?id=N` beenden —
+  nur eine, deren Datenbank das Panel angelegt hat, und erst nach einer
+  Bestätigungsseite mit der laufenden Abfrage. `/databases/slow` schaltet das
+  **Slow-Query-Log** des Servers ein, setzt die Zeitgrenze (0,1–60 s) und zeigt
+  die letzten Einträge; die Datei `conf.d/kodimans-slow.cnf` gehört dem Panel,
+  der Rest des MariaDB-Baums nicht. `/databases/{slug}/sql` ist eine
+  **SQL-Konsole, nur lesend**: ein `SELECT`/`SHOW`/`DESCRIBE`/`EXPLAIN`/`TABLE`
+  pro Abfrage, höchstens 200 Zeilen, zehn Sekunden; Schreibendes, Kommentare,
+  ein zweites Statement und jeder Backslash werden abgelehnt (`\!` wäre ein
+  Shell-Befehl als root).
+* **Site-Statistik** (`/sites/{slug}/stats`): Requests pro Tag, 4xx/5xx, Bytes,
+  Statusklassen, Top-Pfade, Top-Referrer (auf den Host gekürzt, ohne `Referer`
+  `(direkt)`), Top-Clients mit Crawler-Marke und Crawler-Anteil, Top-404 sowie
+  **Unique Visitors pro Tag** — als FNV-1a-Hash über Site, Tag und Adresse
+  gezählt, nie gespeichert oder übertragen. Fenster 1/7/30 Tage; `?format=csv`
+  lädt die Tages-Tabelle als Datei.
+* **WordPress-Härtung**: das Preset `wordpress` schärft den Vhost automatisch —
+  `xmlrpc.php` gesperrt, `wp-config.php`/`readme.html`/`license.txt` nicht
+  ausgeliefert, kein PHP in `wp-content/uploads/`, und `wp-login.php` auf fünf
+  Anfragen pro Minute und Client begrenzt (eigene Zone, `429`). Kein Plugin,
+  keine Datei im Release; ein Deploy kann die Regeln nicht überschreiben.
+* **SSH-Einstellungen** (`/security/ssh`): Port, Passwort-Anmeldung,
+  Root-Anmeldung und `MaxAuthTries` als eigenes Fragment in
+  `sshd_config.d` — `sshd_config` selbst bleibt unberührt. Vor jedem Reload
+  läuft `sshd -t`; lehnt sshd die Datei ab, wird die vorherige byte-genau
+  zurückgeschrieben. Die Seite zeigt zwei Spalten: was das Panel schrieb und was
+  `sshd -T` tatsächlich anwendet (eine Drop-in-Datei der Distribution kann
+  gewinnen). Port 80/443 sind gesperrt, ein Portwechsel öffnet keine
+  Firewall-Regel, und root-Schlüssel werden nur als Typ und Kommentar gelesen.
+* **Website-Schutz je Site** (Formular „Site bearbeiten“): drei Schalter, die
+  reines nginx sind und damit vor jedem Reload durch `nginx -t` geprüft werden.
+  „Nur GET, HEAD, POST, OPTIONS“ antwortet allem anderen mit `405`;
+  „Konfigurations- und Sicherungsdateien nie ausliefern“ sperrt `wp-config.php`
+  und `*.sql`/`*.bak`/`*.zip`/`*.tar.gz` mit `403`; „Leere User-Agents und
+  Scan-Werkzeuge abweisen“ prüft gegen eine feste Liste im Binary (sqlmap,
+  nikto, nmap, …) und ist ein `map` im `http`-Kontext — keine Freitext-Regexe,
+  kein nachgeladenes Regelwerk, keine stumme `444`-Ablehnung.
+* **Statistik-Verlauf** (`/sites/{slug}/stats/history`): dieselben Zahlen über
+  bis zu **90 Tage**, auch nachdem `logrotate` das Access-Log geleert hat.
+  `paneld` rechnet alle zehn Minuten die letzten acht Tage nach und merged sie in
+  `<root>/stats/<slug>.log` — ein Tag wird ersetzt, nie doppelt gezählt (kein
+  Zustand, kein Offset, kein Doppelzählen nach einem Neustart). Gespeichert
+  werden ausschließlich Zähler: Requests, Bytes, 4xx, 5xx, Crawler-Zugriffe und
+  die Anzahl verschiedener Besucher je Tag — keine Adresse, kein Hash. Fenster
+  7/30/90, `?format=csv` exportiert dieselben Zeilen.
+* **Dateien** (`/sites/{slug}/files`): Browser im aktiven Release (Symlinks
+  werden gezeigt, aber nicht verfolgt), Vorschau bis 256 KiB und Download in
+  512-KiB-Blöcken. Zusätzlich auch **schreibend**: leere Datei anlegen, Ordner
+  anlegen (eine Ebene), Textdateien bis 256 KiB im Browser bearbeiten,
+  umbenennen und löschen (Datei, Link oder *leeres* Verzeichnis — nie rekursiv).
+  Jede Aktion läuft durch denselben Jail wie das Lesen (`..` abgelehnt, kein
+  Symlink verfolgt, Ziel darf keine Verknüpfung sein) und steht im Audit-Log.
+  Dazu `chmod`: Oktal `0`–`777`, kein `setuid`/`setgid`/`sticky`, kein
+  Symlink-Ziel, nicht das Release-Wurzelverzeichnis. Und **hochladen**: eine
+  Datei bis 64 MiB in das angezeigte Verzeichnis, gestreamt über den Daemon
+  (Staging außerhalb des Docroots, Veröffentlichen erst beim Commit, `0644`,
+  Eigentümer des Verzeichnisses); ein vorhandener Name wird nicht
+  überschrieben.
+* **Integrität je Release** (`/sites/{slug}/integrity`): jeder Deploy schreibt
+  ein SHA-256-Manifest außerhalb des Docroots, die Seite zeigt **neu**,
+  **geändert** und **fehlt** gegenüber dem aktiven Release (gleicher Jail wie
+  der Dateimanager, Symlinks unverfolgt), „Manifest neu aufnehmen“ ist
+  admin-only und auditiert, `panelctl integrity <slug>` liefert dieselben
+  Zeilen mit Exit 0/2, und der Alarm `integrity:<slug>` meldet Abweichungen.
+* **Vhost-Optionen je Site** (Formular „Site bearbeiten“): WebSocket-Upgrade,
+  Asset-Cache, `client_max_body_size`, Proxy-Timeout, **Weiterleitung**
+  (`return 301`/`302`, Ziel mit `$request_uri`), **Hotlink-Schutz**
+  (`valid_referers`, nur statische Sites), **Rate-Limits**
+  (`limit_req`/`limit_conn` je Client-Adresse, 429) und **Pfadregeln** für einen
+  Reverse-Proxy (`/api/ 127.0.0.1:9000` pro Zeile, ein `location` je Regel vor
+  dem Catch-all). ACME-Challenge und `.git`/`.env`-Sperre bleiben bei einer
+  Weiterleitung aktiv, damit die Erneuerung nicht bricht.
+* **System** (`/system`): Prozessliste aus `/proc` (PID, Benutzer, Status,
+  CPU-Zeit, RSS, Kommandozeile), Beenden mit `SIGTERM`/`SIGKILL` (Admin,
+  auditiert; `init`, `sshd`, Datenbanken und die Panel-Dienste lehnt der Daemon
+  ab), eingehängte Dateisysteme mit Auslastung und eine Netz-Diagnose
+  (Namensauflösung, TCP-Verbindung auf einen Port, 3 s Timeout).
+* **Verzeichnisschutz** (`/sites/{slug}/protect`): `auth_basic` mit
+  bcrypt-`htpasswd` je Site, Realm änderbar, Passwörter werden nie auditiert.
+* **Cron** (`/sites/{slug}/cron`, `/cron`): Site-Jobs laufen als Site-Benutzer,
+  System-Jobs (`shell`, `dump`, `backup`) als root; jede Zeile protokolliert
+  ihren Exit-Code, die Seite zeigt die letzten Läufe.
+* **Einstellungen** (`/settings`) und **Meldungen** (`/notifications`):
+  `panel.toml` mit `toml_edit` kommentarerhaltend und atomar schreiben
+  (Sitzungsdauer, Passwortlänge, Adressfilter wirken sofort), Kanäle
+  E-Mail/Webhook/Telegram mit Abos je Ereignisklasse.
+* **API-Tokens** (`/account/tokens`): Bearer-Token (`kp_` + 256 Bit) für
+  Skripte, nur der SHA-256 liegt in der DB, Scopes auf die Rolle geklemmt.
+* **Projekte** (`/sites/{slug}/project`): Node, Python oder Go laufen in einer
+  gehärteten systemd-Unit, die der Daemon schreibt und nach jedem Deploy neu
+  startet; der Vhost zeigt als Reverse-Proxy auf den Port. `ProtectSystem=strict`
+  mit dem Site-Verzeichnis als einzigem Schreibpfad, leeres
+  `CapabilityBoundingSet`, kein `MemoryDenyWriteExecute` (V8/PyPy brauchen W+X).
+* **WordPress** (`/sites/{slug}/wordpress`): Version, `wp-config`, Plugins,
+  Themes, Login-Link und — mit optional konfiguriertem wp-cli — offene Updates
+  und die Kern-Prüfsummen.
+* **SFTP-Konten** (`/sites/{slug}/sftp`): je Konto ein Systembenutzer,
+  `internal-sftp` im Chroot auf `<site>/sftp`, nur öffentliche Schlüssel;
+  `authorized_keys` gehört root.
+* **Remote-Backups** (`/backups/remote`): Kopien über `rclone` (S3, SFTP, …)
+  mit Aufbewahrung, Download zurück ins lokale Verzeichnis und Audits.
+* **Container** (`/docker`): `docker ps -a` mit Log (`?id=`), Start/Stopp/
+  Neustart und Löschen (`rm`, nur gestoppt) nur für Namen auf einer
+  Präfix-Allowlist; neu anlegen nur aus einer Vorlage (Image, Ports und
+  Verzeichnisse kommen nie aus dem Browser). Jede Vorlage ist eine Karte mit
+  eigenem Formular — **ein Klick** legt an und startet: bleibt der Name leer,
+  leitet der Daemon `<präfix><vorlage>-1` ab und zählt bis zur ersten freien
+  Nummer. Quellen sind `docker_templates` in `panel.toml` **und** der Katalog,
+  den das Panel mitbringt (nginx, redis, adminer, whoami — zustandslos, ohne
+  Zugangsdaten, Ports nur auf `127.0.0.1`); eine eigene Vorlage gewinnt gegen
+  den Katalog-Eintrag desselben Namens. Ohne `docker_allowed_prefixes` stehen
+  die Karten weiter da, aber ohne Knopf — und die Seite sagt, warum. Dieselben
+  Vorlagen nimmt `panelctl docker create --template …` (ohne `--name`).
+  Die Tabelle zeigt je laufendem Container einen Messpunkt aus
+  `docker stats --no-stream` (CPU in Prozent, RAM mit Grenze); ein gestoppter
+  Container hat keinen und zeigt `—` statt einer erfundenen Null.
+* **Images** (`/docker`): `docker images` mit Größe und Alter, `pull` und
+  `rmi` (nur Admin, nie `--force`, nie für ein Image, das ein Container
+  benutzt). Ein Pull wartet Minuten auf eine Registry und läuft deshalb in
+  einer eigenen systemd-Unit (`kodimans-docker-pull-…`); die Seite zeigt
+  `ActiveState` und den Journal-Tail, so wie `/update` es für `apt-get` macht.
+* **Volumes und Netzwerke** (`/docker`): `docker volume ls` und
+  `docker network ls` mit Treiber, Pfad und Geltungsbereich, gekappt auf 50
+  Zeilen je Liste (der Rest steht als Satz daneben, nicht als Wand aus `<tr>`).
+  Dazu die Karte **Speicherbelegung** aus `docker system df` (Größe und
+  freigebbarer Anteil je Objektart, Prozentbalken in CSS). Nur gelesen:
+  `docker volume rm`, `prune` und `system prune` löschen Daten bzw. Images, die
+  danach keine Seite mehr zeigen kann — das bleibt der Shell.
+* **Registry-Zugänge** (`/docker/registries`): welche Registries docker kennt,
+  aus seiner eigenen `config.json` — nur Server und „hat Zugangsdaten“, nie das
+  `auth`-Feld. Anmelden läuft über `docker login --password-stdin`, das Passwort
+  reist über stdin und wird vom Panel **nirgends** gespeichert; Abmelden über
+  `docker logout <server>`. Admin-only, Audit mit Server und Benutzer.
+* **Daemon-Einstellungen** (`/docker/daemon`): `registry-mirrors`,
+  `log-driver`/`log-opts` (Rotation), `cgroupdriver`, `iptables`, `ipv6`.
+  Gespeichert wird gemerged (fremde Schlüssel bleiben und werden benannt), dann
+  `systemctl restart docker` und `docker version` als Rückmeldung — antwortet
+  der Daemon nicht, wird die vorherige Datei zurückgeschrieben und erneut
+  gestartet. Ohne Änderung kein Neustart. Die Seite sagt vorher, dass alle
+  Container neu starten.
+* **Compose-Stapel** (`/docker`): `docker_stacks` in `panel.toml` beschreibt
+  Dienste, `paneld` **erzeugt** daraus
+  `<root>/compose/<name>/docker-compose.yml` — ein YAML-Dokument aus dem
+  Browser gibt es nicht, weil jede Zeile davon ein Weg zu root wäre. Verben:
+  Starten (`up -d`), Herunterfahren (`down`, Volumes bleiben), Neustart; die
+  Karte zeigt die erzeugte Datei und den Verlauf.
 * Drei Profile: `dev`, `local-nginx` (macOS), `production` (Ubuntu 24.04).
 * Debian-Paket für Ubuntu 24.04 (`packaging/`): `paneld`, `panel-web` und
   `panelctl`, zwei gehärtete systemd-Units (`ProtectSystem=strict`,
@@ -198,6 +389,88 @@ Deploys und Rollbacks gehen denselben Weg über den Daemon — ohne Browser:
 identisch zur Web-UI), `deploy git` akzeptiert nur `https://` und `file://`.
 `--token-file` ist der einzige Weg, ein Token mitzugeben; ein leeres File
 bedeutet „kein Token“.
+
+Jeder Deploy schreibt ein SHA-256-Manifest neben den Releases; der Vergleich
+mit dem aktiven Release geht auch von der Shell, und der Exit-Code ist die
+Antwort für einen Timer (0 = unverändert, 2 = Abweichung):
+
+```bash
+sudo panelctl integrity demo                    # Release, Manifest, neu/geändert/fehlt
+sudo panelctl integrity demo >/dev/null || notify-admin.sh "Release demo geändert"
+```
+
+Dieselben Update-Aufrufe wie die Seite `/update` gehen auch ohne Browser:
+
+```bash
+sudo panelctl update status                    # installiert -> angeboten, je Ziel
+sudo panelctl update start panel               # abgekoppelt (systemd-run)
+sudo panelctl update start docker
+sudo panelctl update refresh                   # nur `apt-get update`, ohne Installation
+journalctl -u kodimans-update-panel -f         # mitlesen, ohne die Seite offen zu haben
+```
+
+`update start` antwortet, sobald die Unit angelegt ist — nicht, wenn apt fertig
+ist. Bei einem Panel-Upgrade startet `paneld` neu; die Unit läuft in
+`system.slice` weiter und schreibt ihr Ergebnis ins Journal.
+
+Die Spalte „Verfügbar“ kommt aus dem Paketindex, den `apt-get update` zuletzt
+geschrieben hat. Jeder Update-Lauf frischt ihn als `ExecStartPre` selbst auf;
+`update refresh` (bzw. „Index aktualisieren“ auf `/update`) tut genau das allein —
+für den Fall, dass ein frisch veröffentlichtes Paket sonst gar nicht erst
+angeboten würde.
+
+Container lassen sich ebenfalls ohne Browser ansehen, anlegen und aufräumen:
+
+```bash
+sudo panelctl docker list                       # Zustand, Image, Allowlist-Hinweis
+sudo panelctl docker inventory                  # Auslastung, Volumes, Netzwerke (wie /docker)
+sudo panelctl docker create --template nginx    # Name wird abgeleitet (shop-nginx-1)
+sudo panelctl docker create --template nginx --name web-1   # aus docker_templates
+sudo panelctl docker remove 3ce584024912        # Kurz-ID aus `docker list`, nur gestoppt
+sudo panelctl docker images                     # was der Daemon geladen hat
+sudo panelctl docker pull nginx:alpine          # im eigenen systemd-Lauf
+sudo panelctl docker rmi nginx:1.26             # nur, wenn kein Container es nutzt
+sudo panelctl docker df                         # Speicherbelegung (wie die Karte)
+sudo panelctl docker daemon                     # daemon.json: Spiegel, Log-Rotation, cgroup
+```
+
+`inventory` liest nur: `docker stats --no-stream` (CPU und RAM je laufendem
+Container), `docker volume ls` und `docker network ls` — dieselben Zeilen, die
+`/docker` als Spalte „Auslastung“ und als Karte „Volumes und Netzwerke“ zeigt.
+`df` druckt die Zeilen der Karte „Speicherbelegung“, `daemon` den Zustand der
+`daemon.json` (nur lesend: Speichern startet den Daemon und damit alle Container
+neu, deshalb steht die Warnung auf `/docker/daemon`). Gut für eine SSH-Sitzung
+ohne Tunnel; `volume rm`, `prune`, `system prune` und ein Schreibzugriff auf
+`daemon.json` bleiben der Shell bzw. der Seite vorbehalten.
+
+Ein Container entsteht nur aus einer Vorlage — kein `--image`, keine Ports,
+kein `-v` auf der Kommandozeile. Wer ein anderes Image braucht, ergänzt eine
+Vorlage und startet `paneld` neu; das ist derselbe Weg wie im Browser, nur ohne
+Sitzung. Der Katalog des Panels (nginx, redis, adminer, whoami) ist ohne
+`panel.toml`-Eintrag da; fehlt `docker_allowed_prefixes`, sagt `/docker`,
+warum kein Knopf erscheint. Ein Pull antwortet sofort und nennt die Unit
+(`journalctl -u kodimans-docker-pull-nginx-alpine` zeigt den Fortschritt).
+
+Dasselbe für Compose-Stapel aus `docker_stacks`:
+
+```bash
+sudo panelctl docker compose list               # Datei, Dienste, laufende Container
+sudo panelctl docker compose up shop            # `docker compose up -d`, abgekoppelt
+sudo panelctl docker compose down shop          # Volumes bleiben
+```
+
+Die `docker-compose.yml` schreibt `paneld` unter
+`<root>/compose/<name>/docker-compose.yml`; sie kommt nicht aus dem Browser,
+weil jede Zeile eines freien YAML-Dokuments (`privileged`,
+`network_mode: host`, Bind-Mounts) ein Weg zu root wäre.
+
+Dasselbe für die Dienste aus `/services` (der Katalog bleibt im Daemon — ein
+falscher Unit-Name wird dort abgelehnt, nicht hier):
+
+```bash
+sudo panelctl service list
+sudo panelctl service restart docker.service
+```
 
 Der Wizard erscheint nur, solange kein Benutzer existiert (`/setup` leitet sonst
 auf `/login`). Passwortregel: mindestens 12 Zeichen, kein Benutzername im
@@ -463,7 +736,7 @@ Details: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 ## Tests
 
 ```bash
-cargo test --workspace          # 684 Tests, inkl. echtem nginx- und php-fpm-Integrationstest
+cargo test --workspace          # 1057 Tests, inkl. echtem nginx- und php-fpm-Integrationstest
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
@@ -555,21 +828,48 @@ docs/                  Architektur, Installation (Ubuntu), Sicherheit, Release
 
 ## Roadmap
 
+Die Feature-Entwicklung läuft in Wellen. Was in welcher Welle steckt und **was
+bewusst nicht gebaut wird**, steht mit Begründung in
+[`docs/ROADMAP.md`](docs/ROADMAP.md) — Wellen 1 bis 10 sind umgesetzt, aus Welle 9
+fehlen nur die bewusst zurückgestellten Punkte 44, 45 und 52. Der Nachzügler 38
+aus Welle 8 ist mit Welle 10 fertig geworden. Der aktuelle Stand ist **0.3.1** —
+Welle 7 bis 10 in einem Schnitt, dazu der Patch am SSH-Speichern (Was sich
+geändert hat, steht in
+[`CHANGELOG.md`](CHANGELOG.md)):
+
+| Welle | Inhalt | Stand |
+|-------|--------|-------|
+| 1 (0.1.17) | Dienste, Statistik je Site, Dateien (lesend), PHP je Site, Verzeichnisschutz, Host-Logs | fertig |
+| 2 (0.1.18) | Monitoring, Fail2ban, Datenbanken, Cron, Proxy-Optionen, Meldungen, Einstellungen, API-Tokens | fertig |
+| 3 (0.2.x) | Projekte (Node/Python/Go), WordPress light, Remote-Backups, SFTP-Konten, Container | fertig |
+| 4 (0.2.x) | Dump einspielen, Rechte je Datenbank-Benutzer, Query-Kill, Slow-Query-Log, SMTP | Punkte 20–24 fertig |
+| 5 (0.2.6) | Weiterleitung/Hotlink-Schutz, `/system`, schreibender Dateimanager | Punkte 25–28 fertig |
+| 6 (0.2.7) | Docker-Images, Compose-Stapel | Punkte 29–31 fertig |
+| 7 | Rate-Limits je Site, SQL-Konsole (lesend), Pfadregeln im Reverse-Proxy | Punkte 32–34 fertig |
+| 8 | Härtungs-Check `/security`, Uptime und Service-Health, Analytics-Ausbau, Integritätsmanifest je Release | Punkte 35–38 fertig — Plan in [`docs/PLAN-WELLE-8.md`](docs/PLAN-WELLE-8.md) |
+| 9 | Docker-Auslastung und Inventar, Speicherbelegung, Registry-Zugänge, Daemon-Einstellungen, IP-Regel ohne Port | Punkte 39–43 fertig; 44/45/52 zurückgestellt |
+| 10 | Statistik-Verlauf, Advanced Website Protection, SSH, WordPress-Härtung, Datei-Upload und `chmod` | Punkte 47–51 fertig — Plan in [`docs/PLAN-WELLE-10.md`](docs/PLAN-WELLE-10.md) |
+
+Davor, als Historie:
+
 1. **Phase 1** – `panel-web`: Wizard, Login, Sessions, SQLite-Migrationen,
    Site-CRUD inkl. Bearbeiten (`/sites/{slug}`), Logs je Site
    (`/sites/{slug}/logs`), Zertifikatsstatus (`/certificates`,
    `/sites/{slug}/certificate`) sowie Konten (Passwortwechsel,
    Sitzungsliste, Rollen und Benutzerverwaltung) sind fertig.
 2. **Phase 2** – Let's Encrypt (ACME http-01) inkl. Konto-Verwaltung,
-   Bootstrap-Vhost und Hintergrund-Erneuerung ist fertig. Offen sind DNS-01
-   (Wildcards), EAB und feinere Retry-/Rate-Limit-Steuerung.
+   Bootstrap-Vhost, Hintergrund-Erneuerung und External Account Binding
+   (`acme_eab_kid`/`acme_eab_hmac` für ZeroSSL, Google Trust Services und
+   interne CAs) sind fertig. Offen sind DNS-01 (Wildcards) und eine feinere
+   Retry-/Rate-Limit-Steuerung.
 3. **Phase 3** – ZIP-Upload inkl. Streaming zum Daemon, Zip-Slip-Schutz,
    Release-Aktivierung, Deploy-Historie, Rollback auf ein älteres Release per
    Klick, das Löschen einzelner Releases (aktives Release geschützt) und
    Git-Pull mit Webhook inkl. privater Repositories (Zugangstoken) und
-   Submodules (eine Ebene) sind fertig; der Webhook-Body lässt sich per Secret
-   signieren (`X-Hub-Signature-256`, `X-Gitea-Signature`, `X-Gitlab-Token`).
-   Offen sind Deploy-Keys/`ssh://`.
+   Submodules sind fertig; der Webhook-Body lässt sich per Secret signieren
+   (`X-Hub-Signature-256`, `X-Gitea-Signature`, `X-Gitlab-Token`). Seit 0.1.14
+   dazu `ssh://` über Deploy-Keys: Host-Allowlist, gepinnte `known_hosts`,
+   `panelctl git key|trust`.
 4. **Phase 4** – Audit-Log-UI (Filter nach Benutzer/Aktion/Freitext, Paging,
    Zugriff für `admin`/`operator`), Betrieb unter getrennten Benutzern (Gruppe
    für Socket/Token, eigene DB für die UI, `Secure`-Cookie hinter dem Proxy),
@@ -578,10 +878,9 @@ docs/                  Architektur, Installation (Ubuntu), Sicherheit, Release
    Smoke-Test, Installationsanleitung), die Backup-Übersicht mit
    Start-per-Klick (`/backups`), der CSV-Export des Audit-Logs (`/audit.csv`)
    und die optionale Audit-Retention (`audit_keep_days`) sind fertig. Dazu das
-   signierte APT-Repository (`packaging/apt/`, inklusive Selbsttest in CI) —
-   offen ist dort nur noch das Veröffentlichen unter einer festen Host-Adresse.
-   Nicht unterstützt bleiben Deploy-Keys (`ssh://`) für private Repositories —
-   siehe [`docs/RELEASE.md`](docs/RELEASE.md).
+   signierte APT-Repository (`packaging/apt/`, inklusive Selbsttest in CI);
+   offen ist dort nur das Veröffentlichen unter einer festen Host-Adresse — eine
+   Betriebsaufgabe, kein Code.
 5. **Phase 5 (0.1.8)** – die aaPanel-Lücken sind geschlossen:
    - **PHP-FPM je Site**: eigene Pool-Datei pro Site unter
      `/etc/php/<version>/fpm/pool.d/<slug>.conf` mit eigenem Socket
@@ -592,12 +891,40 @@ docs/                  Architektur, Installation (Ubuntu), Sicherheit, Release
      vorher, dann Symlink tauschen — nie in das laufende Release hinein.
    - **Monitoring**: CPU, RAM, Disk und Load aus `/proc` auf dem Dashboard,
      Warnkacheln aus vorhandenen Daten (Zertifikat läuft ab, letztes Backup
-     alt, Sites im Status `error`) sowie Security-Header. `limit_req` bleibt
-     Host-Sache (der `http`-Block gehört dem Paket der Distribution).
-   - Offen (0.2.x): Integritätsmanifest pro Release, Zeitpläne als feste
-     Job-Typen (nie Shell), MariaDB-Verwaltung, Dateimanager (erst lesend),
-     Node/Python-Runtimes, TOTP, GoAccess. Bewusst nicht geplant:
-     Mailserver, FTP, Web-Terminal, Online-Editor, KI-Assistent.
+     alt, Sites im Status `error`) sowie Security-Header.
+
+### Offen
+
+Diese Punkte sind bewusst zurückgestellt — jeweils mit Begründung im
+„Nicht enthalten“-Satz der Welle in [`docs/ROADMAP.md`](docs/ROADMAP.md):
+
+* **Zertifikate**: DNS-01 für Wildcards, feinere Retry-/Rate-Limit-Steuerung.
+* **Proxy**: `Content-Security-Policy` je Site. Pfadregeln (mehrere Upstreams)
+  und `limit_req`/`limit_conn` je Site sind mit Welle 7 gebaut.
+* **WordPress**: Installation und Updates aus dem Panel, Staging-Klon. Ein
+  Update schreibt ins Release und gehört damit in einen Deploy.
+* **Datenbanken**: zweite Engines (PostgreSQL/MongoDB). Die SQL-Konsole je
+  Datenbank ist gebaut — nur lesend.
+* **System**: `ping`/`traceroute` (braucht rohe Sockets) und ein
+  `rlimit`/`oom`-Blick auf einzelne Prozesse.
+* **PHP**: Erweiterungen nachinstallieren; braucht `apt-get` im Daemon und
+  damit eine eigene Allowlist.
+* **Docker**: `exec` in einen Container, eigene Netzwerke **anlegen** und eine
+  freie Compose-Datei aus dem Browser — heute wird sie aus `docker_stacks`
+  **erzeugt**. Ein YAML-Dokument zu prüfen heißt, `privileged`, `network_mode:
+  host`, `cap_add`, `devices` und jeden Bind-Mount zu kennen; ein vergessener
+  Schlüssel wäre root über ein Formular. Wer das braucht, schreibt die Datei
+  auf der Shell. Volumes und Netzwerke werden gelesen, nicht verwaltet:
+  `docker volume rm` und `prune` sind der eine Klick, nach dem nichts mehr
+  nachzuvollziehen ist, und `daemon.json` (Spiegel, Log-Rotation, cgroup-Treiber)
+  gilt für jeden Container auf dem Host.
+* **Betrieb**: Integritätsmanifest pro Release, Auswertung mit GoAccess.
+* **APT-Repository**: Veröffentlichung unter einer festen Host-Adresse
+  (Erzeugung, Signatur und Selbsttest sind fertig).
+
+Bewusst nicht geplant: Mailserver, unverschlüsseltes FTP (SFTP-Konten je Site
+gibt es), Web-Terminal, Online-Editor, KI-Assistent, App-Store mit
+Fremdinstallern, Multi-WebServer, Code-Editor im Browser.
 
 ## Autor und Unterstützung
 

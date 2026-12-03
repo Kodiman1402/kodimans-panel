@@ -143,6 +143,31 @@ pub fn attachment(body: String, content_type: &'static str, filename: &str) -> R
     response
 }
 
+/// Attachment download with a binary body.
+///
+/// [`attachment`] takes a `String`, which is right for the CSV export; a file
+/// out of a release is arbitrary bytes. Everything else is the same, and the
+/// caller is responsible for a `filename` without quotes or non-ASCII — a value
+/// from the filesystem would otherwise be able to break the header.
+pub fn download(bytes: Vec<u8>, content_type: &'static str, filename: &str) -> Response {
+    let mut response = (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, content_type)],
+        bytes,
+    )
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    response
+}
+
 pub fn internal_error(err: &anyhow::Error) -> Response {
     tracing::error!(error = %err, "request failed");
     html(

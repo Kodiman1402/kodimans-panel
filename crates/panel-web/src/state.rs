@@ -4,17 +4,78 @@
 //! one place that knows about the socket, the token and the error mapping.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
 use axum::extract::{ConnectInfo, Extension};
 use axum::http::{header, HeaderMap};
-use panel_ipc::{Client, DiagnoseReport, IpcError, Request, Response as IpcResponse, RpcError};
-use panel_system::{Config, Layout};
+use panel_ipc::{
+    Client, DiagnoseReport, IpcError, Request, Response as IpcResponse, RpcError, UptimeReport,
+};
+use panel_system::{settings::Net, Config, Layout};
 
 use crate::auth::{self, LoginThrottle, SESSION_COOKIE};
 use crate::db::{unix_now, Db, User};
 use crate::hook::HookLimiter;
+
+/// Values `/settings` may change while the process keeps running.
+///
+/// The `Config` in [`AppState`] stays immutable — it is read by dozens of
+/// handlers and mirrors the file `panel-web` started with. These three values
+/// are different: an operator expects a new session lifetime or a new address
+/// filter to apply now, not after a restart, so they live behind an `RwLock`
+/// that the settings handler swaps out.
+#[derive(Debug, Clone)]
+pub struct Policy {
+    pub session_hours: u32,
+    pub password_min_len: usize,
+    /// Empty allows every address.
+    pub allowed_networks: Vec<Net>,
+    /// The file `/settings` writes. `None` means the UI was started without a
+    /// readable config file (a plain `cargo run`), and the page explains that
+    /// instead of inventing a path.
+    pub config_path: Option<PathBuf>,
+}
+
+impl Policy {
+    pub fn from_config(config: &Config, config_path: Option<PathBuf>) -> Self {
+        Self {
+            session_hours: config.session_hours,
+            password_min_len: config.password_min_len,
+            allowed_networks: config
+                .allowed_networks
+                .iter()
+                .filter_map(|raw| Net::parse(raw).ok())
+                .collect(),
+            config_path,
+        }
+    }
+
+    /// Session lifetime in seconds, clamped to the range the form accepts.
+    pub fn session_ttl_secs(&self) -> i64 {
+        let hours = self.session_hours.clamp(
+            panel_system::settings::MIN_SESSION_HOURS,
+            panel_system::settings::MAX_SESSION_HOURS,
+        );
+        i64::from(hours) * 60 * 60
+    }
+
+    /// Whether `ip` may use the UI at all.
+    ///
+    /// An empty list allows everything; a list with entries refuses an unknown
+    /// address, because "I could not read the peer" must not silently become
+    /// "allow anyone".
+    pub fn allows(&self, ip: Option<IpAddr>) -> bool {
+        if self.allowed_networks.is_empty() {
+            return true;
+        }
+        match ip {
+            Some(ip) => self.allowed_networks.iter().any(|net| net.contains(ip)),
+            None => false,
+        }
+    }
+}
 
 pub struct AppState {
     pub config: Config,
@@ -28,14 +89,94 @@ pub struct AppState {
     pub throttle: LoginThrottle,
     /// Cooldown per site for webhook deploys (see [`crate::hook`]).
     pub hooks: HookLimiter,
+    /// Settings `/settings` can change without a restart.
+    pub policy: RwLock<Policy>,
+}
+
+impl AppState {
+    /// The password rules with the current policy: the floor is configurable,
+    /// the ceiling, the username rule and the wordlist are not.
+    pub fn validate_password(
+        &self,
+        username: &str,
+        password: &str,
+        confirm: &str,
+    ) -> std::result::Result<(), String> {
+        let min = self
+            .policy
+            .read()
+            .map(|policy| policy.password_min_len)
+            .unwrap_or(panel_core::MIN_PASSWORD_LEN);
+        panel_core::validate_password_with(username, password, confirm, min)
+    }
+}
+
+/// What a request may do.
+///
+/// A cookie session has the rights of its role; an API token has the scopes it
+/// was created with, clamped to the role of its owner. The two are one type so
+/// `guard_*` only has to ask the session, never the credential type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Scope {
+    /// Every GET.
+    Read,
+    /// Site CRUD, cron, PHP, deploys, backups.
+    Write,
+    /// Accounts, settings, notifications, host-wide cron.
+    Admin,
+}
+
+impl Scope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Scope::Read => "read",
+            Scope::Write => "write",
+            Scope::Admin => "admin",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read" => Some(Scope::Read),
+            "write" => Some(Scope::Write),
+            "admin" => Some(Scope::Admin),
+            _ => None,
+        }
+    }
+
+    /// `viewer` may only read; `operator` adds writing; `admin` everything.
+    pub fn ceiling(role: &str) -> &'static [Scope] {
+        match role {
+            "admin" => &[Scope::Read, Scope::Write, Scope::Admin],
+            "operator" => &[Scope::Read, Scope::Write],
+            _ => &[Scope::Read],
+        }
+    }
+}
+
+/// The token a request was authenticated with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenAuth {
+    pub id: i64,
+    pub name: String,
+    pub scopes: Vec<Scope>,
+}
+
+impl TokenAuth {
+    pub fn allows(&self, scope: Scope) -> bool {
+        self.scopes.contains(&scope)
+    }
 }
 
 /// A resolved login session.
 #[derive(Debug, Clone)]
 pub struct Session {
     pub user: User,
-    /// Hash of the cookie value, i.e. the `sessions.id` column.
+    /// Hash of the cookie value, i.e. the `sessions.id` column — or
+    /// `token:<id>` for an API token, so audit rows stay distinguishable.
     pub id: String,
+    /// `Some` when the request carried `Authorization: Bearer`.
+    pub token: Option<TokenAuth>,
 }
 
 impl Session {
@@ -44,19 +185,76 @@ impl Session {
         auth::csrf_token(&state.secret, &self.id)
     }
 
-    /// `viewer` accounts may look, but not change anything.
-    pub fn can_write(&self) -> bool {
-        matches!(self.user.role.as_str(), "admin" | "operator")
+    /// Whether the credential carries the CSRF check itself.
+    ///
+    /// A browser cookie is ambient and needs the token; a bearer token is sent
+    /// explicitly by a client that is not a browser, and no third-party page can
+    /// make it send one — so the double-submit dance has no meaning there.
+    pub fn csrf_exempt(&self) -> bool {
+        self.token.is_some()
     }
 
-    /// Only admins may manage accounts and roles.
+    /// `viewer` accounts may look, but not change anything.
+    pub fn can_write(&self) -> bool {
+        match &self.token {
+            Some(token) => token.allows(Scope::Write) && self.user.role != "viewer",
+            None => matches!(self.user.role.as_str(), "admin" | "operator"),
+        }
+    }
+
+    /// Only admins may manage accounts and settings.
     pub fn is_admin(&self) -> bool {
-        self.user.role == "admin"
+        match &self.token {
+            Some(token) => token.allows(Scope::Admin) && self.user.role == "admin",
+            None => self.user.role == "admin",
+        }
     }
 }
 
-/// Look up the session cookie and resolve it against the database.
+/// `Authorization: Bearer <token>` from the request headers.
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    Some(token.to_string())
+}
+
+/// Look up a bearer token, or the session cookie, and resolve it.
+///
+/// The header wins over the cookie: a client that sends both meant the token,
+/// and mixing them would make the scope check unpredictable.
 pub async fn session(state: &AppState, headers: &HeaderMap) -> Option<Session> {
+    if let Some(raw) = bearer_token(headers) {
+        let now = unix_now();
+        let hash = auth::api_token_hash(&raw);
+        let found = state.db.api_token_by_hash(&hash, now).await.ok()??;
+        let user = state.db.user_by_id(found.user_id).await.ok()??;
+        // Best effort: a failed timestamp must not fail the request.
+        if let Err(err) = state.db.touch_api_token(found.id, now).await {
+            tracing::warn!(error = %err, token = found.id, "cannot stamp the token use");
+        }
+        let scopes = found
+            .scopes
+            .iter()
+            .filter_map(|raw| Scope::parse(raw))
+            .collect();
+        return Some(Session {
+            user,
+            id: format!("token:{}", found.id),
+            token: Some(TokenAuth {
+                id: found.id,
+                name: found.name,
+                scopes,
+            }),
+        });
+    }
+
     let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
     let token = auth::cookie_value(cookie, SESSION_COOKIE)?;
     if token.is_empty() {
@@ -65,7 +263,11 @@ pub async fn session(state: &AppState, headers: &HeaderMap) -> Option<Session> {
 
     let id = auth::session_id_for(&token);
     let user = state.db.session_user(&id, unix_now()).await.ok()??;
-    Some(Session { user, id })
+    Some(Session {
+        user,
+        id,
+        token: None,
+    })
 }
 
 /// Create a session row and return the `Set-Cookie` value for the client.
@@ -89,14 +291,23 @@ pub async fn start_session(
             &id,
             user.id,
             now,
-            now + auth::SESSION_TTL_SECS,
+            now + state
+                .policy
+                .read()
+                .map(|p| p.session_ttl_secs())
+                .unwrap_or(auth::SESSION_TTL_SECS),
             Some(ip),
             agent,
         )
         .await?;
     state.db.mark_login(user.id, now).await?;
 
-    Ok(auth::session_cookie(&token, secure))
+    let ttl = state
+        .policy
+        .read()
+        .map(|p| p.session_ttl_secs())
+        .unwrap_or(auth::SESSION_TTL_SECS);
+    Ok(auth::session_cookie_for(&token, secure, ttl))
 }
 
 /// Why a daemon call failed.
@@ -184,6 +395,21 @@ pub async fn call(
 pub async fn diagnose(state: &AppState) -> std::result::Result<DiagnoseReport, DaemonError> {
     match call(state, &Request::Diagnose).await? {
         IpcResponse::Diagnose(report) => Ok(report),
+        other => Err(DaemonError::Unexpected(format!(
+            "unerwartete Antwort vom Daemon: {other:?}"
+        ))),
+    }
+}
+
+/// The daemon's probe cache: site reachability and unit health.
+///
+/// Cheap and read-only — the daemon answers from the cache it fills once a
+/// minute, so no page ever waits for a site's timeout. A daemon too old to know
+/// `Request::Uptime` answers with an error; callers treat that as "unknown"
+/// instead of failing the page.
+pub async fn uptime(state: &AppState) -> std::result::Result<UptimeReport, DaemonError> {
+    match call(state, &Request::Uptime).await? {
+        IpcResponse::Uptime(report) => Ok(report),
         other => Err(DaemonError::Unexpected(format!(
             "unerwartete Antwort vom Daemon: {other:?}"
         ))),

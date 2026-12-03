@@ -10,7 +10,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use panel_core::{RewritePreset, SiteKind, SiteSpec, Slug, TlsState, Upstream};
+use panel_core::{
+    Redirect, RewritePreset, SiteKind, SiteSpec, Slug, TlsState, Upstream, VhostOptions,
+};
 use panel_system::{
     CertIssuer, Config, NginxInstaller, OpenSslCertIssuer, ProfileKind, ReleaseManager,
 };
@@ -20,6 +22,37 @@ struct NginxGuard {
     bin: PathBuf,
     prefix: PathBuf,
     conf: PathBuf,
+}
+
+impl NginxGuard {
+    /// The master PID nginx wrote, if it is still there.
+    fn pid(&self) -> Option<u32> {
+        let text = std::fs::read_to_string(self.prefix.join("logs/nginx.pid")).ok()?;
+        text.trim().parse().ok()
+    }
+
+    /// True when `pid` still is an nginx started for *this* sandbox.
+    ///
+    /// The PID alone is not enough: a stopped master is gone within
+    /// milliseconds and the number can belong to a different process by the
+    /// time this runs — under `cargo test --workspace` several hundred
+    /// processes are started and stopped in parallel. Killing such a PID would
+    /// sabotage an unrelated test (or a service on the host). Every nginx here
+    /// is started with `-p <prefix>`, so the command line names the sandbox.
+    fn owns(&self, pid: u32) -> bool {
+        let output = match Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "command="])
+            .output()
+        {
+            Ok(output) => output,
+            Err(_) => return false,
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let command = String::from_utf8_lossy(&output.stdout);
+        command.contains(&self.prefix.display().to_string())
+    }
 }
 
 impl Drop for NginxGuard {
@@ -35,16 +68,18 @@ impl Drop for NginxGuard {
             .arg("stop")
             .output();
 
-        if let Ok(pid) = std::fs::read_to_string(self.prefix.join("logs/nginx.pid")) {
-            if let Ok(pid) = pid.trim().parse::<u32>() {
-                // `output()` instead of `status()`: nginx is usually gone by now
-                // and kill's "No such process" is only noise in the test output.
-                let _ = Command::new("kill")
-                    .arg("-QUIT")
-                    .arg(pid.to_string())
-                    .output();
-            }
+        let Some(pid) = self.pid() else {
+            return;
+        };
+        if !self.owns(pid) {
+            return;
         }
+        // `output()` instead of `status()`: nginx is usually gone by now
+        // and kill's "No such process" is only noise in the test output.
+        let _ = Command::new("kill")
+            .arg("-QUIT")
+            .arg(pid.to_string())
+            .output();
     }
 }
 
@@ -66,6 +101,11 @@ fn free_port() -> u16 {
 }
 
 fn http_get(port: u16, host: &str, path: &str) -> String {
+    http_get_with_referer(port, host, path, None)
+}
+
+/// Like [`http_get`], with an optional `Referer` header.
+fn http_get_with_referer(port: u16, host: &str, path: &str, referer: Option<&str>) -> String {
     // `wait_until` predicates run this while nginx is still binding its port, so
     // a transient ECONNREFUSED must not panic: returning it as text lets the
     // predicate stay false and the retry loop do its job.
@@ -77,9 +117,12 @@ fn http_get(port: u16, host: &str, path: &str) -> String {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("read timeout");
 
+    let referer = referer
+        .map(|value| format!("Referer: {value}\r\n"))
+        .unwrap_or_default();
     write!(
         stream,
-        "GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.0\r\nHost: {host}\r\n{referer}Connection: close\r\n\r\n"
     )
     .expect("send request");
 
@@ -88,15 +131,25 @@ fn http_get(port: u16, host: &str, path: &str) -> String {
     response
 }
 
-fn wait_until<F: Fn() -> bool>(what: &str, predicate: F) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+fn wait_until<F: Fn() -> bool>(h: &Harness, what: &str, predicate: F) {
+    // Ten seconds used to be tight: `cargo test --workspace` starts several
+    // hundred processes at once, and nginx has to bind, fork workers and swap
+    // them on reload first. Thirty seconds cost nothing when the host is idle
+    // and keep a loaded host honest.
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if predicate() {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("timed out waiting for {what}");
+    // The error log is the answer to almost every such timeout (port in use,
+    // permission denied, certificate missing); without it a failure under load
+    // is a bare "timed out" and costs an afternoon.
+    panic!(
+        "timed out after 30s waiting for {what}\n--- nginx error log ---\n{}",
+        h.error_log()
+    );
 }
 
 struct Harness {
@@ -106,6 +159,27 @@ struct Harness {
     installer: NginxInstaller,
     http_port: u16,
     root: PathBuf,
+}
+
+impl Harness {
+    /// The tail of this sandbox's nginx error log, for a failing assertion.
+    ///
+    /// `nginx.rs` writes the global log to `<logs>/error.log`, the same
+    /// directory the guard's config uses for the PID.
+    fn error_log(&self) -> String {
+        let path = self.installer.layout().logs.join("error.log");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => return format!("{} not readable: {err}", path.display()),
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let skip = lines.len().saturating_sub(20);
+        if skip == 0 {
+            text
+        } else {
+            lines[skip..].join("\n")
+        }
+    }
 }
 
 fn harness() -> Option<Harness> {
@@ -175,7 +249,7 @@ fn serves_a_real_site_and_survives_a_reload() {
     assert!(report.config_path.is_file());
     assert!(h.installer.layout().enabled_link(&spec.slug).is_symlink());
 
-    wait_until("nginx to answer", || {
+    wait_until(&h, "nginx to answer", || {
         http_get(h.http_port, "demo.example.com", "/").contains("200")
     });
 
@@ -236,7 +310,7 @@ fn acme_bootstrap_answers_challenges_and_can_be_restored() {
     std::fs::create_dir_all(&token_dir).expect("challenge dir");
     std::fs::write(token_dir.join("test-token"), "token.key-authorization").expect("token file");
 
-    wait_until("bootstrap to answer", || {
+    wait_until(&h, "bootstrap to answer", || {
         http_get(
             h.http_port,
             "demo.example.com",
@@ -284,7 +358,7 @@ fn acme_bootstrap_answers_challenges_and_can_be_restored() {
 
     // nginx swaps workers asynchronously, so poll until the old (bootstrap)
     // worker is gone.
-    wait_until("the restored vhost to answer", || {
+    wait_until(&h, "the restored vhost to answer", || {
         http_get(h.http_port, "demo.example.com", "/").contains("Hallo Kodimans Server Panel")
     });
 }
@@ -315,7 +389,7 @@ fn issues_and_serves_a_self_signed_tls_site() {
     assert!(config.contains("ssl_certificate"));
 
     // Plain HTTP is redirected to HTTPS.
-    wait_until("redirect to answer", || {
+    wait_until(&h, "redirect to answer", || {
         http_get(h.http_port, "demo.example.com", "/").contains("301")
     });
     let redirect = http_get(h.http_port, "demo.example.com", "/");
@@ -323,4 +397,209 @@ fn issues_and_serves_a_self_signed_tls_site() {
         redirect.contains("https://demo.example.com/"),
         "got: {redirect}"
     );
+}
+
+// --------------------------------------------------- redirect and hotlink --
+
+#[test]
+fn a_redirect_passes_nginx_t_and_keeps_the_acme_path() {
+    let Some(h) = harness() else {
+        eprintln!("nginx not installed, skipping integration test");
+        return;
+    };
+
+    let spec = static_site(&h.installer).with_vhost(VhostOptions {
+        redirect: Some(
+            Redirect::parse("https://neu.example.com$request_uri", true).expect("target"),
+        ),
+        ..VhostOptions::default()
+    });
+    // `apply` renders, runs `nginx -t` and reloads: a syntax error would fail
+    // here with the test itself as the only message.
+    let report = h.installer.apply(&spec).expect("apply redirect");
+    assert!(report.reloaded);
+    let config = std::fs::read_to_string(h.installer.layout().site_config(&spec.slug)).unwrap();
+    assert!(
+        config.contains("return 301 https://neu.example.com$request_uri;"),
+        "{config}"
+    );
+
+    wait_until(&h, "the redirect to answer", || {
+        http_get(h.http_port, "demo.example.com", "/seite?x=1").contains("301")
+    });
+    let answer = http_get(h.http_port, "demo.example.com", "/seite?x=1");
+    assert!(answer.contains("301"), "got: {answer}");
+    // `$request_uri` keeps the path and the query string.
+    assert!(
+        answer.contains("Location: https://neu.example.com/seite?x=1"),
+        "got: {answer}"
+    );
+
+    // The challenge stays local, or the certificate could never be renewed
+    // while the site redirects.
+    let token_dir = h.root.join("www/demo/.well-known/acme-challenge");
+    std::fs::create_dir_all(&token_dir).expect("challenge dir");
+    std::fs::write(token_dir.join("redirect-token"), "token.key-authorization")
+        .expect("token file");
+    let challenge = http_get(
+        h.http_port,
+        "demo.example.com",
+        "/.well-known/acme-challenge/redirect-token",
+    );
+    assert!(
+        challenge.contains("token.key-authorization"),
+        "got: {challenge}"
+    );
+}
+
+#[test]
+fn hotlink_protection_answers_403_for_a_foreign_referer() {
+    let Some(h) = harness() else {
+        eprintln!("nginx not installed, skipping integration test");
+        return;
+    };
+
+    // Start from the plain site: the asset has to answer before the option is
+    // switched on, otherwise a failure here would be about the file, not the
+    // hotlink rule. The file is text on purpose — `http_get` decodes the
+    // response as UTF-8, and a real PNG would fail to decode rather than fail
+    // the rule.
+    let plain = static_site(&h.installer);
+    h.installer.apply(&plain).expect("apply plain site");
+    std::fs::write(h.root.join("www/demo/current/app.css"), "body{margin:0}").expect("write asset");
+
+    wait_until(&h, "the plain asset to answer", || {
+        http_get(h.http_port, "demo.example.com", "/app.css").contains("200")
+    });
+
+    let spec = plain.with_vhost(VhostOptions {
+        hotlink: true,
+        assets_cache: true,
+        ..VhostOptions::default()
+    });
+    h.installer.apply(&spec).expect("apply hotlink");
+
+    // Wait for the *new* behaviour, not for a 200 that the old config already
+    // answered — a reload is asynchronous and the plain site served the file.
+    wait_until(&h, "hotlink protection to apply", || {
+        http_get_with_referer(
+            h.http_port,
+            "demo.example.com",
+            "/app.css",
+            Some("https://fremde.example.org/klau"),
+        )
+        .contains("403")
+    });
+
+    // A direct hit (no referer) and the site's own page are allowed …
+    let direct = http_get(h.http_port, "demo.example.com", "/app.css");
+    assert!(direct.contains("200"), "got: {direct:?}");
+    assert!(direct.contains("immutable"), "got: {direct:?}");
+    let own = http_get_with_referer(
+        h.http_port,
+        "demo.example.com",
+        "/app.css",
+        Some("https://demo.example.com/galerie"),
+    );
+    assert!(own.contains("200"), "got: {own:?}");
+
+    // … a foreign page is not.
+    let stolen = http_get_with_referer(
+        h.http_port,
+        "demo.example.com",
+        "/app.css",
+        Some("https://fremde.example.org/klau"),
+    );
+    assert!(stolen.contains("403"), "got: {stolen:?}");
+}
+
+// ------------------------------------------------------------- rate limits --
+
+/// A site with a rate limit passes `nginx -t` only when the zone is loaded
+/// before the vhost — the whole point of the extra `conf.d` file.
+#[test]
+fn a_rate_limit_passes_nginx_t_and_cleans_up() {
+    let Some(h) = harness() else {
+        eprintln!("nginx not installed, skipping integration test");
+        return;
+    };
+    let layout = h.installer.layout().clone();
+
+    let spec = static_site(&h.installer).with_vhost(VhostOptions {
+        rate_limit: Some(panel_core::RateLimit {
+            rps: 5,
+            burst: 10,
+            conns: Some(4),
+        }),
+        ..VhostOptions::default()
+    });
+
+    let report = h.installer.apply(&spec).expect("apply with a rate limit");
+    assert!(report.reloaded);
+
+    let zones = std::fs::read_to_string(layout.limit_zones_conf()).expect("conf.d file");
+    assert!(
+        zones.contains("zone=kodimans_demo_req:10m rate=5r/s;"),
+        "{zones}"
+    );
+    assert!(zones.contains("zone=kodimans_demo_conn:10m;"), "{zones}");
+    // The sandbox root config has to include `conf.d`, or the zone above would
+    // never be loaded and this test would pass for the wrong reason.
+    let root_conf = std::fs::read_to_string(layout.nginx_conf()).unwrap();
+    assert!(root_conf.contains("conf.d/*.conf"), "{root_conf}");
+
+    // The site answers; the limit is in the file, the zone in `conf.d`.
+    wait_until(&h, "the site to answer", || {
+        http_get(h.http_port, "demo.example.com", "/").contains("200")
+    });
+    let config = std::fs::read_to_string(layout.site_config(&spec.slug)).unwrap();
+    assert!(
+        config.contains("limit_req zone=kodimans_demo_req burst=10 nodelay;"),
+        "{config}"
+    );
+    assert!(
+        config.contains("limit_conn kodimans_demo_conn 4;"),
+        "{config}"
+    );
+
+    // Switching the limit off must leave a configuration that still passes.
+    let plain = static_site(&h.installer);
+    h.installer.apply(&plain).expect("apply without a limit");
+    assert!(!layout.limit_zones_conf().exists());
+    assert!(!layout.limit_fragment(&plain.slug).exists());
+}
+
+// ------------------------------------------------------------ path rules --
+
+/// Two path rules in front of the catch-all; nginx has to accept the file and
+/// serve the site from the release.
+#[test]
+fn path_rules_pass_nginx_t_and_keep_the_catch_all() {
+    let Some(h) = harness() else {
+        eprintln!("nginx not installed, skipping integration test");
+        return;
+    };
+
+    let mut spec = static_site(&h.installer);
+    spec.kind = SiteKind::ReverseProxy {
+        upstream: Upstream::parse("127.0.0.1:9").expect("upstream"),
+    };
+    spec.routes = vec![
+        panel_core::ProxyRoute::parse("/api/", "127.0.0.1:9").expect("route"),
+        panel_core::ProxyRoute::parse("/ws/", "127.0.0.1:9").expect("route"),
+    ];
+
+    h.installer.apply(&spec).expect("apply with path rules");
+
+    let config = std::fs::read_to_string(h.installer.layout().site_config(&spec.slug)).unwrap();
+    let api = config.find("location /api/ {").expect("api location");
+    let ws = config.find("location /ws/ {").expect("ws location");
+    let root = config.find("location / {").expect("catch-all");
+    assert!(api < ws && ws < root, "{config}");
+
+    // Nothing listens on port 9: a request below `/api/` is proxied (502, not
+    // the release's index page), which is what proves the rule is in effect.
+    wait_until(&h, "the proxy to answer", || {
+        http_get(h.http_port, "demo.example.com", "/api/health").contains("502")
+    });
 }

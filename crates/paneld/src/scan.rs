@@ -83,7 +83,7 @@ pub fn scan(layout: &Layout) -> Vec<ScannedSite> {
 /// The panel renders one line per server block and both blocks carry the same
 /// names, so the first hit is the whole answer. `_` is nginx's placeholder for
 /// "no host matches" and is not a domain.
-fn server_names(conf: &str) -> Vec<String> {
+pub(crate) fn server_names(conf: &str) -> Vec<String> {
     for line in conf.lines() {
         let line = line.trim();
         let Some(rest) = line.strip_prefix("server_name") else {

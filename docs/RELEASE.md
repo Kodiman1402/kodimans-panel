@@ -1,10 +1,16 @@
 # Release-Checkliste
 
-Stand: **0.1.15 vorbereitet** (noch nicht veröffentlicht); zuletzt
-veröffentlicht ist `v0.1.14` (1. Dezember 2026). Öffentlich wird ein
-Einzel-Commit des jeweiligen Stands im Repository `Kodiman1402/kodimans-panel`,
-getaggt als `v0.1.15`; die Entwicklungshistorie und das Betriebstagebuch bleiben
-im internen Repository. Das `.deb` liegt im signierten APT-Repository
+Stand: **0.3.1 geschnitten** (Tag `v0.3.1` am 3.12.2026: `ReadWritePaths` der
+Unit kannte `/etc/ssh` nicht, jedes Speichern auf `/security/ssh` antwortete
+`422`; davor `0.3.0` vom selben Tag; `0.2.7` vom 2.12.2026
+ist der vorige Schnitt im Archiv-Repository, im öffentlichen Repository noch
+nicht veröffentlicht); die Tags `v0.2.1`
+(`fe18d9f`) und `v0.2.2` (`cb0812f`) liegen im öffentlichen Repository, zuletzt
+veröffentlicht ist `v0.1.16` (1. Dezember 2026).
+Öffentlich wird ein Einzel-Commit des jeweiligen Stands im Repository
+`Kodiman1402/kodimans-panel`, getaggt als `v0.3.1`; die Entwicklungshistorie und
+das Betriebstagebuch bleiben im internen Repository. Das `.deb` liegt im
+signierten APT-Repository
 (`https://kodiman1402.github.io/kodimans-panel-apt`, Fingerprint
 `84E59B6FC4ABC13A66E6877638D2F1971AF657DF`), das Quell-Tarball samt SHA-256 an
 der Release-Seite. Diese Liste ist die Reihenfolge, in der aus dem Arbeitsstand
@@ -55,6 +61,24 @@ zuerst `build-repo-test.sh` (Metadaten ohne apt) und `new-key.sh` (sign-only) un
 lässt dann `packaging/apt/selftest.sh` prüfen, dass apt es akzeptiert und eine
 Manipulation ablehnt — einmal mit Dummy-Paketen (zwei Versionen), einmal mit dem
 echten `.deb`.
+
+Was der Mac nicht sieht: `#[cfg(target_os = "linux")]`-Zweige werden auf macOS
+wegkonfiguriert und dort nie kompiliert. Genau so blieb `libc::tzset` in
+`panel-web` seit Welle 2 unbemerkt — die libc-Crate deklariert `tzset` nur für
+Windows, und erst der Paketbau in der Test-VM (2.12.2026) brach mit `E0425` ab.
+
+Ein Ersatz auf der Workstation ist nur ein halber:
+
+```bash
+rustup target add x86_64-unknown-linux-gnu
+cargo check --workspace --target x86_64-unknown-linux-gnu   # scheitert hier an ring
+```
+
+`cargo check` linkt nicht, muss aber die `build.rs`-Skripte laufen lassen, und
+`ring` übersetzt dabei C-Code: ohne `x86_64-linux-gnu-gcc` (Cross-Toolchain oder
+Linux-Container; auf der Workstation ist beides nicht installiert) endet der
+Lauf mit `ToolNotFound`, bevor der eigene Code geprüft wird. Der Schritt unten
+auf einem Ubuntu bleibt deshalb Pflicht, nicht Kür.
 
 ## 3. Paket bauen und gegenprüfen
 
@@ -111,6 +135,19 @@ das gespeicherte Token muss weiter greifen), ein Repo mit Submodul (zwei Ebenen:
 Schritt nennen),
 Rollback, Release löschen, Token-Rotation (alter Webhook → 404),
 `systemd-analyze security paneld.service`.
+
+Drei dieser Wege brauchen nur eine angemeldete Sitzung und keine Hand:
+`packaging/proxmox/acceptance-web.sh` meldet sich wie ein Browser an (CSRF-Cookie
+plus Formularfeld) und spielt Registry-Login/-Logout, die
+Daemon-Einstellungen (ungültige Größe → 422; unveränderte Werte → `ok=unchanged`
+und kein Neustart) und die Firewall-Regel ohne Port (ohne Quelle → 422; mit
+Quelle → anlegen und wieder löschen). Das Passwort kommt aus einer Datei mit
+`0600` und steht nie in der Prozessliste:
+
+```bash
+sudo ./packaging/proxmox/acceptance-web.sh \
+  --password-file /root/.panel-test-pw --user Kodiman --firewall
+```
 
 Und einmal neu starten: `qm reboot <vmid>` auf dem Proxmox-Host, danach
 `sudo ./packaging/proxmox/verify-vm.sh --require ufw,panel-backup.timer`.
@@ -286,6 +323,18 @@ anlegen, dann Assets hochladen, dann `draft: false` — und `tag_name` in jedem
 `PATCH` mitsetzen, sonst verliert der Eintrag seine Tag-Bindung und heißt
 `untagged-…`. Nach einem Force-Push auf `gh-pages` den Release-Tag nachziehen
 (`git tag -f v0.1.15 <commit> && git push -f origin refs/tags/v0.1.15`).
+
+Bei `0.1.15` hat das zugeschlagen, und zwar ohne dass es auffällt:
+`GET /releases/tags/<tag>` antwortet für einen **Draft** mit `404` — der
+Eintrag existiert, ist aber über seinen Tag nicht adressierbar. Wer danach den
+Titel setzt (`gh release edit <tag> --title …`), arbeitet auf einem Eintrag,
+den die Gegenprobe gerade nicht gefunden hat, und `gh` patcht `tag_name` nicht
+mit. Verlässlich ist nur der Weg über die Id: `GET /releases` nehmen,
+`draft == true` und den Tag dort prüfen, dann
+`gh api -X PATCH repos/<owner>/<repo>/releases/<id> -f tag_name=<tag>
+-F name=… -F body=@notes.md` — und beim Veröffentlichen `-F draft=false`
+**zusammen mit** `-f tag_name=<tag>` schicken. Danach
+`GET /releases/tags/<tag>`: erst wenn das `200` liefert, ist die Bindung da.
 
 ## 4. Tag und Veröffentlichung
 

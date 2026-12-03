@@ -96,6 +96,40 @@ struct Cli {
     config: Option<PathBuf>,
 }
 
+// POSIX `tzset`: let the C library re-read `TZ` and drop its cached zone.
+//
+// Declared by hand because `libc` exports `tzset` for Windows only. The
+// `libc::tzset` this replaces sat behind `#[cfg(target_os = "linux")]`, so the
+// arm was dropped on the macOS dev machine and only the VM build ever compiled
+// it - where it failed with E0425. glibc and Apple's libc both export the
+// symbol.
+#[cfg(unix)]
+unsafe extern "C" {
+    fn tzset();
+}
+
+/// Point the process at the zone `panel.toml` asks for.
+///
+/// `panel_system::clock::local_stamp` formats through `localtime_r`, which reads
+/// `TZ`; setting it here is what makes `timezone` a real setting instead of a
+/// field the page shows and the panel ignores. An empty value keeps the host's
+/// `/etc/localtime`. `tzset` is needed because the C library caches the zone
+/// from an earlier call (the tracing subscriber formats timestamps on startup).
+fn apply_timezone(zone: &str) {
+    let zone = zone.trim();
+    if zone.is_empty() {
+        return;
+    }
+    std::env::set_var("TZ", zone);
+    // SAFETY: `tzset` only reads `TZ` and updates the C library's own state; it
+    // is called before the first request and before any worker thread exists.
+    #[cfg(unix)]
+    unsafe {
+        tzset();
+    }
+    tracing::info!(zone, "using the configured time zone");
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -110,6 +144,7 @@ async fn main() -> Result<()> {
         Some(path) => Config::load(path)?,
         None => Config::load_env()?,
     };
+    apply_timezone(&config.timezone);
     let layout = config.layout();
 
     let db_path = config.db_path();
@@ -174,6 +209,8 @@ async fn main() -> Result<()> {
     prune_audit(&db, config.audit_keep_days).await;
 
     let users = db.user_count().await.unwrap_or(0);
+    let config_path = Config::path_env();
+    let policy = state::Policy::from_config(&config, config_path);
     let state = Arc::new(AppState {
         config,
         layout,
@@ -182,6 +219,7 @@ async fn main() -> Result<()> {
         secret,
         throttle: LoginThrottle::new(),
         hooks: crate::hook::HookLimiter::new(),
+        policy: std::sync::RwLock::new(policy),
     });
 
     // Housekeeping: expired sessions are dead weight, and the lockout map must

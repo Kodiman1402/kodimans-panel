@@ -171,12 +171,45 @@ rw_plain=$(printf '%s' "$rw" | tr ' ' '\n' | sed 's/^-//' | tr '\n' ' ')
 if [ -z "$rw" ]; then
   bad "paneld reports no ReadWritePaths"
 else
-  for path in /etc/nginx /etc/paneld /var/www /var/lib/paneld /var/log/nginx /run/paneld; do
+  for path in /etc/nginx /etc/paneld /var/www /var/lib/paneld /var/log/nginx /run/paneld /etc/kodimans /etc/ssh; do
     case " $rw_plain " in
       *" $path "*) ok "paneld may write $path" ;;
       *) bad "paneld cannot write $path (missing in ReadWritePaths)" ;;
     esac
   done
+fi
+# `/settings` and `/notifications` render `panel.toml` in the UI and let paneld
+# write it (`ConfigWrite`). The reverse — handing `/etc/kodimans` to `panelweb` —
+# would let a compromised UI repoint `profile`, `sites_enabled` or `php_etc`.
+ui_rw=$(systemctl show panel-web -p ReadWritePaths 2>/dev/null \
+  | sed 's/^ReadWritePaths=//; s/^-//g')
+case " $ui_rw " in
+  *" /etc/kodimans "*) bad "panel-web may write /etc/kodimans — the config belongs to paneld" ;;
+  *) ok "panel-web cannot write /etc/kodimans (settings go through paneld)" ;;
+esac
+if [ -f /etc/kodimans/panel.toml ]; then
+  perms=$(stat -c '%a %U:%G' /etc/kodimans/panel.toml)
+  case "$perms" in
+    "640 root:kodimans") ok "/etc/kodimans/panel.toml is 0640 root:kodimans" ;;
+    *) note "/etc/kodimans/panel.toml is $perms (want 0640 root:kodimans)" ;;
+  esac
+fi
+# Only where MariaDB is installed: the slow-query log drop-in goes into
+# /etc/mysql/conf.d and MariaDB opens its log file below /var/log/mysql while
+# it starts. 0.2.1 listed neither, so the first save answered "Read-only file
+# system" - a setting that looked saved and never reached the database.
+if [ -d /etc/mysql ]; then
+  for path in /etc/mysql /var/log/mysql; do
+    case " $rw_plain " in
+      *" $path "*) ok "paneld may write $path" ;;
+      *) bad "paneld cannot write $path (missing in ReadWritePaths)" ;;
+    esac
+  done
+  if [ -d /var/log/mysql ]; then
+    ok "/var/log/mysql exists (MariaDB can open the slow log)"
+  else
+    bad "/var/log/mysql is missing - mariadb would not start with the slow log enabled"
+  fi
 fi
 # Only where PHP is installed: the pool file lives below the versioned dir, so
 # the whole /etc/php is what the unit has to allow.
@@ -213,9 +246,17 @@ elif [ -d /var/backups/kodimans-panel ]; then
 fi
 
 step "failed units"
+# Over a TTY (`ssh -tt`) systemd puts the `●` marker into its own column, so the
+# unit name is the *second* field; in a pipe it is the first. Reading only the
+# first field made the check report `1 failed: ●` while `systemctl status ●`
+# answered "Invalid unit name" - the name that mattered was never printed.
+# Drop the marker and fall back to the second column.
 failed_units=()
-while read -r unit _; do
-  [ -n "${unit:-}" ] && failed_units+=("$unit")
+while read -r first second _; do
+  unit=${first#●}
+  unit=${unit#\*}
+  [ -n "$unit" ] || unit=${second:-}
+  [ -n "$unit" ] && failed_units+=("$unit")
 done < <(systemctl list-units --state=failed --no-legend --no-pager 2>/dev/null)
 if [ "${#failed_units[@]}" -eq 0 ]; then
   ok "no unit is in a failed state"
@@ -225,6 +266,96 @@ else
     systemctl --no-pager status "$unit" 2>&1 | sed -n '1p' | sed 's/^/        /' >&2
     journalctl -u "$unit" --no-pager -n 5 2>&1 | sed 's/^/        /' >&2
   done
+fi
+
+step "uptime"
+# `panelctl uptime` reads the cache the dashboard shows: the last probe round,
+# every site with a vhost, and the catalogue with its live state. Exit code 2
+# means "a site is down or a unit failed" - a finding, not a broken command, so
+# its output is printed and the run is not failed for it.
+if command -v panelctl >/dev/null; then
+  uptime_out=$(panelctl uptime 2>&1)
+  uptime_rc=$?
+  case "$uptime_rc" in
+    0) ok "panelctl uptime: no site down, no unit failed" ;;
+    2) note "panelctl uptime reports an outage (exit 2) - the lines below say which" ;;
+    *) bad "panelctl uptime failed (exit $uptime_rc)" ;;
+  esac
+  printf '%s\n' "$uptime_out" | sed 's/^/        /'
+  # No round yet is the state right after a `paneld` restart: the first round
+  # starts after 20 seconds, and the report says so instead of pretending.
+  case "$uptime_out" in
+    *"has not finished yet"*) note "no probe round yet (paneld restarted less than 20s ago?)" ;;
+  esac
+else
+  note "panelctl is not in PATH (package-only install?)"
+fi
+
+step "docker inventory"
+# The three readings behind the "Auslastung" column and the volumes/networks
+# card. Read-only, and a host without docker is normal: the note keeps it out
+# of the failure count. A container that is stopped has no sample, so the
+# command prints "no usage sample" on an idle host - that is not an error.
+if ! command -v docker >/dev/null; then
+  note "docker is not installed - the /docker page stays off"
+elif ! command -v panelctl >/dev/null; then
+  note "panelctl is not in PATH (package-only install?)"
+else
+  docker_out=$(panelctl docker inventory 2>&1)
+  docker_rc=$?
+  if [ "$docker_rc" -ne 0 ]; then
+    bad "panelctl docker inventory failed (exit $docker_rc)"
+  else
+    docker_vols=$(printf '%s\n' "$docker_out" | sed -n 's/^volumes (\([0-9]*\))$/\1/p')
+    docker_nets=$(printf '%s\n' "$docker_out" | sed -n 's/^networks (\([0-9]*\))$/\1/p')
+    if [ -z "$docker_vols" ] && [ -z "$docker_nets" ]; then
+      note "docker answers, but the inventory is empty (see the lines below)"
+    else
+      ok "docker inventory: ${docker_vols:-?} volume(s), ${docker_nets:-?} network(s)"
+    fi
+  fi
+  printf '%s\n' "$docker_out" | sed 's/^/        /'
+fi
+
+step "docker df"
+# The disk card's source (`docker system df`), read-only like the inventory.
+# A daemon that answers but prints no rows is a note: older clients do not know
+# `system df`, and that is a host detail, not a broken panel.
+if ! command -v docker >/dev/null; then
+  note "docker is not installed - the disk card stays off"
+elif ! command -v panelctl >/dev/null; then
+  note "panelctl is not in PATH (package-only install?)"
+else
+  df_out=$(panelctl docker df 2>&1)
+  df_rc=$?
+  if [ "$df_rc" -ne 0 ]; then
+    bad "panelctl docker df failed (exit $df_rc)"
+  elif printf '%s\n' "$df_out" | grep -q '^Images '; then
+    ok "docker df: $(printf '%s\n' "$df_out" | grep -c ' total ') row(s) from system df"
+  else
+    note "docker system df printed no rows (see the lines below)"
+  fi
+  printf '%s\n' "$df_out" | sed 's/^/        /'
+fi
+
+step "docker daemon.json"
+# Read-only on purpose: saving restarts the daemon and every container, which
+# is a decision for the page (`/docker/daemon`), not for a verification run.
+# The file itself is the check: when it exists it has to parse, and the panel
+# has to name the keys it does not model instead of silently dropping them.
+if ! command -v panelctl >/dev/null; then
+  note "panelctl is not in PATH (package-only install?)"
+else
+  daemon_out=$(panelctl docker daemon 2>&1)
+  daemon_rc=$?
+  if [ "$daemon_rc" -ne 0 ]; then
+    bad "panelctl docker daemon failed (exit $daemon_rc)"
+  elif printf '%s\n' "$daemon_out" | grep -q 'daemon.json'; then
+    ok "docker daemon: $(printf '%s\n' "$daemon_out" | head -n 1)"
+  else
+    note "docker daemon settings are unreadable (see the lines below)"
+  fi
+  printf '%s\n' "$daemon_out" | sed 's/^/        /'
 fi
 
 step "runtime files"

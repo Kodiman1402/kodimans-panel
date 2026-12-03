@@ -93,7 +93,55 @@ for dir in /etc/cron.d /var/log/kodimans; do
   esac
   [ -d "$dir" ] || fail "$dir is missing — postinst has to create it before the unit starts"
 done
+# SSH: the settings page writes sshd_config.d/kodimans-ssh.conf and the SFTP
+# accounts write their Match blocks next to it. 0.3.0 shipped without the
+# entry, so every save died with "Read-only file system" and the page could
+# only answer 422 - the setting looked refused, not broken.
+step "ssh wiring"
+case " $paths " in
+  *" /etc/ssh "*) ;;
+  *) fail "paneld.service does not list /etc/ssh in ReadWritePaths — every SSH save would fail" ;;
+esac
+[ -d /etc/ssh/sshd_config.d ] || fail "/etc/ssh/sshd_config.d is missing — postinst has to create it before the unit starts"
 printf '  /etc/cron.d and /var/log/kodimans are writable for paneld\n'
+
+# Slow-query log: paneld writes /etc/mysql/conf.d/kodimans-slow.cnf and MariaDB
+# opens the log file while it starts. 0.2.1 was missing both paths and answered
+# "Read-only file system" on the first save; the log directory is just as
+# important, because a missing one keeps MariaDB from starting at all. Only
+# checked on hosts that really run MariaDB (no dependency, so no hard failure).
+if [ -d /etc/mysql ]; then
+  step "slow-query log wiring"
+  for dir in /etc/mysql /var/log/mysql; do
+    case " $paths " in
+      *" $dir "*) ;;
+      *) fail "paneld.service does not list $dir in ReadWritePaths — saving the slow-query log would fail" ;;
+    esac
+    [ -d "$dir" ] || fail "$dir is missing — postinst has to create it before MariaDB starts"
+  done
+  printf '  /etc/mysql and /var/log/mysql are writable for paneld\n'
+fi
+
+# `panel.toml` is edited in the UI but written by paneld: `/settings` and
+# `/notifications` render the document and send it over the socket. 0.2.x let
+# `panel-web` write the file and every save on a real host answered "I/O error
+# on /etc/kodimans/panel.toml.tmp: Read-only file system (os error 30)" — the
+# UI is unprivileged and `ProtectSystem=strict` makes /etc read-only for it.
+step "settings wiring"
+case " $paths " in
+  *" /etc/kodimans "*) ;;
+  *) fail "paneld.service does not list /etc/kodimans in ReadWritePaths — saving the settings would fail" ;;
+esac
+ui_paths=$(systemctl show -p ReadWritePaths --value panel-web.service)
+case " $ui_paths " in
+  *" /etc/kodimans "*)
+    fail "panel-web.service may write /etc/kodimans — the config has to go through paneld" ;;
+esac
+if [ -f /etc/kodimans/panel.toml ]; then
+  [ "$(stat -c '%a %U:%G' /etc/kodimans/panel.toml)" = "640 root:kodimans" ] \
+    || fail "/etc/kodimans/panel.toml is not 0640 root:kodimans"
+fi
+printf '  paneld may write /etc/kodimans, panel-web may not\n'
 
 step "permissions"
 for path in /run/paneld/paneld.sock /run/paneld/ipc.token; do
@@ -205,6 +253,49 @@ if printf '%s\n' "$discovered" | grep -qE '^group +none'; then
 fi
 printf '  panelctl finds %s without PANEL_CONFIG\n' "$config"
 
+# `/update` reads apt and systemd; the report has to arrive even on a host that
+# never opened the page, and it has to carry the index unit — that unit is the
+# way out of a stale candidate (a fresh release would otherwise not appear).
+updates=$(panelctl update status 2>&1) \
+  || fail "panelctl update status failed: $updates"
+printf '%s\n' "$updates" | grep -q 'kodimans-panel' \
+  || fail "panelctl update status did not report the panel package: $updates"
+printf '%s\n' "$updates" | grep -q 'kodimans-update-index' \
+  || fail "panelctl update status does not show the index run: $updates"
+printf '  panelctl update status reports both targets and the index unit\n'
+
+# The probe cache feeds the reachability column on /sites, the card on
+# /monitoring and the `site-down` / `unit-failed` alarms. It is filled by a
+# background sampler 20 s after `paneld` starts, then once a minute, so a run
+# right after a restart legitimately answers "the first probe round has not
+# finished yet" (observed on the test VM: the first run failed here). Wait that
+# round out instead of failing on the honest answer; a round takes a few
+# seconds, the limit only covers a slow host.
+# A site created further down appears after the next round (up to 60 s later);
+# waiting that out would only slow the run, so the site itself is not asserted.
+# `panelctl uptime` exits 2 when a site or a unit is down, and that must fail
+# the run: the "units" step above only proves that three of them are active.
+step "uptime"
+deadline=$((SECONDS + 90))
+while :; do
+  uptime=$(panelctl uptime 2>&1) && rc=0 || rc=$?
+  case "$uptime" in
+    *"has not finished yet"*)
+      [ "$SECONDS" -lt "$deadline" ] || break
+      sleep 2
+      ;;
+    *) break ;;
+  esac
+done
+printf '%s\n' "$uptime" | sed 's/^/  /'
+case "$rc" in
+  0) ;;
+  2) fail "panelctl uptime reports a site or unit down: $uptime" ;;
+  *) fail "panelctl uptime failed (exit $rc): $uptime" ;;
+esac
+printf '%s\n' "$uptime" | grep -qE 'nginx.service|paneld.service' \
+  || fail "panelctl uptime does not list the catalogue units: $uptime"
+
 step "ui"
 deadline=$((SECONDS + 30))
 until code=$(curl -s -o /tmp/smoke-healthz.json -w '%{http_code}' "$ui/healthz") && [ "$code" = 200 ]; do
@@ -262,7 +353,30 @@ with sqlite3.connect(sys.argv[1]) as conn:
         (int(time.time()) - 90 * 86_400, "smoke-retention", "login_failed", "retention probe"),
     )
 PY
-printf '\naudit_keep_days = 1\n' >> "$config"
+# The switch has to go above the first table. Appending it to the end of the
+# file puts it inside whatever table happens to be last — a compose stack, for
+# instance — and panel-web then refuses to start with "unknown field
+# `audit_keep_days`". Found on the test VM on 2.12.2026, where panel.toml ended
+# with a `[[docker_stacks.services]]` block.
+python3 - "$config" <<'PY'
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as handle:
+    lines = handle.read().splitlines()
+
+out, added = [], False
+for line in lines:
+    if not added and line.lstrip().startswith("["):
+        out.append("audit_keep_days = 1")
+        added = True
+    out.append(line)
+if not added:
+    out.append("audit_keep_days = 1")
+
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write("\n".join(out) + "\n")
+PY
 systemctl restart panel-web
 deadline=$((SECONDS + 30))
 until code=$(curl -s -o /dev/null -w '%{http_code}' "$ui/healthz") && [ "$code" = 200 ]; do
@@ -392,6 +506,30 @@ if printf '%s\n' "$listing" | grep -qF "$second"; then
 fi
 printf '  active release protected, old one deleted\n'
 
+# Every deploy records a SHA-256 manifest outside the docroot. `panelctl
+# integrity` compares the active release with it and exits 2 on a deviation, so
+# a timer can watch it without the browser.
+step "integrity manifest"
+manifest_dir="/var/www/$slug/manifests"
+[ -d "$manifest_dir" ] || fail "no manifest directory at $manifest_dir"
+manifest_count=$(find "$manifest_dir" -name '*.json' | wc -l)
+[ "$manifest_count" -ge 1 ] || fail "no integrity manifest was written for $slug"
+printf '  %s manifest(s) in %s\n' "$manifest_count" "$manifest_dir"
+integrity=$(panelctl integrity "$slug" 2>&1) && rc=0 || rc=$?
+[ "$rc" -eq 0 ] || fail "panelctl integrity failed before any change (exit $rc): $integrity"
+printf '%s\n' "$integrity" | grep -q 'clean' \
+  || fail "panelctl integrity does not call the fresh release clean: $integrity"
+printf '  the active release matches its manifest\n'
+# One appended line is enough to make the comparison speak, and the release is
+# throw-away (the site is removed at the end of this script).
+printf '<!-- smoke -->\n' >> "/var/www/$slug/current/index.html" \
+  || fail "cannot modify /var/www/$slug/current/index.html"
+integrity=$(panelctl integrity "$slug" 2>&1) && rc=0 || rc=$?
+[ "$rc" -eq 2 ] || fail "panelctl integrity reports no deviation after an edit (exit $rc): $integrity"
+printf '%s\n' "$integrity" | grep -q '1 modified' \
+  || fail "panelctl integrity does not name the edited file: $integrity"
+printf '  a modified file is reported with exit 2\n'
+
 # Git deploys go through the same activate-and-prune path. A local bare
 # repository keeps the test offline; `file://` is the only non-https scheme
 # paneld accepts.
@@ -415,9 +553,13 @@ rm -rf "$worktree"
 # stays off in this config). No network involved — `ssh-keyscan` only runs in
 # `panelctl git trust`, which is an operator step, not a smoke test.
 step "ssh deploy key"
+# `panelctl git key` refuses to overwrite on purpose. A previous run that
+# stopped before its `rm -f` below would turn this step into a failure about a
+# leftover file instead of about the key, so the test starts from a clean key.
+key=/var/lib/paneld/git/keys/$slug
+rm -f "$key" "$key.pub"
 panelctl git key "$slug" | grep -q '^ssh-ed25519 ' \
   || fail "panelctl git key did not print a public key"
-key=/var/lib/paneld/git/keys/$slug
 [ -f "$key" ] || fail "deploy key $key is missing"
 mode=$(stat -c '%a' "$key")
 [ "$mode" = "600" ] || fail "deploy key mode is $mode, expected 600"

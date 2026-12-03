@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use panel_core::{PhpVersion, RewritePreset, SiteKind, SiteSpec, Slug};
+use panel_core::{PhpVersion, RateLimit, RewritePreset, SiteKind, SiteSpec, Slug, Upstream};
 
 use crate::config::{Config, ProfileKind, ReloadStyle};
 use crate::error::{Result, SystemError};
@@ -93,8 +93,34 @@ impl NginxInstaller {
             let body = self.render_root_conf(&mime);
             write_atomic(&conf, &body)?;
             tracing::info!(path = %conf.display(), "wrote sandbox nginx.conf");
+        } else {
+            self.refresh_root_conf(&conf)?;
         }
 
+        Ok(())
+    }
+
+    /// Bring a sandbox root config up to date with the renderer.
+    ///
+    /// Only files that carry our header are rewritten: a developer's own
+    /// `nginx.conf` in the sandbox stays untouched. The one case this exists for
+    /// is the `conf.d` include, which older sandboxes do not have — without it
+    /// the rate-limit zones are never loaded.
+    fn refresh_root_conf(&self, conf: &Path) -> Result<()> {
+        let body = std::fs::read_to_string(conf).map_err(|err| SystemError::io(conf, err))?;
+        if !body.contains("# managed by kodimans-server-panel") {
+            return Ok(());
+        }
+
+        let conf_d = conf_path(&self.layout.conf_d)?;
+        if body.contains(&format!("include \"{conf_d}/*.conf\"")) {
+            return Ok(());
+        }
+
+        let mime = self.ensure_mime_types()?;
+        let fresh = self.render_root_conf(&mime);
+        write_atomic(conf, &fresh)?;
+        tracing::info!(path = %conf.display(), "updated sandbox nginx.conf");
         Ok(())
     }
 
@@ -140,6 +166,7 @@ impl NginxInstaller {
         let tmp = conf_path(&self.layout.tmp).unwrap_or_else(|_| "tmp".to_string());
         let sites = conf_path(&self.layout.sites_enabled)
             .unwrap_or_else(|_| "conf/sites-enabled".to_string());
+        let conf_d = conf_path(&self.layout.conf_d).unwrap_or_else(|_| "conf/conf.d".to_string());
         let mime = conf_path(mime).unwrap_or_else(|_| "conf/mime.types".to_string());
 
         let mut out = String::new();
@@ -168,6 +195,7 @@ impl NginxInstaller {
              \x20   fastcgi_temp_path \"{tmp}/fastcgi\";\n\
              \x20   uwsgi_temp_path \"{tmp}/uwsgi\";\n\
              \x20   scgi_temp_path \"{tmp}/scgi\";\n\
+             \x20   include \"{conf_d}/*.conf\";\n\
              \x20   include \"{sites}/*.conf\";\n\
              }}\n"
         ));
@@ -251,7 +279,7 @@ impl NginxInstaller {
         if spec.tls.is_enabled() {
             out.push_str(&format!(
                 "server {{\n    listen {port};\n    server_name {names};\n\n\
-                 \x20   location ^~ /.well-known/acme-challenge/ {{\n        root \"{acme_root}\";\n        default_type \"text/plain\";\n        try_files $uri =404;\n    }}\n\n\
+                 \x20   location ^~ /.well-known/acme-challenge/ {{\n        root \"{acme_root}\";\n        default_type \"text/plain\";\n        try_files $uri =404;\n        auth_basic off;\n    }}\n\n\
                  \x20   location / {{\n        return 301 https://$host$request_uri;\n    }}\n}}\n\n",
                 port = self.config.http_port,
                 names = server_names,
@@ -270,48 +298,138 @@ impl NginxInstaller {
             "    access_log \"{access_log}\";\n    error_log \"{error_log}\" warn;\n\n"
         ));
         out.push_str(&security_headers(spec));
+        if let Some(mb) = spec.vhost.max_body_mb {
+            out.push_str(&format!("    client_max_body_size {mb}m;\n\n"));
+        }
+
+        if let Some(protection) = &spec.vhost.protection {
+            out.push_str(&protection.server_directives(&spec.slug));
+        }
+
+        // The zones themselves live in `conf.d` (see `sync_limit_zones`): a
+        // `limit_req_zone` is only valid inside the `http` block, and that
+        // block belongs to the distribution. 429 instead of nginx's default 503
+        // because a limited request is not a broken server.
+        if let Some(limit) = &spec.vhost.rate_limit {
+            let (req, conn) = RateLimit::zone_names(&spec.slug);
+            out.push_str(&format!(
+                "    # rate limit for this site (zones in conf.d/kodimans-limits.conf)\n\
+                 \x20   limit_req zone={req} {};\n\
+                 \x20   limit_req_status 429;\n",
+                limit.burst_argument()
+            ));
+            if let Some(conns) = limit.conns {
+                out.push_str(&format!(
+                    "    limit_conn {conn} {conns};\n    limit_conn_status 429;\n"
+                ));
+            }
+            out.push('\n');
+        }
+
+        // A redirect replaces the site's own handling. It stays a `location /`
+        // and not a server-level `return`: the ACME challenge (`^~`) and the
+        // dotfile rule (regex) are more specific and keep working, so a
+        // redirect cannot break a certificate renewal.
+        if let Some(redirect) = &spec.vhost.redirect {
+            out.push_str(&format!(
+                "    # every request is redirected (set in the panel)\n    location / {{\n        return {} {};\n    }}\n\n",
+                redirect.code(),
+                redirect.target
+            ));
+        }
+
+        // Directory protection is a single `include`: the file either exists
+        // (`auth_basic` on) or it does not (no protection). The glob names a
+        // directory because nginx accepts a pattern that matches nothing — a
+        // plain missing file would fail `nginx -t`.
+        let protect = conf_path(&self.layout.protect_dir(&spec.slug).join("*.conf"))?;
+        out.push_str(&format!(
+            "    # directory protection, written by the panel (empty = off)\n\
+             \x20   include \"{protect}\";\n\n"
+        ));
+
         out.push_str(&format!(
             "    # ACME http-01 challenges must stay reachable on plain HTTP\n\
-             \x20   location ^~ /.well-known/acme-challenge/ {{\n        root \"{acme_root}\";\n        default_type \"text/plain\";\n        try_files $uri =404;\n    }}\n\n\
+             \x20   location ^~ /.well-known/acme-challenge/ {{\n        root \"{acme_root}\";\n        default_type \"text/plain\";\n        try_files $uri =404;\n        auth_basic off;\n    }}\n\n\
              \x20   # never expose dotfiles such as .git or .env\n\
              \x20   location ~ /\\.(?!well-known) {{\n        deny all;\n    }}\n\n"
         ));
 
-        match &spec.kind {
-            SiteKind::Static => {
-                let index = if spec.php.is_some() {
-                    "index index.html index.htm index.php;"
-                } else {
-                    "index index.html index.htm;"
-                };
-                out.push_str(&format!(
+        // The redirect replaces only the site's own handling. The include for
+        // directory protection and the ACME location above stay in place, so a
+        // redirect neither breaks a renewal nor opens a protected directory.
+        if spec.vhost.redirect.is_none() {
+            match &spec.kind {
+                SiteKind::Static => {
+                    let index = if spec.php.is_some() {
+                        "index index.html index.htm index.php;"
+                    } else {
+                        "index index.html index.htm;"
+                    };
+                    out.push_str(&format!(
                     "    root \"{docroot}\";\n    {index}\n\n    location / {{\n        {}\n    }}\n\n",
                     try_files_for(spec.preset)
                 ));
-                match &spec.php {
-                    Some(version) => out.push_str(&php_location(
-                        version,
-                        conf_path(&self.layout.php_socket(&spec.slug))?,
-                    )),
-                    None => out.push_str(
-                        "    # PHP sources are never served as plain files\n\
+                    // Assets get a long cache only when the operator asks for it:
+                    // a deployment that overwrites `app.css` in place would
+                    // otherwise keep serving the old file from the browser cache.
+                    // Hotlink protection rides in the same location: two regex
+                    // locations for one file list would shadow each other, because
+                    // nginx uses the first match.
+                    if spec.vhost.assets_cache || spec.vhost.hotlink {
+                        let mut block = String::from(
+                        "    # assets: long cache and/or referer check\n\
+                         \x20   location ~* \\.(css|js|mjs|png|jpe?g|gif|svg|webp|avif|ico|mp4|webm|woff2?|ttf|map)$ {\n",
+                    );
+                        if spec.vhost.hotlink {
+                            block.push_str(
+                            "        valid_referers none blocked server_names;\n\
+                             \x20       if ($invalid_referer) {\n            return 403;\n        }\n",
+                        );
+                        }
+                        if spec.vhost.assets_cache {
+                            block.push_str(
+                                "        expires 7d;\n\
+                             \x20       add_header Cache-Control \"public, immutable\";\n",
+                            );
+                        }
+                        block.push_str("        try_files $uri =404;\n    }\n\n");
+                        out.push_str(&block);
+                    }
+                    match &spec.php {
+                        Some(version) => {
+                            // The preset is the decision: a WordPress site with
+                            // PHP gets xmlrpc/uploads guards and a login brake.
+                            if spec.preset == RewritePreset::Wordpress {
+                                out.push_str(&wordpress_hardening(
+                                    version,
+                                    conf_path(&self.layout.php_socket(&spec.slug))?,
+                                    &spec.slug,
+                                ));
+                            }
+                            out.push_str(&php_location(
+                                version,
+                                conf_path(&self.layout.php_socket(&spec.slug))?,
+                            ));
+                        }
+                        None => out.push_str(
+                            "    # PHP sources are never served as plain files\n\
                          \x20   location ~ \\.php$ {\n        return 404;\n    }\n",
-                    ),
+                        ),
+                    }
+                }
+                SiteKind::ReverseProxy { upstream } => {
+                    // Path rules come first. nginx picks the longest matching
+                    // prefix, so `/api/` wins against the catch-all `/`; the
+                    // order in the file documents the intent, it does not
+                    // decide the match.
+                    for route in &spec.routes {
+                        out.push_str(&proxy_location(spec, &route.upstream, Some(&route.path)));
+                    }
+                    out.push_str(&proxy_location(spec, upstream, None));
                 }
             }
-            SiteKind::ReverseProxy { upstream } => {
-                out.push_str(&format!(
-                    "    location / {{\n        proxy_pass http://{authority};\n        proxy_http_version 1.1;\n\
-                     \x20       proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n\
-                     \x20       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\
-                     \x20       proxy_set_header X-Forwarded-Proto $scheme;\n\
-                     \x20       proxy_set_header Upgrade $http_upgrade;\n\
-                     \x20       proxy_set_header Connection \"upgrade\";\n        proxy_read_timeout 60s;\n    }}\n",
-                    authority = upstream.authority()
-                ));
-            }
         }
-
         out.push_str("}\n");
         Ok(out)
     }
@@ -376,6 +494,43 @@ fn try_files_for(preset: RewritePreset) -> &'static str {
         }
     }
 }
+/// One `location` that forwards to `upstream`.
+///
+/// `path` is the prefix of a path rule; `None` renders the site's catch-all
+/// `location /`. HTTP/1.1 is required for two things: WebSocket upgrades and
+/// keep-alive to the upstream. Without the upgrade headers nginx falls back to
+/// HTTP/1.0 semantics for the connection.
+///
+/// `proxy_pass` carries no URI part, so nginx forwards the request path
+/// unchanged: a rule for `/api/` reaches the upstream as `/api/…`, which is
+/// what an application that knows its own base path expects.
+fn proxy_location(spec: &SiteSpec, upstream: &Upstream, path: Option<&str>) -> String {
+    let location = path.unwrap_or("/");
+    let mut block = format!(
+        "    # proxy{} -> {authority}\n    location {location} {{\n        proxy_pass http://{authority};\n        proxy_http_version 1.1;\n\
+         \x20       proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n\
+         \x20       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\
+         \x20       proxy_set_header X-Forwarded-Proto $scheme;\n",
+        if path.is_some() { " path rule" } else { "" },
+        authority = upstream.authority(),
+    );
+    if spec.vhost.websocket {
+        block.push_str(
+            "        proxy_set_header Upgrade $http_upgrade;\n\
+             \x20       proxy_set_header Connection \"upgrade\";\n",
+        );
+    } else {
+        block.push_str(
+            "        proxy_set_header Upgrade \"\";\n        proxy_set_header Connection \"\";\n",
+        );
+    }
+    block.push_str(&format!(
+        "        proxy_read_timeout {}s;\n        proxy_send_timeout {}s;\n    }}\n",
+        spec.vhost.proxy_timeout(),
+        spec.vhost.proxy_timeout(),
+    ));
+    block
+}
 
 /// The `location ~ \.php$` block for a site with its own FPM pool.
 ///
@@ -402,6 +557,59 @@ fn php_location(version: &PhpVersion, socket: String) -> String {
 
     out.push_str("    }\n");
     out
+}
+
+/// Extra locations a WordPress site gets from its preset.
+///
+/// Not a switch on purpose: the preset *is* the decision. A site that runs
+/// WordPress and picks the WordPress preset wants these rules; a site that wants
+/// none picks another preset. Only a PHP site gets them — without PHP there is
+/// no `wp-login.php` to brake, and the `\.php$` location already answers 404.
+fn wordpress_hardening(version: &PhpVersion, socket: String, slug: &Slug) -> String {
+    let mut out = String::from(
+        "    # WordPress: XML-RPC is not needed (the REST API is)\n\
+         \x20   location = /xmlrpc.php {\n        deny all;\n    }\n\
+         \x20   # WordPress: configuration and readme are not content\n\
+         \x20   location = /wp-config.php {\n        deny all;\n    }\n\
+         \x20   location = /readme.html {\n        deny all;\n    }\n\
+         \x20   location = /license.txt {\n        deny all;\n    }\n\
+         \x20   # WordPress: uploads are media, never code\n\
+         \x20   location ~* ^/wp-content/uploads/.*\\.php$ {\n        deny all;\n    }\n",
+    );
+    // The login form gets the brake. The block repeats the FastCGI part because
+    // an exact match beats the generic `\.php$` location — a `limit_req` line in
+    // the generic block would throttle every PHP request of the site.
+    out.push_str(&format!(
+        "    # WordPress: five login attempts per minute and client\n\
+         \x20   location = /wp-login.php {{\n\
+         \x20       limit_req zone={zone} burst=10 nodelay;\n\
+         \x20       limit_req_status 429;\n\
+         \x20       try_files $uri =404;\n\
+         \x20       fastcgi_pass \"unix:{socket}\";\n\
+         \x20       fastcgi_index index.php;\n",
+        zone = panel_core::login_zone_name(slug),
+    ));
+    for param in FASTCGI_PARAMS {
+        out.push_str("        ");
+        out.push_str(param);
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "        fastcgi_param  SCRIPT_FILENAME  $document_root$fastcgi_script_name;\n\
+         \x20   }}\n    # (PHP {version} through this site's own FPM pool)\n"
+    ));
+    out
+}
+
+/// Does this spec need the `wp-login.php` zone?
+///
+/// The vhost references the zone and the fragment defines it; asking the same
+/// question in both places is what keeps `nginx -t` from failing on an unknown
+/// variable.
+fn needs_login_zone(spec: &SiteSpec) -> bool {
+    matches!(spec.kind, SiteKind::Static)
+        && spec.preset == RewritePreset::Wordpress
+        && spec.php.is_some()
 }
 
 /// Minimum set of FastCGI variables, equivalent to Debian's `fastcgi.conf`.
@@ -436,7 +644,22 @@ impl NginxInstaller {
     pub fn apply(&self, spec: &SiteSpec) -> Result<ApplyReport> {
         spec.validate()?;
         let body = self.render(spec)?;
-        self.activate(spec, body)
+
+        // The zone file has to be in place before `nginx -t` runs: the vhost
+        // references a zone by name.
+        let zones = self.sync_limit_zones(spec)?;
+        match self.activate(spec, body) {
+            Ok(report) => Ok(report),
+            Err(err) => {
+                if let Err(restore) = self.restore_limit_zones(zones) {
+                    tracing::error!(
+                        error = %restore,
+                        "cannot restore the rate-limit zone file after a failed apply"
+                    );
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Activate a temporary HTTP-only vhost that only answers
@@ -532,10 +755,144 @@ impl NginxInstaller {
 
         remove_if_exists(&link)?;
         remove_if_exists(&target)?;
+        // The zone definition belongs to the site as well: an orphaned
+        // `limit_req_zone` still occupies its shared memory and would collide
+        // with the zone of a site created later under the same slug.
+        remove_if_exists(&self.layout.limit_fragment(slug))?;
+        self.rewrite_limit_zones()?;
 
         self.test()?;
         self.reload()?;
         Ok(())
+    }
+
+    /// Write or delete this site's zone fragment and regenerate the file
+    /// `conf.d` loads.
+    ///
+    /// Returns the previous content of that file (`None` = it did not exist) so
+    /// that [`Self::restore_limit_zones`] can undo the change when the vhost
+    /// fails `nginx -t`.
+    pub fn sync_limit_zones(&self, spec: &SiteSpec) -> Result<Option<String>> {
+        let fragment = self.layout.limit_fragment(&spec.slug);
+
+        let zones = spec
+            .vhost
+            .rate_limit
+            .as_ref()
+            .map(|limit| limit.zone_definitions(&spec.slug))
+            .unwrap_or_default();
+        // A `map` also lives in the `http` context, so the user-agent classes
+        // travel in the same fragment: one file, one include, no second place a
+        // vhost could reference something that is not loaded.
+        let maps = spec
+            .vhost
+            .protection
+            .as_ref()
+            .filter(|protection| protection.block_scanners)
+            .map(|protection| protection.map_definition(&spec.slug))
+            .unwrap_or_default();
+        // A WordPress site with PHP needs the `wp-login.php` zone; the vhost
+        // references it by name, so it has to be defined in the same pass.
+        let login = if needs_login_zone(spec) {
+            panel_core::login_zone_definition(&spec.slug)
+        } else {
+            String::new()
+        };
+
+        if zones.is_empty() && maps.is_empty() && login.is_empty() {
+            remove_if_exists(&fragment)?;
+        } else {
+            self.require_conf_d()?;
+            let body = format!(
+                "# managed by kodimans-server-panel - do not edit\n\
+                 # rate limits, user-agent classes and the WordPress login brake of site `{slug}`\n\
+                 {zones}{maps}{login}",
+                slug = spec.slug,
+            );
+            write_atomic(&fragment, &body)?;
+        }
+
+        self.rewrite_limit_zones()
+    }
+
+    /// Put the zone file back after a failed apply.
+    pub fn restore_limit_zones(&self, previous: Option<String>) -> Result<()> {
+        let target = self.layout.limit_zones_conf();
+        match previous {
+            Some(body) => write_atomic(&target, &body),
+            None => remove_if_exists(&target),
+        }
+    }
+
+    /// Regenerate `<conf_d>/kodimans-limits.conf` from the fragments.
+    ///
+    /// The daemon only ever sees one site at a time, so the other zones come
+    /// from the fragments on disk. Files are read in name order to keep the
+    /// generated file stable; with no fragments left the file is removed, and
+    /// `nginx -t` still passes because nothing references a zone.
+    fn rewrite_limit_zones(&self) -> Result<Option<String>> {
+        let target = self.layout.limit_zones_conf();
+        let previous = std::fs::read_to_string(&target).ok();
+
+        let mut fragments: Vec<PathBuf> = match std::fs::read_dir(&self.layout.limits) {
+            Ok(entries) => entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "conf"))
+                .collect(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => return Err(SystemError::io(&self.layout.limits, err)),
+        };
+        fragments.sort();
+
+        if fragments.is_empty() {
+            remove_if_exists(&target)?;
+            return Ok(previous);
+        }
+
+        let mut body = String::from(
+            "# managed by kodimans-server-panel - generated from the rate limits and\n\
+             # user-agent classes in the panel, do not edit\n",
+        );
+        for fragment in fragments {
+            let text = std::fs::read_to_string(&fragment)
+                .map_err(|err| SystemError::io(&fragment, err))?;
+            body.push('\n');
+            body.push_str(text.trim_end());
+            body.push('\n');
+        }
+
+        // Only touch the file when it changes: `nginx -t` reads it and a
+        // pointless rewrite would also touch its mtime on every apply.
+        if previous.as_deref() != Some(body.as_str()) {
+            write_atomic(&target, &body)?;
+        }
+        Ok(previous)
+    }
+
+    /// A zone is only valid inside the `http` block, so the installation's
+    /// configuration has to include `conf.d`.
+    ///
+    /// A sandbox writes that config itself; production reads the distribution's
+    /// `nginx.conf` and reports a path instead of rewriting a file that belongs
+    /// to the package.
+    fn require_conf_d(&self) -> Result<()> {
+        if self.config.profile != ProfileKind::Production {
+            return Ok(());
+        }
+
+        let conf = self.layout.nginx_conf();
+        let body = std::fs::read_to_string(&conf).map_err(|err| SystemError::io(&conf, err))?;
+        if body.contains("conf.d") {
+            return Ok(());
+        }
+
+        Err(SystemError::Config(format!(
+            "{} does not include `{}/ *.conf`, which is where the rate-limit zones have to be \
+             defined; add that include inside the http block",
+            conf.display(),
+            self.layout.conf_d.display()
+        )))
     }
 
     /// `nginx -t` against the exact prefix and config file we manage.
@@ -700,7 +1057,7 @@ fn remove_if_exists(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use panel_core::{TlsState, Upstream};
+    use panel_core::{TlsState, Upstream, VhostOptions};
 
     fn installer_at(root: &Path) -> NginxInstaller {
         let mut config = Config::for_profile(ProfileKind::LocalNginx).unwrap();
@@ -814,6 +1171,121 @@ mod tests {
         assert!(!out.contains("Strict-Transport-Security"));
         assert!(!out.contains("ssl_certificate"));
         assert!(!out.contains("proxy_pass"));
+    }
+
+    #[test]
+    fn the_vhost_includes_the_protection_directory_and_exempts_acme() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = installer_at(dir.path());
+
+        let out = installer.render(&static_spec()).unwrap();
+
+        // A glob, not a fixed file: nginx accepts a pattern without a match,
+        // which is what "protection off" looks like.
+        assert!(
+            out.contains(&format!(
+                "include \"{}/www/demo/protect/*.conf\";",
+                dir.path().display()
+            )),
+            "{out}"
+        );
+        // The challenge must stay reachable, or a protected site can never get
+        // or renew a certificate.
+        assert!(out.contains("try_files $uri =404;\n        auth_basic off;\n"));
+        // Everything else inherits `auth_basic` from the include.
+        assert!(!out.contains("auth_basic \""));
+    }
+
+    #[test]
+    fn a_wordpress_site_gets_the_preset_hardening() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = installer_at(dir.path());
+
+        let mut spec = static_spec();
+        spec.preset = RewritePreset::Wordpress;
+        spec.php = Some("8.3".parse().unwrap());
+
+        let out = installer.render(&spec).unwrap();
+        // XML-RPC off, configuration and readme never served.
+        assert!(out.contains("location = /xmlrpc.php {"), "{out}");
+        assert!(out.contains("location = /wp-config.php {"), "{out}");
+        assert!(out.contains("location = /readme.html {"), "{out}");
+        // Uploads never execute code.
+        assert!(
+            out.contains("location ~* ^/wp-content/uploads/.*\\.php$ {"),
+            "{out}"
+        );
+        // The login form is throttled by its own zone.
+        assert!(out.contains("location = /wp-login.php {"), "{out}");
+        assert!(
+            out.contains("limit_req zone=kodimans_demo_login burst=10 nodelay;"),
+            "{out}"
+        );
+        // The exact match carries the FastCGI block itself.
+        assert!(
+            out.contains("fastcgi_param  SCRIPT_FILENAME  $document_root$fastcgi_script_name;"),
+            "{out}"
+        );
+        // The WordPress preset still keeps the catch-all rewrite.
+        assert!(
+            out.contains("try_files $uri $uri/ /index.php?$query_string;"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_wordpress_preset_without_php_gets_no_login_zone() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = installer_at(dir.path());
+
+        let mut spec = static_spec();
+        spec.preset = RewritePreset::Wordpress;
+        // No PHP: the `\.php$` location answers 404, nothing to brake.
+        let out = installer.render(&spec).unwrap();
+        assert!(!out.contains("wp-login.php"), "{out}");
+        assert!(!out.contains("kodimans_demo_login"), "{out}");
+        // sync_limit_zones must not write a fragment for it either.
+        installer.sync_limit_zones(&spec).unwrap();
+        assert!(!installer.layout().limit_fragment(&spec.slug).exists());
+    }
+
+    #[test]
+    fn a_non_wordpress_site_gets_none_of_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = static_spec();
+        spec.php = Some("8.3".parse().unwrap());
+        // Preset stays `None`.
+        let out = installer_at(dir.path()).render(&spec).unwrap();
+        assert!(!out.contains("xmlrpc"), "{out}");
+        assert!(!out.contains("wp-login"), "{out}");
+        assert!(!out.contains("kodimans_demo_login"), "{out}");
+    }
+
+    #[test]
+    fn the_wordpress_login_zone_is_written_to_the_http_fragment() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = installer_at(dir.path());
+        let layout = installer.layout().clone();
+
+        let mut spec = static_spec();
+        spec.preset = RewritePreset::Wordpress;
+        spec.php = Some("8.3".parse().unwrap());
+        installer.sync_limit_zones(&spec).unwrap();
+
+        let fragment = std::fs::read_to_string(layout.limit_fragment(&spec.slug)).unwrap();
+        assert!(
+            fragment.contains(
+                "limit_req_zone $binary_remote_addr zone=kodimans_demo_login:10m rate=5r/m;"
+            ),
+            "{fragment}"
+        );
+        let loaded = std::fs::read_to_string(layout.limit_zones_conf()).unwrap();
+        assert!(loaded.contains("kodimans_demo_login"), "{loaded}");
+
+        // Switching the preset back removes the zone again.
+        spec.preset = RewritePreset::None;
+        installer.sync_limit_zones(&spec).unwrap();
+        assert!(!layout.limit_fragment(&spec.slug).exists());
     }
 
     #[test]
@@ -981,5 +1453,544 @@ mod tests {
         // And no site content is exposed: the bootstrap never points at `current`.
         assert!(!out.contains("current"));
         assert!(!out.contains("try_files $uri $uri/"));
+    }
+
+    // ------------------------------------------------------- vhost options --
+
+    #[test]
+    fn a_static_site_gets_no_asset_cache_unless_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = installer_at(dir.path()).render(&static_spec()).unwrap();
+        assert!(!out.contains("immutable"), "{out}");
+        assert!(!out.contains("client_max_body_size"), "{out}");
+    }
+
+    #[test]
+    fn assets_cache_and_upload_limit_reach_the_vhost() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = static_spec().with_vhost(VhostOptions {
+            assets_cache: true,
+            max_body_mb: Some(64),
+            ..VhostOptions::default()
+        });
+
+        let out = installer_at(dir.path()).render(&spec).unwrap();
+        assert!(out.contains("client_max_body_size 64m;"), "{out}");
+        assert!(out.contains("expires 7d;"), "{out}");
+        assert!(out.contains("Cache-Control \"public, immutable\""), "{out}");
+        // The catch-all location still comes first, so `try_files` stays the
+        // rule for everything that is not an asset.
+        let root_at = out.find("location / {").expect("catch-all");
+        let assets_at = out.find("location ~*").expect("asset rule");
+        assert!(root_at < assets_at, "{out}");
+    }
+
+    #[test]
+    fn websocket_headers_are_the_default_and_can_be_switched_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = SiteSpec::new(
+            "App",
+            "app.example.com",
+            Vec::new(),
+            SiteKind::ReverseProxy {
+                upstream: Upstream::parse("127.0.0.1:3000").unwrap(),
+            },
+            RewritePreset::None,
+        )
+        .unwrap();
+
+        let out = installer_at(dir.path()).render(&proxy).unwrap();
+        assert!(
+            out.contains("proxy_set_header Upgrade $http_upgrade;"),
+            "{out}"
+        );
+        assert!(
+            out.contains("proxy_set_header Connection \"upgrade\";"),
+            "{out}"
+        );
+        assert!(out.contains("proxy_read_timeout 60s;"), "{out}");
+
+        let plain = proxy.clone().with_vhost(VhostOptions {
+            websocket: false,
+            timeout_secs: Some(120),
+            ..VhostOptions::default()
+        });
+        let out = installer_at(dir.path()).render(&plain).unwrap();
+        assert!(!out.contains("$http_upgrade"), "{out}");
+        assert!(out.contains("proxy_set_header Connection \"\";"), "{out}");
+        assert!(out.contains("proxy_read_timeout 120s;"), "{out}");
+        assert!(out.contains("proxy_send_timeout 120s;"), "{out}");
+    }
+
+    #[test]
+    fn a_redirect_replaces_the_site_but_keeps_the_acme_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = static_spec().with_vhost(VhostOptions {
+            redirect: Some(
+                panel_core::Redirect::parse("https://neu.example.com$request_uri", true).unwrap(),
+            ),
+            ..VhostOptions::default()
+        });
+
+        let out = installer_at(dir.path()).render(&spec).unwrap();
+        assert!(
+            out.contains("return 301 https://neu.example.com$request_uri;"),
+            "{out}"
+        );
+        // The site itself is not served any more …
+        assert!(!out.contains("try_files $uri $uri/"), "{out}");
+        assert!(!out.contains("location ~ \\.php$"), "{out}");
+        // … but the challenge stays local, or the certificate would expire.
+        assert!(
+            out.contains("location ^~ /.well-known/acme-challenge/ {"),
+            "{out}"
+        );
+        assert!(out.contains("deny all;"), "{out}");
+    }
+
+    #[test]
+    fn a_temporary_redirect_answers_302() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = static_spec().with_vhost(VhostOptions {
+            redirect: Some(panel_core::Redirect::parse("http://alt.example.com", false).unwrap()),
+            ..VhostOptions::default()
+        });
+        let out = installer_at(dir.path()).render(&spec).unwrap();
+        assert!(out.contains("return 302 http://alt.example.com;"), "{out}");
+    }
+
+    #[test]
+    fn hotlink_protection_shares_the_asset_location_with_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = static_spec().with_vhost(VhostOptions {
+            assets_cache: true,
+            hotlink: true,
+            ..VhostOptions::default()
+        });
+
+        let out = installer_at(dir.path()).render(&spec).unwrap();
+        assert!(
+            out.contains("valid_referers none blocked server_names;"),
+            "{out}"
+        );
+        assert!(out.contains("if ($invalid_referer) {"), "{out}");
+        assert!(out.contains("return 403;"), "{out}");
+        assert!(out.contains("expires 7d;"), "{out}");
+        // One location only: two regex locations for the same list would shadow
+        // each other.
+        assert_eq!(out.matches("location ~*").count(), 1, "{out}");
+        // The referer check comes before the cache header, inside the block.
+        let referer_at = out.find("valid_referers").unwrap();
+        let cache_at = out.find("expires 7d;").unwrap();
+        assert!(referer_at < cache_at, "{out}");
+    }
+
+    #[test]
+    fn hotlink_protection_alone_adds_no_cache_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = static_spec().with_vhost(VhostOptions {
+            hotlink: true,
+            ..VhostOptions::default()
+        });
+        let out = installer_at(dir.path()).render(&spec).unwrap();
+        assert!(out.contains("valid_referers"), "{out}");
+        assert!(!out.contains("expires 7d;"), "{out}");
+    }
+
+    #[test]
+    fn the_vhost_column_survives_a_serde_roundtrip() {
+        let vhost = VhostOptions {
+            websocket: false,
+            assets_cache: true,
+            max_body_mb: Some(512),
+            timeout_secs: Some(30),
+            ..VhostOptions::default()
+        };
+        let spec = static_spec().with_vhost(vhost.clone());
+        let json = serde_json::to_string(&spec).unwrap();
+        assert!(json.contains("\"vhost\""), "{json}");
+        let back: SiteSpec = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.vhost, vhost);
+
+        // A spec without the field keeps the historical behaviour (WebSocket on).
+        let mut value = serde_json::to_value(&spec).unwrap();
+        value.as_object_mut().unwrap().remove("vhost");
+        let without: SiteSpec = serde_json::from_value(value).unwrap();
+        assert_eq!(without.vhost, VhostOptions::default());
+        assert!(without.vhost.websocket);
+    }
+
+    #[test]
+    fn path_rules_render_before_the_catch_all() {
+        use panel_core::ProxyRoute;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = SiteSpec::new(
+            "App",
+            "app.example.com",
+            Vec::new(),
+            SiteKind::ReverseProxy {
+                upstream: Upstream::parse("127.0.0.1:3000").unwrap(),
+            },
+            RewritePreset::None,
+        )
+        .unwrap();
+        spec.routes = vec![
+            ProxyRoute::parse("/api/", "127.0.0.1:9000").unwrap(),
+            ProxyRoute::parse("/ws/", "127.0.0.1:9001").unwrap(),
+        ];
+
+        let out = installer_at(dir.path()).render(&spec).unwrap();
+        assert!(
+            out.contains("location /api/ {\n        proxy_pass http://127.0.0.1:9000;"),
+            "{out}"
+        );
+        assert!(
+            out.contains("location /ws/ {\n        proxy_pass http://127.0.0.1:9001;"),
+            "{out}"
+        );
+        // `proxy_pass` without a URI part keeps the request path.
+        assert!(!out.contains("proxy_pass http://127.0.0.1:9000/"), "{out}");
+        // Every rule sits in front of the catch-all, like the file reads.
+        let api = out.find("location /api/").unwrap();
+        let ws = out.find("location /ws/").unwrap();
+        let root = out.find("location / {").unwrap();
+        assert!(api < ws && ws < root, "{out}");
+        // A rule forwards WebSocket upgrades like the main target.
+        assert!(
+            out.matches("proxy_set_header Upgrade $http_upgrade;")
+                .count()
+                == 3
+        );
+    }
+
+    #[test]
+    fn a_proxy_without_path_rules_renders_one_catch_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = SiteSpec::new(
+            "App",
+            "app.example.com",
+            Vec::new(),
+            SiteKind::ReverseProxy {
+                upstream: Upstream::parse("127.0.0.1:3000").unwrap(),
+            },
+            RewritePreset::None,
+        )
+        .unwrap();
+
+        let out = installer_at(dir.path()).render(&spec).unwrap();
+        assert_eq!(out.matches("location /").count(), 1, "{out}");
+        assert!(!out.contains("path rule"), "{out}");
+    }
+
+    #[test]
+    fn a_path_rule_on_a_static_site_is_refused() {
+        use panel_core::ProxyRoute;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = static_spec();
+        spec.routes = vec![ProxyRoute::parse("/api/", "127.0.0.1:9000").unwrap()];
+
+        let err = installer_at(dir.path()).render(&spec).unwrap_err();
+        assert!(err.to_string().contains("reverse proxy"), "{err}");
+    }
+
+    #[test]
+    fn a_rate_limit_reaches_the_vhost_as_429() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = static_spec().with_vhost(VhostOptions {
+            rate_limit: Some(RateLimit {
+                rps: 5,
+                burst: 10,
+                conns: Some(8),
+            }),
+            ..VhostOptions::default()
+        });
+
+        let out = installer_at(dir.path()).render(&spec).unwrap();
+        assert!(
+            out.contains("limit_req zone=kodimans_demo_req burst=10 nodelay;"),
+            "{out}"
+        );
+        assert!(out.contains("limit_req_status 429;"), "{out}");
+        assert!(out.contains("limit_conn kodimans_demo_conn 8;"), "{out}");
+        assert!(out.contains("limit_conn_status 429;"), "{out}");
+        // The zone itself belongs to the http context and never to the vhost.
+        assert!(!out.contains("limit_req_zone"), "{out}");
+        assert!(!out.contains("limit_conn_zone"), "{out}");
+    }
+
+    #[test]
+    fn a_rate_limit_without_connections_leaves_limit_conn_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = static_spec().with_vhost(VhostOptions {
+            rate_limit: Some(RateLimit {
+                rps: 1,
+                burst: 0,
+                conns: None,
+            }),
+            ..VhostOptions::default()
+        });
+
+        let out = installer_at(dir.path()).render(&spec).unwrap();
+        assert!(
+            out.contains("limit_req zone=kodimans_demo_req burst=0 nodelay;"),
+            "{out}"
+        );
+        assert!(!out.contains("limit_conn "), "{out}");
+    }
+
+    #[test]
+    fn a_site_without_a_rate_limit_gets_no_limit_directives() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = installer_at(dir.path()).render(&static_spec()).unwrap();
+        assert!(!out.contains("limit_req"), "{out}");
+        assert!(!out.contains("limit_conn"), "{out}");
+    }
+
+    #[test]
+    fn protection_switches_reach_the_vhost() {
+        use panel_core::Protection;
+
+        let dir = tempfile::tempdir().unwrap();
+        let spec = static_spec().with_vhost(VhostOptions {
+            protection: Some(Protection {
+                methods: true,
+                guard_paths: true,
+                block_scanners: false,
+            }),
+            ..VhostOptions::default()
+        });
+
+        let out = installer_at(dir.path()).render(&spec).unwrap();
+        assert!(
+            out.contains("if ($request_method !~ ^(GET|HEAD|POST|OPTIONS)$) {"),
+            "{out}"
+        );
+        assert!(out.contains("return 405;"), "{out}");
+        // Configuration dumps and backup archives are refused before a file is
+        // looked up; the dotfile rule keeps covering `.env` and `.git`.
+        assert!(out.contains("wp-config\\.php"), "{out}");
+        assert!(out.contains("deny all;"), "{out}");
+        // No scanner map is referenced when the switch is off — a variable that
+        // is not defined would fail `nginx -t`.
+        assert!(!out.contains("kodimans_scanner_demo"), "{out}");
+    }
+
+    #[test]
+    fn a_site_without_protection_gets_no_protection_directives() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = installer_at(dir.path()).render(&static_spec()).unwrap();
+        assert!(!out.contains("Website-Schutz"), "{out}");
+        assert!(!out.contains("request_method"), "{out}");
+        assert!(!out.contains("kodimans_scanner"), "{out}");
+        assert!(!out.contains("wp-config"), "{out}");
+    }
+
+    #[test]
+    fn the_scanner_map_is_written_to_the_http_fragment() {
+        use panel_core::Protection;
+
+        let dir = tempfile::tempdir().unwrap();
+        let installer = installer_at(dir.path());
+        let layout = installer.layout().clone();
+        let spec = static_spec().with_vhost(VhostOptions {
+            protection: Some(Protection {
+                methods: false,
+                guard_paths: false,
+                block_scanners: true,
+            }),
+            ..VhostOptions::default()
+        });
+
+        installer.sync_limit_zones(&spec).unwrap();
+
+        let fragment = std::fs::read_to_string(layout.limit_fragment(&spec.slug)).unwrap();
+        assert!(
+            fragment.contains("map $http_user_agent $kodimans_scanner_demo {"),
+            "{fragment}"
+        );
+        // An empty `User-Agent` arrives as `-`, both spellings are refused.
+        assert!(fragment.contains("\"\" 1;"), "{fragment}");
+        assert!(fragment.contains("\"-\" 1;"), "{fragment}");
+        for needle in Protection::SCANNERS {
+            assert!(
+                fragment.contains(&format!("~*{needle} 1;")),
+                "{needle} missing in {fragment}"
+            );
+        }
+
+        let loaded = std::fs::read_to_string(layout.limit_zones_conf()).unwrap();
+        assert!(loaded.contains("kodimans_scanner_demo"), "{loaded}");
+
+        // Turning the switch off removes the fragment and with it the map.
+        let cleared = spec.clone().with_vhost(VhostOptions::default());
+        installer.sync_limit_zones(&cleared).unwrap();
+        assert!(!layout.limit_fragment(&spec.slug).exists());
+        let loaded = std::fs::read_to_string(layout.limit_zones_conf()).unwrap_or_default();
+        assert!(!loaded.contains("kodimans_scanner_demo"), "{loaded}");
+    }
+
+    fn limited(name: &str, domain: &str, rps: u32) -> SiteSpec {
+        let spec = SiteSpec::new(
+            name,
+            domain,
+            Vec::new(),
+            SiteKind::Static,
+            RewritePreset::None,
+        )
+        .unwrap();
+        spec.with_vhost(VhostOptions {
+            rate_limit: Some(RateLimit {
+                rps,
+                burst: 10,
+                conns: Some(5),
+            }),
+            ..VhostOptions::default()
+        })
+    }
+
+    #[test]
+    fn sync_limit_zones_writes_the_fragment_and_the_loaded_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = installer_at(dir.path());
+        let layout = installer.layout().clone();
+
+        let spec = limited("Demo", "example.com", 5);
+        let previous = installer.sync_limit_zones(&spec).unwrap();
+        assert_eq!(previous, None, "the file did not exist before");
+
+        let fragment = std::fs::read_to_string(layout.limit_fragment(&spec.slug)).unwrap();
+        assert!(
+            fragment.contains("zone=kodimans_demo_req:10m rate=5r/s;"),
+            "{fragment}"
+        );
+        assert!(
+            fragment.contains("zone=kodimans_demo_conn:10m;"),
+            "{fragment}"
+        );
+
+        let loaded = std::fs::read_to_string(layout.limit_zones_conf()).unwrap();
+        assert!(
+            loaded.contains("# managed by kodimans-server-panel"),
+            "{loaded}"
+        );
+        assert!(
+            loaded.contains("zone=kodimans_demo_req:10m rate=5r/s;"),
+            "{loaded}"
+        );
+    }
+
+    #[test]
+    fn sync_limit_zones_collects_every_site() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = installer_at(dir.path());
+        let layout = installer.layout().clone();
+
+        installer
+            .sync_limit_zones(&limited("Demo", "example.com", 5))
+            .unwrap();
+        installer
+            .sync_limit_zones(&limited("Shop", "shop.example", 20))
+            .unwrap();
+
+        let loaded = std::fs::read_to_string(layout.limit_zones_conf()).unwrap();
+        assert!(
+            loaded.contains("zone=kodimans_demo_req:10m rate=5r/s;"),
+            "{loaded}"
+        );
+        assert!(
+            loaded.contains("zone=kodimans_shop_req:10m rate=20r/s;"),
+            "{loaded}"
+        );
+    }
+
+    #[test]
+    fn switching_the_limit_off_removes_fragment_and_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = installer_at(dir.path());
+        let layout = installer.layout().clone();
+
+        let spec = limited("Demo", "example.com", 5);
+        installer.sync_limit_zones(&spec).unwrap();
+        assert!(layout.limit_zones_conf().is_file());
+
+        // The same site, now unlimited: both the fragment and the generated
+        // file go away, otherwise an orphaned zone would linger in `conf.d`.
+        let plain = static_spec();
+        installer.sync_limit_zones(&plain).unwrap();
+        assert!(!layout.limit_fragment(&plain.slug).exists());
+        assert!(!layout.limit_zones_conf().exists());
+
+        // One site keeps its limit when another is switched off.
+        installer
+            .sync_limit_zones(&limited("Shop", "shop.example", 7))
+            .unwrap();
+        installer.sync_limit_zones(&plain).unwrap();
+        let loaded = std::fs::read_to_string(layout.limit_zones_conf()).unwrap();
+        assert!(loaded.contains("kodimans_shop_req"), "{loaded}");
+        assert!(!loaded.contains("kodimans_demo_req"), "{loaded}");
+    }
+
+    #[test]
+    fn restore_limit_zones_puts_the_previous_file_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = installer_at(dir.path());
+        let layout = installer.layout().clone();
+
+        installer
+            .sync_limit_zones(&limited("Demo", "example.com", 5))
+            .unwrap();
+        let before = std::fs::read_to_string(layout.limit_zones_conf()).unwrap();
+
+        // A later change (another site) replaces the file; the saved copy is
+        // what a failed apply has to restore.
+        let saved = installer
+            .sync_limit_zones(&limited("Shop", "shop.example", 9))
+            .unwrap();
+        assert_eq!(saved.as_deref(), Some(before.as_str()));
+
+        installer.restore_limit_zones(saved).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(layout.limit_zones_conf()).unwrap(),
+            before
+        );
+
+        // With nothing before, the restore removes the file.
+        installer.restore_limit_zones(None).unwrap();
+        assert!(!layout.limit_zones_conf().exists());
+    }
+
+    #[test]
+    fn bootstrap_writes_the_conf_d_include_and_refreshes_an_old_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = installer_at(dir.path());
+        let layout = installer.layout().clone();
+
+        installer.bootstrap().unwrap();
+        let conf = std::fs::read_to_string(layout.nginx_conf()).unwrap();
+        assert!(
+            conf.contains(&format!(
+                "include \"{}/conf.d/*.conf\";",
+                layout.conf.display()
+            )),
+            "{conf}"
+        );
+
+        // A root config written before the include existed is updated in place.
+        let old = "# managed by kodimans-server-panel - generated file, do not edit\n\
+                   http { include \"conf/sites-enabled/*.conf\"; }\n";
+        std::fs::write(layout.nginx_conf(), old).unwrap();
+        installer.bootstrap().unwrap();
+        let conf = std::fs::read_to_string(layout.nginx_conf()).unwrap();
+        assert!(conf.contains("conf.d/*.conf"), "{conf}");
+
+        // A config that is not ours stays untouched.
+        std::fs::write(layout.nginx_conf(), "events {}\nhttp {}\n").unwrap();
+        installer.bootstrap().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(layout.nginx_conf()).unwrap(),
+            "events {}\nhttp {}\n"
+        );
     }
 }

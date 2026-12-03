@@ -12,7 +12,7 @@ use serde::Deserialize;
 use crate::db::unix_now;
 use crate::http::{html, internal_error, redirect};
 use crate::routes::sites::FlashQuery;
-use crate::routes::{audit, guard_admin};
+use crate::routes::{audit, guard_admin, security_admins};
 use crate::state::{self, DaemonError, SharedState};
 use crate::view::{self, DashboardExtra, Flash, Nav, Page};
 
@@ -48,10 +48,24 @@ pub async fn index(
         Ok(IpcResponse::Notify(report)) => Some(report),
         _ => None,
     };
+    // The counter card on the dashboard; the host checks behind it are cached
+    // in the daemon for a minute, so this does not run `openssl` per site.
+    let security = match state::call(
+        &state,
+        &Request::SecurityAudit {
+            admins: security_admins(&state).await,
+        },
+    )
+    .await
+    {
+        Ok(IpcResponse::Security(report)) => Some(report),
+        _ => None,
+    };
     let extra = DashboardExtra {
         stats: stats.as_ref(),
         warnings: dashboard_warnings(&state).await,
         notify: notify.as_ref(),
+        security: security.as_ref(),
         flash: flash(&query),
     };
 
