@@ -14,7 +14,8 @@ Bytes). **Erstmals ist das `.deb` am Release das CI-Artefakt des Tags** (Job `de
 package + smoke test`) und damit byte-identisch mit dem im APT-Pool liegenden;
 `shasum -a 256 -c SHA256SUMS` meldet von außen `OK`, der Tarball führt 261
 Einträge unter `kodimans-panel-0.3.4/`. Die veröffentlichte URL prüft seither
-`packaging/apt/verify-published.sh` (neu in 0.3.4, siehe Abschnitt 3b):
+`packaging/apt/verify-published.sh` (nach dem Tag entstanden, im Tag selbst also
+noch nicht enthalten; siehe Abschnitt 3b):
 `--version 0.3.4 --deb …` meldet `OK: published APT repository verified`, also
 Signatur gegen den ausgelieferten Schlüssel, Fingerprint der Startseite,
 `Packages(.gz)` gegen `InRelease`, Indexeintrag, Pool-Größe und SHA256 sowie
