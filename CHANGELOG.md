@@ -19,6 +19,15 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
   Pool-Datei, mit `--deb` zusätzlich der Byte-Vergleich. Es braucht kein `sudo`
   und kein `apt-get` und läuft damit auf der Release-Maschine selbst.
 
+### Geändert
+
+* **Zwei zurückgezogene Crates aus `Cargo.lock` ersetzt.** `cargo audit`
+  meldete `pin-project-lite 0.2.18` (über `axum` und `sqlx`) und
+  `sha2 0.11.2` (über `sqlx`) als yanked — von crates.io zurückgezogen, aber
+  weiterhin installierbar. Beides sind Patch-Releases ohne API-Änderung
+  (`0.2.19`, `0.11.3`); betroffen ist nur das Lockfile, `Cargo.toml` und
+  Quelltext bleiben unverändert.
+
 ## [0.3.4] - 3.12.2026
 
 ### Behoben

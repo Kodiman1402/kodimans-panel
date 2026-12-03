@@ -13,6 +13,11 @@
 # test artifacts
 *.snap.new
 
+# Python bytecode — `packaging/bin/kodimans-ddns` is Python; a lint or a
+# syntax check (`python3 -m py_compile`) drops a __pycache__ next to it.
+__pycache__/
+*.pyc
+
 # local secrets — never commit these
 # panel.toml holds acme_email, db paths and the IPC group; README suggests
 # creating it in the repo root for the sandbox, so keep it out of git.
