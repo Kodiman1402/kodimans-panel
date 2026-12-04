@@ -148,7 +148,7 @@ install -m 0644 packaging/etc/fail2ban/filter.d/kodimans-panel-login.conf \
   "$stage/usr/share/doc/$pkg/examples/fail2ban/"
 install -m 0644 packaging/etc/fail2ban/jail.d/kodimans-panel-login.local \
   "$stage/usr/share/doc/$pkg/examples/fail2ban/"
-for doc in CHANGELOG.md docs/INSTALL-UBUNTU.md docs/ARCHITECTURE.md \
+for doc in CHANGELOG.md docs/OFFEN.md docs/INSTALL-UBUNTU.md docs/ARCHITECTURE.md \
   docs/SECURITY.md LICENSE-MIT LICENSE-APACHE; do
   [ -f "$doc" ] && install -m 0644 "$doc" "$stage/usr/share/doc/$pkg/$(basename "$doc")"
 done

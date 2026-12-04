@@ -112,6 +112,12 @@ async fn render(
         Ok(IpcResponse::Database(report)) => Some(report),
         _ => None,
     };
+    // Dasselbe in Grün für die zweite Engine: ein Fehler hier darf die
+    // MariaDB-Seite nicht mitnehmen, also wird er zu `None` („unbekannt").
+    let postgres = match state::call(state, &Request::PostgresStatus).await {
+        Ok(IpcResponse::Postgres(report)) => Some(report),
+        _ => None,
+    };
 
     let csrf = session.csrf(state);
     let page = page_for(state, session, &csrf, "Datenbanken", Nav::Databases);
@@ -121,6 +127,7 @@ async fn render(
             &page,
             &csrf,
             report.as_ref(),
+            postgres.as_ref(),
             &databases,
             &sites,
             flash.as_ref(),

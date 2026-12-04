@@ -55,6 +55,41 @@ pub struct FirewallToggleForm {
     pub target: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct FirewallIcmpForm {
+    pub csrf: String,
+    /// `on` or `off` — die Beschriftung des Knopfes, nicht ein Zustand.
+    pub target: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FirewallForwardAddForm {
+    pub csrf: String,
+    #[serde(default)]
+    pub proto: String,
+    /// Kept as text: `abc` und `70000` verdienen einen Satz, kein 400.
+    #[serde(default)]
+    pub port: String,
+    #[serde(default)]
+    pub to: String,
+    #[serde(default)]
+    pub to_port: String,
+    /// Leer heißt „egal welche Schnittstelle“.
+    #[serde(default)]
+    pub iface: String,
+    /// Die Checkbox schickt nur etwas, wenn sie gesetzt ist.
+    #[serde(default)]
+    pub masquerade: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FirewallForwardRemoveForm {
+    pub csrf: String,
+    pub proto: String,
+    pub port: u16,
+    pub to_port: u16,
+}
+
 /// Redirect feedback. Only fixed strings are rendered, never query input.
 fn flash(query: &FlashQuery) -> Option<Flash<'static>> {
     match query.ok.as_deref() {
@@ -73,6 +108,22 @@ fn flash(query: &FlashQuery) -> Option<Flash<'static>> {
         Some("disabled") => Some(Flash {
             ok: true,
             text: "Firewall deaktiviert.",
+        }),
+        Some("ping-on") => Some(Flash {
+            ok: true,
+            text: "Der Server antwortet wieder auf Ping.",
+        }),
+        Some("ping-off") => Some(Flash {
+            ok: true,
+            text: "Der Server verwirft jetzt Ping-Anfragen.",
+        }),
+        Some("forward-added") => Some(Flash {
+            ok: true,
+            text: "Weiterleitung gespeichert.",
+        }),
+        Some("forward-removed") => Some(Flash {
+            ok: true,
+            text: "Weiterleitung entfernt.",
         }),
         _ => None,
     }
@@ -98,7 +149,7 @@ pub async fn page(
                 &page,
                 session.is_admin(),
                 &report,
-                &FirewallDraft::default(),
+                &FirewallDraft::new(),
                 flash(&query).as_ref(),
                 None,
             ),
@@ -238,6 +289,7 @@ pub async fn add(
         port: form.port.clone(),
         proto: form.proto.clone(),
         from: form.from.clone(),
+        ..FirewallDraft::new()
     };
 
     let port = match parse_port(&form.port) {
@@ -294,9 +346,7 @@ pub async fn remove(
 
     let port = match parse_port(&form.port) {
         Ok(port) => port,
-        Err(message) => {
-            return rejected(&state, &session, &FirewallDraft::default(), &message).await
-        }
+        Err(message) => return rejected(&state, &session, &FirewallDraft::new(), &message).await,
     };
 
     let from = Some(form.from.trim().to_string()).filter(|value| !value.is_empty());
@@ -319,7 +369,7 @@ pub async fn remove(
             audit_detail: &detail,
             ok: "removed",
         },
-        &FirewallDraft::default(),
+        &FirewallDraft::new(),
     )
     .await
 }
@@ -346,7 +396,7 @@ pub async fn toggle(
             return rejected(
                 &state,
                 &session,
-                &FirewallDraft::default(),
+                &FirewallDraft::new(),
                 "Unbekannte Aktion — bitte die Seite neu laden.",
             )
             .await
@@ -364,7 +414,178 @@ pub async fn toggle(
             audit_detail: detail,
             ok,
         },
-        &FirewallDraft::default(),
+        &FirewallDraft::new(),
+    )
+    .await
+}
+
+/// Ping von außen an- oder abschalten.
+///
+/// Der Knopf sendet `target=on|off`; ein unbekannter Wert wird abgelehnt, damit
+/// eine veraltete Seite nicht das Gegenteil ihres Textes tut.
+pub async fn icmp(
+    State(state): State<SharedState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Form(form): Form<FirewallIcmpForm>,
+) -> Response {
+    let (session, ip) = match guard_admin(&state, &headers, peer.as_ref(), &form.csrf).await {
+        Ok(guard) => (guard.session, guard.ip),
+        Err(response) => return *response,
+    };
+
+    let echo_request = match form.target.as_str() {
+        "on" => true,
+        "off" => false,
+        _ => {
+            return rejected(
+                &state,
+                &session,
+                &FirewallDraft::new(),
+                "Unbekannte Aktion — bitte die Seite neu laden.",
+            )
+            .await
+        }
+    };
+    let (detail, ok) = if echo_request {
+        ("Ping erlaubt", "ping-on")
+    } else {
+        ("Ping verworfen", "ping-off")
+    };
+
+    apply(
+        &state,
+        &session,
+        &ip,
+        Change {
+            request: Request::FirewallIcmp { echo_request },
+            audit_action: "firewall_icmp",
+            audit_detail: detail,
+            ok,
+        },
+        &FirewallDraft::new(),
+    )
+    .await
+}
+
+/// Der Formular-Port als Zahl, oder der Satz, den der Operator lesen soll.
+fn required_port(raw: &str, label: &str) -> Result<u16, String> {
+    match parse_port(raw)? {
+        Some(port) => Ok(port),
+        None => Err(format!(
+            "Bitte einen {label} angeben — erlaubt sind 1 bis 65535."
+        )),
+    }
+}
+
+/// Eine Port-Weiterleitung speichern.
+pub async fn forward_add(
+    State(state): State<SharedState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Form(form): Form<FirewallForwardAddForm>,
+) -> Response {
+    let (session, ip) = match guard_admin(&state, &headers, peer.as_ref(), &form.csrf).await {
+        Ok(guard) => (guard.session, guard.ip),
+        Err(response) => return *response,
+    };
+
+    let draft = FirewallDraft {
+        forward_port: form.port.clone(),
+        forward_proto: form.proto.clone(),
+        forward_to: form.to.clone(),
+        forward_to_port: form.to_port.clone(),
+        forward_iface: form.iface.clone(),
+        forward_masquerade: form.masquerade.is_some(),
+        ..FirewallDraft::default()
+    };
+
+    let port = match required_port(&form.port, "öffentlichen Port") {
+        Ok(port) => port,
+        Err(message) => return rejected(&state, &session, &draft, &message).await,
+    };
+    let to_port = match required_port(&form.to_port, "Ziel-Port") {
+        Ok(port) => port,
+        Err(message) => return rejected(&state, &session, &draft, &message).await,
+    };
+
+    if form.to.trim().is_empty() {
+        return rejected(
+            &state,
+            &session,
+            &draft,
+            "Bitte eine Ziel-Adresse angeben — Beispiele: 10.0.0.5 oder 192.168.1.20.",
+        )
+        .await;
+    }
+
+    let iface = Some(form.iface.trim().to_string()).filter(|value| !value.is_empty());
+    let detail = format!(
+        "{}/{} → {}:{}",
+        port,
+        form.proto.trim(),
+        form.to.trim(),
+        to_port
+    );
+
+    let request = Request::FirewallForwardAdd {
+        proto: form.proto.trim().to_string(),
+        port,
+        to: form.to.trim().to_string(),
+        to_port,
+        masquerade: form.masquerade.is_some(),
+        iface,
+    };
+
+    apply(
+        &state,
+        &session,
+        &ip,
+        Change {
+            request,
+            audit_action: "firewall_forward_add",
+            audit_detail: &detail,
+            ok: "forward-added",
+        },
+        &draft,
+    )
+    .await
+}
+
+/// Eine Port-Weiterleitung entfernen.
+pub async fn forward_remove(
+    State(state): State<SharedState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Form(form): Form<FirewallForwardRemoveForm>,
+) -> Response {
+    let (session, ip) = match guard_admin(&state, &headers, peer.as_ref(), &form.csrf).await {
+        Ok(guard) => (guard.session, guard.ip),
+        Err(response) => return *response,
+    };
+
+    let detail = format!(
+        "{}/{} → Port {}",
+        form.port,
+        form.proto.trim(),
+        form.to_port
+    );
+
+    apply(
+        &state,
+        &session,
+        &ip,
+        Change {
+            request: Request::FirewallForwardRemove {
+                proto: form.proto.trim().to_string(),
+                port: form.port,
+                to_port: form.to_port,
+            },
+            audit_action: "firewall_forward_remove",
+            audit_detail: &detail,
+            ok: "forward-removed",
+        },
+        &FirewallDraft::new(),
     )
     .await
 }

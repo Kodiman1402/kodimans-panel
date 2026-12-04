@@ -9,8 +9,10 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use panel_core::Slug;
-use panel_ipc::{CertState, CertificateListReport, CertificateReport, Response, RpcError};
-use panel_system::{certs, Layout, EXPIRY_WARNING_SECS};
+use panel_ipc::{
+    CertState, CertificateListReport, CertificateReport, DnsTxtRecord, Response, RpcError,
+};
+use panel_system::{certs, AcmeIssuer, Layout, EXPIRY_WARNING_SECS};
 
 /// File nginx serves as the certificate chain.
 const CHAIN_FILE: &str = "fullchain.pem";
@@ -24,13 +26,18 @@ const OPENSSL: &str = "openssl";
 /// The slug is re-parsed even though the web layer validated it: the daemon
 /// builds a path from it, and a path is exactly what must not be built from
 /// unvalidated input.
-pub fn status(layout: &Layout, raw_slug: &str) -> Response {
+///
+/// `acme` is the issuer as configured right now. It adds two facts the files
+/// cannot tell: whether the pair was obtained over dns-01 (so nobody will renew
+/// it in the background) and whether a dns-01 order is still waiting for its
+/// TXT records.
+pub fn status(layout: &Layout, acme: Option<&AcmeIssuer>, raw_slug: &str) -> Response {
     let slug = match Slug::parse(raw_slug) {
         Ok(slug) => slug,
         Err(err) => return Response::Error(RpcError::from_validation(&err)),
     };
 
-    Response::Certificate(report(layout, &slug, now()))
+    Response::Certificate(report(layout, acme, &slug, now()))
 }
 
 /// Inspect every certificate below `<ssl>`, the most urgent first.
@@ -39,7 +46,7 @@ pub fn status(layout: &Layout, raw_slug: &str) -> Response {
 /// anything else is not a site certificate nginx could serve. A handful of
 /// SANs per site keeps the frame far below `MAX_FRAME_LEN` even for hundreds
 /// of sites, so unlike the log report there is nothing to truncate here.
-pub fn list(layout: &Layout) -> Response {
+pub fn list(layout: &Layout, acme: Option<&AcmeIssuer>) -> Response {
     let now = now();
     let mut reports = Vec::new();
 
@@ -56,7 +63,7 @@ pub fn list(layout: &Layout) -> Response {
             if !has_chain(&layout.cert_dir(&slug)) {
                 continue;
             }
-            reports.push(report(layout, &slug, now));
+            reports.push(report(layout, acme, &slug, now));
         }
     }
 
@@ -72,13 +79,80 @@ fn has_chain(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir.join(CHAIN_FILE)).is_ok()
 }
 
+/// Install an uploaded chain/key pair for one site.
+///
+/// The verification happens in [`certs::import_pair`]: staging directory, PEM
+/// check, `openssl` parse, key/certificate match, expiry. Nothing is replaced
+/// until all of that passed, so a rejected upload leaves the site serving the
+/// pair it had. The answer is the same report the status page renders, so the
+/// caller does not need a second round trip to show the new facts.
+pub fn import(
+    layout: &Layout,
+    acme: Option<&AcmeIssuer>,
+    bin: &Path,
+    raw_slug: &str,
+    fullchain: &str,
+    privkey: &str,
+) -> Response {
+    let slug = match Slug::parse(raw_slug) {
+        Ok(slug) => slug,
+        Err(err) => return Response::Error(RpcError::from_validation(&err)),
+    };
+
+    match certs::import_pair(&layout.cert_dir(&slug), fullchain, privkey, bin, now()) {
+        Ok((_paths, facts)) => {
+            tracing::info!(
+                slug = slug.as_str(),
+                subject = ?facts.subject,
+                not_after = ?facts.not_after,
+                "certificate pair imported"
+            );
+            // An uploaded pair is not an ACME order. `acme.json` next to the
+            // chain is exactly what `pending_renewals` looks for, so leaving it
+            // behind would let a later renewal pass replace the purchased pair
+            // with a Let's Encrypt one — weeks later, silently. The pair is
+            // already installed at this point, so a failure to remove the file
+            // is reported, never turned into a rejection.
+            drop_acme_state(&layout.cert_dir(&slug));
+            // An imported pair replaces any open dns-01 order: its records
+            // belong to a certificate nobody wants any more.
+            if let Some(acme) = acme {
+                acme.discard_dns_order(&layout.cert_dir(&slug));
+            }
+            Response::Certificate(report(layout, acme, &slug, now()))
+        }
+        Err(err) => Response::Error(RpcError::new("certificate_import", err.to_string())),
+    }
+}
+
+/// Delete `<dir>/acme.json` once a pair was imported over it.
+///
+/// A missing file is the normal case (a site that never had an ACME order);
+/// anything else is logged as an error, because the next renewal pass would
+/// otherwise overwrite the pair the operator just uploaded.
+fn drop_acme_state(dir: &Path) {
+    let meta = dir.join(ACME_META);
+    match std::fs::remove_file(&meta) {
+        Ok(()) => tracing::info!(
+            path = %meta.display(),
+            "dropped ACME state, an imported pair is not renewed"
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => tracing::error!(
+            path = %meta.display(),
+            error = %err,
+            "cannot drop ACME state; the next renewal would replace the imported pair"
+        ),
+    }
+}
+
 /// Collect the facts of one certificate directory.
 ///
 /// Every failure mode becomes a state, not an error: the list must not break
 /// because one site's certificate is missing, and an operator needs to see
 /// *that* it is missing. `now` is a parameter so tests can age a certificate
 /// without waiting 90 days.
-fn report(layout: &Layout, slug: &Slug, now: i64) -> CertificateReport {
+fn report(layout: &Layout, acme: Option<&AcmeIssuer>, slug: &Slug, now: i64) -> CertificateReport {
     let dir = layout.cert_dir(slug);
     let fullchain = dir.join(CHAIN_FILE);
 
@@ -96,6 +170,23 @@ fn report(layout: &Layout, slug: &Slug, now: i64) -> CertificateReport {
         self_signed: false,
         managed: dir.join(ACME_META).is_file(),
         error: None,
+        // Only a dns-01 pair is left alone by the renewer; `acme.json` says so,
+        // and the issuer is the only place that reads it.
+        dns01: acme
+            .and_then(|acme| acme.challenge_of(&dir))
+            .is_some_and(|kind| kind.needs_human()),
+        pending_dns: acme
+            .and_then(|acme| acme.pending_dns(&dir))
+            .map(|records| {
+                records
+                    .into_iter()
+                    .map(|record| DnsTxtRecord {
+                        name: record.name,
+                        value: record.value,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
 
     match std::fs::symlink_metadata(&fullchain) {
@@ -194,7 +285,7 @@ fn now() -> i64 {
 mod tests {
     use super::*;
     use panel_core::Domain;
-    use panel_system::{CertIssuer, OpenSslCertIssuer, ProfileKind};
+    use panel_system::{AcmeConfig, CertIssuer, OpenSslCertIssuer, ProfileKind};
 
     fn layout() -> (tempfile::TempDir, Layout) {
         let dir = tempfile::tempdir().unwrap();
@@ -205,6 +296,69 @@ mod tests {
 
     fn slug(raw: &str) -> Slug {
         Slug::parse(raw).unwrap()
+    }
+
+    fn acme() -> AcmeIssuer {
+        AcmeIssuer::new(AcmeConfig::production("ops@example.com"))
+    }
+
+    /// The two dns-01 facts come from `acme.json` and `acme-pending.json`, not
+    /// from the chain — the chain cannot say how it was validated.
+    #[test]
+    fn a_dns_01_order_is_visible_in_the_report() {
+        let (_dir, layout) = layout();
+        let cert_dir = layout.cert_dir(&slug("demo"));
+        std::fs::create_dir_all(&cert_dir).unwrap();
+        let acme = acme();
+
+        // A site that never ordered anything makes no claim.
+        let Response::Certificate(report) = status(&layout, Some(&acme), "demo") else {
+            panic!("expected a certificate report");
+        };
+        assert!(!report.dns01);
+        assert!(report.pending_dns.is_empty());
+
+        // An http-01 pair stays automatic.
+        std::fs::write(
+            cert_dir.join(ACME_META),
+            r#"{"domains":["example.com"],"directory":"https://acme-v02.api.letsencrypt.org/directory","challenge":"http-01"}"#,
+        )
+        .unwrap();
+
+        // Now a dns-01 order with its open records on top.
+        std::fs::write(
+            cert_dir.join(ACME_META),
+            r#"{"domains":["*.example.com"],"directory":"https://acme-v02.api.letsencrypt.org/directory","challenge":"dns-01"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cert_dir.join("acme-pending.json"),
+            r#"{"order":"https://acme.example/order/1","domains":["*.example.com"],"records":[{"name":"_acme-challenge.example.com","value":"abc-_123"}]}"#,
+        )
+        .unwrap();
+
+        let Response::Certificate(report) = status(&layout, Some(&acme), "demo") else {
+            panic!("expected a certificate report");
+        };
+        assert!(
+            report.dns01,
+            "a dns-01 pair is never renewed in the background"
+        );
+        assert_eq!(
+            report.pending_dns,
+            vec![DnsTxtRecord {
+                name: "_acme-challenge.example.com".to_string(),
+                value: "abc-_123".to_string(),
+            }]
+        );
+
+        // ACME switched off: the files are still there, but the daemon has no
+        // issuer to read them with, so it reports nothing it cannot prove.
+        let Response::Certificate(report) = status(&layout, None, "demo") else {
+            panic!("expected a certificate report");
+        };
+        assert!(!report.dns01);
+        assert!(report.pending_dns.is_empty());
     }
 
     /// Issue a real 90-day pair below `<ssl>/<slug>`; `false` without openssl.
@@ -224,11 +378,128 @@ mod tests {
         true
     }
 
+    /// Read a real pair out of `layout` and import it for another site.
+    #[test]
+    fn an_imported_pair_is_reported_as_valid() {
+        let (_dir, layout) = layout();
+        if !self_signed(&layout, "source") {
+            return;
+        }
+        let source = layout.cert_dir(&slug("source"));
+        let chain = std::fs::read_to_string(source.join("fullchain.pem")).unwrap();
+        let key = std::fs::read_to_string(source.join("privkey.pem")).unwrap();
+
+        let response = import(&layout, None, Path::new("openssl"), "demo", &chain, &key);
+        let Response::Certificate(report) = response else {
+            panic!("expected a certificate report, got {response:?}");
+        };
+        assert_eq!(report.slug, "demo");
+        assert_eq!(report.state, CertState::Valid);
+        assert_eq!(report.subject.as_deref(), Some("CN=example.com"));
+        assert!(!report.managed, "an imported pair is not renewed by paneld");
+        assert!(layout
+            .cert_dir(&slug("demo"))
+            .join("fullchain.pem")
+            .is_file());
+    }
+
+    #[test]
+    fn an_import_with_a_foreign_key_is_refused_and_writes_nothing() {
+        let (_dir, layout) = layout();
+        if !self_signed(&layout, "source") {
+            return;
+        }
+        let source = layout.cert_dir(&slug("source"));
+        let chain = std::fs::read_to_string(source.join("fullchain.pem")).unwrap();
+        // A second pair whose key does not match the first chain.
+        if !self_signed(&layout, "other") {
+            return;
+        }
+        let other_key =
+            std::fs::read_to_string(layout.cert_dir(&slug("other")).join("privkey.pem")).unwrap();
+
+        // The site was ACME-managed: the metadata must survive a refusal.
+        let dir = layout.cert_dir(&slug("demo"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(ACME_META), "{}").unwrap();
+
+        let response = import(
+            &layout,
+            None,
+            Path::new("openssl"),
+            "demo",
+            &chain,
+            &other_key,
+        );
+        let Response::Error(error) = response else {
+            panic!("expected an error, got {response:?}");
+        };
+        assert_eq!(error.code, "certificate_import");
+        assert!(error.message.contains("does not belong"));
+        assert!(
+            !layout
+                .cert_dir(&slug("demo"))
+                .join("fullchain.pem")
+                .exists(),
+            "a refused import must not leave a pair behind"
+        );
+        assert!(
+            dir.join(ACME_META).is_file(),
+            "a refused import must not drop the ACME state"
+        );
+    }
+
+    /// `acme.json` is what `pending_renewals` scans for, so an imported pair
+    /// has to take it out of that loop — otherwise a later renewal pass would
+    /// replace the purchased chain with a Let's Encrypt one.
+    #[test]
+    fn an_import_drops_the_acme_state_of_the_site() {
+        let (_dir, layout) = layout();
+        if !self_signed(&layout, "source") {
+            return;
+        }
+        let source = layout.cert_dir(&slug("source"));
+        let chain = std::fs::read_to_string(source.join("fullchain.pem")).unwrap();
+        let key = std::fs::read_to_string(source.join("privkey.pem")).unwrap();
+
+        let dir = layout.cert_dir(&slug("demo"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(ACME_META), "{\"domains\":[\"example.com\"]}").unwrap();
+
+        let Response::Certificate(report) =
+            import(&layout, None, Path::new("openssl"), "demo", &chain, &key)
+        else {
+            panic!("expected a certificate report");
+        };
+        assert!(!report.managed, "an imported pair is not renewed by paneld");
+        assert!(
+            !dir.join(ACME_META).exists(),
+            "acme.json must be gone after an import"
+        );
+    }
+
+    #[test]
+    fn an_import_with_an_invalid_slug_is_rejected_before_any_path_is_built() {
+        let (_dir, layout) = layout();
+        let response = import(
+            &layout,
+            None,
+            Path::new("openssl"),
+            "../etc",
+            "-----BEGIN CERTIFICATE-----",
+            "-----BEGIN PRIVATE KEY-----",
+        );
+        let Response::Error(error) = response else {
+            panic!("expected a validation error, got {response:?}");
+        };
+        assert_ne!(error.code, "certificate_import");
+    }
+
     #[test]
     fn a_site_without_a_certificate_is_missing_not_an_error() {
         let (_dir, layout) = layout();
 
-        let Response::Certificate(report) = status(&layout, "demo") else {
+        let Response::Certificate(report) = status(&layout, None, "demo") else {
             panic!("expected a certificate report");
         };
 
@@ -248,7 +519,7 @@ mod tests {
             return;
         }
 
-        let Response::Certificate(report) = status(&layout, "demo") else {
+        let Response::Certificate(report) = status(&layout, None, "demo") else {
             panic!("expected a certificate report");
         };
 
@@ -271,7 +542,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(ACME_META), "{}").unwrap();
 
-        let Response::Certificate(report) = status(&layout, "demo") else {
+        let Response::Certificate(report) = status(&layout, None, "demo") else {
             panic!("expected a certificate report");
         };
 
@@ -284,7 +555,7 @@ mod tests {
     fn an_invalid_slug_is_rejected_before_building_a_path() {
         let (_dir, layout) = layout();
 
-        let Response::Error(error) = status(&layout, "../etc/passwd") else {
+        let Response::Error(error) = status(&layout, None, "../etc/passwd") else {
             panic!("expected a validation error");
         };
         assert_eq!(error.code, "validation", "{error:?}");
@@ -308,7 +579,7 @@ mod tests {
         std::fs::write(&outside, "irrelevant").unwrap();
         std::os::unix::fs::symlink(&outside, link_dir.join("privkey.pem")).unwrap();
 
-        let Response::Certificate(report) = status(&layout, "demo") else {
+        let Response::Certificate(report) = status(&layout, None, "demo") else {
             panic!("expected a certificate report");
         };
 
@@ -327,7 +598,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(CHAIN_FILE), "not a certificate").unwrap();
 
-        let Response::Certificate(report) = status(&layout, "demo") else {
+        let Response::Certificate(report) = status(&layout, None, "demo") else {
             panic!("expected a certificate report");
         };
 
@@ -345,31 +616,31 @@ mod tests {
         if !self_signed(&layout, "demo") {
             return;
         }
-        let certificate = report(&layout, &slug("demo"), 0);
+        let certificate = report(&layout, None, &slug("demo"), 0);
         let not_after = certificate.not_after.expect("notAfter");
         let day = 86_400;
 
         // 31 days left: still healthy.
-        let valid = report(&layout, &slug("demo"), not_after - 31 * day);
+        let valid = report(&layout, None, &slug("demo"), not_after - 31 * day);
         assert_eq!(valid.state, CertState::Valid);
         assert_eq!(valid.days_left, Some(31));
 
         // Exactly 30 days left is the boundary the renewer keeps.
-        let boundary = report(&layout, &slug("demo"), not_after - 30 * day);
+        let boundary = report(&layout, None, &slug("demo"), not_after - 30 * day);
         assert_eq!(boundary.state, CertState::Valid);
         assert_eq!(boundary.days_left, Some(30));
 
         // 29 days left: due, the renewer would order a new certificate.
-        let expiring = report(&layout, &slug("demo"), not_after - 29 * day);
+        let expiring = report(&layout, None, &slug("demo"), not_after - 29 * day);
         assert_eq!(expiring.state, CertState::Expiring);
         assert_eq!(expiring.days_left, Some(29));
 
         // One second past notAfter is expired, not "0 days left".
-        let expired = report(&layout, &slug("demo"), not_after + 1);
+        let expired = report(&layout, None, &slug("demo"), not_after + 1);
         assert_eq!(expired.state, CertState::Expired);
         assert_eq!(expired.days_left, Some(-1));
 
-        let long_gone = report(&layout, &slug("demo"), not_after + 10 * day);
+        let long_gone = report(&layout, None, &slug("demo"), not_after + 10 * day);
         assert_eq!(long_gone.state, CertState::Expired);
         assert_eq!(long_gone.days_left, Some(-10));
     }
@@ -389,7 +660,7 @@ mod tests {
         std::fs::write(bad.join(CHAIN_FILE), "irrelevant").unwrap();
         std::fs::write(layout.ssl.join("acme-account.json"), "{}").unwrap();
 
-        let Response::Certificates(list) = self::list(&layout) else {
+        let Response::Certificates(list) = self::list(&layout, None) else {
             panic!("expected a certificate list");
         };
 
@@ -403,7 +674,7 @@ mod tests {
         let (_dir, layout) = layout();
         std::fs::remove_dir_all(&layout.ssl).unwrap();
 
-        let Response::Certificates(list) = self::list(&layout) else {
+        let Response::Certificates(list) = self::list(&layout, None) else {
             panic!("expected a certificate list");
         };
         assert!(list.certs.is_empty());
@@ -425,6 +696,8 @@ mod tests {
             self_signed: false,
             managed: false,
             error: None,
+            dns01: false,
+            pending_dns: Vec::new(),
         };
 
         let mut reports = vec![

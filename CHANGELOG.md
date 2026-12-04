@@ -8,6 +8,228 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 
 ### Hinzugefügt
 
+* **Wildcard-Zertifikate über DNS (ACME dns-01), ohne Provider-Zugang.** Eine
+  Zertifizierungsstelle kann `*.example.com` nicht über HTTP prüfen — sie
+  verlangt einen TXT-Record. Das Panel zeigt ihn an, der Mensch trägt ihn ein:
+  `AcmeIssuer::start_dns_order` legt den Auftrag an, sammelt die
+  `_acme-challenge.…`-Records (`base64url(SHA-256(keyAuthorization))` über
+  `instant_acme::KeyAuthorization::dns_value`) und schreibt Auftrags-URL,
+  Domains und Werte nach `<ssl>/<slug>/acme-pending.json`; der CA wird
+  **nichts** bestätigt, weil eine fehlgeschlagene Prüfung ein rate-limitiertes
+  Kontingent kostet. `AcmeIssuer::finish_dns_order` setzt den Auftrag über
+  `Account::order(url)` fort, rechnet die Werte neu und vergleicht sie mit den
+  gezeigten (bei Abweichung Abbruch statt falscher Zone), bestätigt, pollt,
+  finalisiert und schreibt das Paar. IPC: `Request::AcmeDnsStart { slug,
+  domains }` → `Response::AcmeDnsChallenge { slug, records }` und
+  `Request::AcmeDnsFinish { slug }`; `CertificateReport` trägt `dns01` und
+  `pending_dns`, damit ein Neuladen der Seite die Records nicht verliert.
+  Oberfläche: das Site-Formular nimmt `*.example.com` an, der Daemon lehnt ein
+  `SiteApply` für eine Wildcard-Site ohne Paar mit dem Code `acme_dns01` ab
+  (kein TLS-Vhost auf Dateien, die es nicht gibt), `panel-web` legt die Zeile
+  als `pending` an und startet den Auftrag; `/sites/{slug}/certificate` zeigt
+  die Records mit „Prüfen und ausstellen“ (`POST …/certificate/dns-finish`)
+  und im leeren Zustand „Auftrag starten“ (`POST …/certificate/dns-start`).
+  **Ehrliche Grenze:** ein dns-01-Paar erneuert `paneld` **nicht** automatisch
+  — es kann den Record nicht veröffentlichen. `acme.json` merkt sich deshalb
+  `"challenge": "dns-01"` (alte Dateien ohne das Feld gelten als http-01, ihre
+  Paare werden weiter erneuert), `pending_renewals` meldet solche Sites als
+  `Renewal { needs_human: true }`, die Erneuerungsschleife überspringt sie und
+  legt eine Warnung mit „bitte im Panel neu ausstellen“ ab; die Seite
+  verspricht keine Hintergrund-Erneuerung mehr. Core: `Domain` akzeptiert
+  genau ein führendes `*.`-Label (`*.com`, `foo.*.com`, `*` bleiben Fehler),
+  `Domain::is_wildcard`/`wildcard_parent`, `is_within` kennt jetzt die
+  Wildcard-Ebene. Tests: Parsing und `is_within` (`panel-core`), Auftrag,
+  Record-Namen, Pending-Datei, Vergleichsabbruch, `challenge`-Schreibweise im
+  JSON und die dns-01-Überspringung der Erneuerung (`panel-system`), Serde und
+  abwärtskompatibler Bericht (`panel-ipc`), die Fälle im Bericht
+  (`paneld`), Start/Finish/Fehler/Rolle/CSRF und die Seite (`panel-web`), ein
+  `server_name *.example.com` gegen echtes nginx (Unit + Sandbox).
+  Ein Provider-API-Teil (Cloudflare & Co., automatische Erneuerung für
+  Wildcards) bleibt offen — er braucht Zugangsdaten je Zone.
+
+* **Kontaktadresse eines bestehenden ACME-Kontos ändern.** `/settings` hat unter
+  dem Formular einen eigenen Knopf **Konto aktualisieren**: er schickt
+  `mailto:<acme_email>` als RFC-8555-`POST` (§7.3.2) an die Konto-URL des
+  gespeicherten Kontos (`AcmeIssuer::update_account`, `Request::AcmeAccountUpdate`,
+  `Response::AcmeAccountUpdated { registered, contacts, directory }`). Bewusst
+  getrennt vom Speichern: ein Speichern darf nicht an der Erreichbarkeit der CA
+  hängen, und der Aufruf ist wiederholbar. Vor dem `POST` vergleicht der Daemon
+  das `directory` aus `<ssl>/acme-account.json` mit `acme_directory`; weicht es
+  ab (Konto bei staging, Produktion eingestellt), wird abgelehnt statt beim
+  falschen Endpunkt geändert — der Fehlertext nennt beide URLs und die Datei,
+  die weg muss. `registered = false` heißt „noch kein Konto“: die Adresse
+  wirkt mit der ersten Ausstellung, die Seite sagt das statt eines Fehlers. Der
+  Vorgang landet als `acme_account_update` im Audit-Log (Ziel: die
+  Directory-URL, Detail: die Adresse). Tests: `update_account` ohne Datei und
+  mit fremdem Directory (`panel-system`), der Serde-Rundlauf (`panel-ipc`),
+  Erfolg, Ablehnung, „kein Konto“, Rolle und CSRF in `panel-web`.
+
+* **Sandbox-Test für importierte Paare.** `an_imported_pair_is_served_by_nginx`
+  (`crates/panel-system/tests/nginx_sandbox.rs`) fährt den Importweg gegen ein
+  echtes nginx: `certs::import_pair` schreibt das Paar samt Rechten (`0700`
+  Verzeichnis, `0644` Kette, `0600` Schlüssel, keine `.import`-Reste),
+  `NginxInstaller::apply` rendert den Vhost, und `openssl s_client` vergleicht
+  den SHA-256-Fingerabdruck des ausgelieferten Zertifikats mit der importierten
+  Datei. Belegt damit: nginx liefert genau das importierte Paar aus. Für die
+  Abnahme ([`docs/ABNAHME-ZERTIFIKAT-IMPORT.md`](docs/ABNAHME-ZERTIFIKAT-IMPORT.md))
+  bleiben Browser, echte CA-Kette, Audit-Log und `acme.json` übrig.
+
+* **Bandbreiten-Limit je Site.** Das Vhost-Formular hat neben Upload-Grenze und
+  Proxy-Timeout ein Feld „Bandbreite je Verbindung (KiB/s)“: gespeichert als
+  `VhostOptions::bandwidth_kbps` (JSON in `sites.vhost`, `#[serde(default)]`,
+  also **ohne Migration** — ein alter Datensatz ohne den Schlüssel lädt
+  unverändert), gerendert als `limit_rate <n>k;` im `server`-Block. Bewusst
+  **nicht** in `RateLimit`: das verlangt `rps`, ein Bandbreiten-Limit soll aber
+  ohne Anfragen-Limit gelten. Es begrenzt die Übertragung genau **einer**
+  Verbindung (ein Download, ein Videostream), während `limit_req` Anfragen
+  zählt; eine eigene Zone im `http`-Block braucht es deshalb nicht. Grenzen im
+  Core (`MIN_BANDWIDTH_KBPS` = 1, `MAX_BANDWIDTH_KBPS` = 1 000 000), `0` wird
+  abgelehnt, weil nginx `0` als „kein Limit“ liest — „unbegrenzt“ heißt im
+  Formular ein leeres Feld. Tests: Grenzen und Serde-Default in `panel-core`
+  (`vhost_options_are_bounded`, `bandwidth_defaults_to_off_and_survives_serde`),
+  `limit_rate 512k;` im Renderer (`a_bandwidth_limit_becomes_limit_rate`, plus
+  „ohne Limit keine Zeile“), das Feld in `siteform` (allein, ohne Rate-Limit und
+  vorbelegt aus einer gespeicherten Site), Erhalt nach einem abgelehnten POST in
+  `view`, die `vhost`-Spalte in `db` und der Sandbox-Lauf
+  `a_rate_limit_passes_nginx_t_and_cleans_up`, der die Zeile gegen ein echtes
+  `nginx -t` prüft.
+
+* **Eigenes Zertifikat importieren.** Die Zertifikatsseite einer Site
+  (`/sites/{slug}/certificate`) hat für `admin` und `operator` ein Formular
+  „Eigenes Zertifikat importieren“: Zertifikatskette und privaten Schlüssel als
+  PEM einfügen, **Importieren und Vhost neu laden**. Der neue Request
+  `Request::CertificateImport { slug, fullchain, privkey }` prüft im Daemon
+  (`certs::import_pair`, je Feld höchstens 128 KiB): PEM-Block, `openssl`-Parse
+  von Kette und Schlüssel, „Schlüssel gehört zum Zertifikat“ (Vergleich der
+  SPKI) und Restlaufzeit — das alles in `<ssl>/<slug>/.import`, erst danach
+  ersetzt ein `rename` das Paar, das nginx bis dahin ausliefert. Ein abgelehnter
+  Upload lässt die Site also laufen und hinterlässt nichts; der Grund steht als
+  Meldung über dem Formular. Erst wenn der Daemon zugestimmt hat, speichert die
+  Weboberfläche `tls = imported` und lässt den Vhost mit `nginx -t` und Rollback
+  neu rendern (wie jedes Speichern), und `certificate_import` steht im
+  Audit-Log. `TlsState::Imported` (`panel-core`) ist damit der vierte
+  TLS-Zustand: er wird wie `self_signed` ausgeliefert, aber **nie** erneuert —
+  überschrieben wird ein importiertes Paar nur von einem neuen Import
+  (`apply_site` in `paneld` tut für diesen Zustand bewusst nichts). Für die
+  Datenbank war dafür ein Umbau nötig: `sites.tls` hat eine CHECK-Bedingung,
+  und die kann SQLite nicht ändern, also baut Migration **0013** die Tabelle neu
+  (create/copy/drop/rename). Sie ist der einzige `DROP TABLE` im Schema und
+  deshalb `-- no-transaction` mit `PRAGMA foreign_keys = OFF` — sonst würde
+  `ON DELETE CASCADE` jede Domain, jedes Deployment und jede
+  Datenbankzuordnung mitlöschen; der Test
+  `db::tests::migration_0013_keeps_domains_deploys_and_databases` baut 0012 mit
+  Zeilen in allen Kindtabellen nach und vergleicht danach Ids, Zeilen,
+  Fremdschlüssel und den Teilindex auf `hook_token`.
+
+* **ACME-Kontaktadresse in der UI.** `/settings` hat ein Feld „Let's Encrypt
+  (ACME)“ für `acme_email` und `acme_directory`. Gerendert wird wie bei den
+  übrigen Panelschlüsseln (`Settings::render`, `toml_edit`, Kommentare bleiben),
+  geschrieben atomar von `paneld` (`Request::ConfigWrite`); direkt danach lädt
+  der Daemon die Datei neu und tauscht seinen Issuer
+  (`RwLock<Option<Arc<AcmeIssuer>>>`) — die Adresse gilt damit **ohne Neustart**
+  für die nächste Bestellung, und die Erneuerungsschleife startet jetzt auch bei
+  abgeschaltetem ACME (und kehrt sofort zurück). Geprüft wird, was auch der
+  Loader prüft: eine Adresse ohne Whitespace/Control-Zeichen, `acme_directory`
+  nur mit `https://`. Leere Felder entfernen den Schlüssel (ACME aus), `viewer`
+  bekommt 403, und der Save steht als `settings_save` im Audit-Log. Das Formular
+  zeigt beim nächsten Aufruf die **Datei** statt des Startzustands (Fallback:
+  Startwerte, wenn sie nicht lesbar ist oder nicht mehr lädt) — bei den übrigen
+  Feldern fiel das vorher nicht auf, bei einer Adresse, die sofort gilt, wäre es
+  eine falsche Anzeige. Grenze: ein
+  bereits registriertes CA-Konto behält die Adresse, mit der es angelegt wurde
+  (`<ssl>/acme-account.json`); der EAB-HMAC bleibt in `panel.toml`, weil er ein
+  Geheimnis ist.
+
+* **PostgreSQL als zweite Engine — jetzt schreibend.** `panel_system::pgsql`
+  liest den lokalen Cluster **und** legt eigene Datenbanken an. Die Karte auf
+  `/databases` zeigt weiterhin Version, Datenbanken, Eigentümer und Größe (auch
+  fremde); verwaltet wird auf `/databases/postgres`: anlegen (Datenbank, Rolle,
+  `GRANT` in einem Skript), Passwort wechseln, löschen, Tabellen mit Größen,
+  die Verbindungen des Clusters und `pg_dump` als Download. Aus `shop` werden
+  `site_shop` und `s_shop`; die Zeile in der neuen Tabelle `pg_databases`
+  (Migration **0012**) merkt sich beide Namen und das erzeugte Passwort, damit
+  der Betreiber es nachlesen kann. Die Namensgrenze steht an einer Stelle:
+  `pgsql::pair` prüft beide Namen zusammen, und die Rolle kommt aus der Zeile,
+  nie aus dem Formular — ein manipulierter Request trifft höchstens die eigene
+  Datenbank. Gelöscht wird die Zeile erst, wenn der Daemon den Drop bestätigt
+  hat; `drop_script` trennt vorher die Verbindungen dieser Datenbank
+  (`pg_terminate_backend`), sonst scheitert `DROP DATABASE`. Die Aktivitätsseite
+  ist **lesend** (ein Terminate auf der falschen PID beendet die Sitzung eines
+  Menschen), Tabellenzeilen sind die Schätzung aus `reltuples` statt
+  `count(*)`, und der Dump läuft mit `--no-owner --no-acl` und steht als
+  `postgres_dump` im Audit-Log. Drei Eigenheiten des Zugriffs bleiben
+  festgehalten: jeder Aufruf läuft über `runuser -u postgres -- psql`
+  (Peer-Auth prüft den Systembenutzer, als `root` gäbe es „Peer authentication
+  failed“), SQL geht über **stdin** statt `-c` (ein Passwort in `argv` stünde in
+  `ps`), und `PgId` lehnt Namen ab, die PostgreSQL **abschneiden** würde
+  (63 Byte, `[a-z0-9_]`, Sperrliste `postgres`/`template0/1`/`public`).
+  `PostgresStatus` ist kein Fehler, wenn nichts da ist: `available` (Client) und
+  `reachable` (Server) sind getrennte Zustände mit Begründung im Bericht. Offen
+  und in der Roadmap begründet: eine Engine-Wahl je Site (PostgreSQL ist hier
+  panel-eigen, keine Site-Ressource), der Restore eines Dumps und MongoDB.
+
+* **Ping-Schalter und Port-Weiterleitung in der Firewall.** Zwei Dinge, die
+  `ufw` auf der Kommandozeile nicht kann: `ufw deny icmp` landet in
+  `ufw-user-input`, und dort kommt kein `echo-request` mehr an — das ACCEPT in
+  `ufw-before-input` steht vorher. DNAT kennt `ufw` gar nicht. Beides pflegt
+  `panel_system::ufwfiles` deshalb als **verwalteten Block** in
+  `/etc/ufw/before.rules`: der Filter-Teil vor dem Kommentar `# ok icmp codes
+  for INPUT` (fehlt die Marke, wird nichts geschrieben — eine Regel an der
+  falschen Stelle wäre schlimmer als keine), der NAT-Teil in einem vorhandenen
+  `*nat`-Abschnitt, damit kein zweiter die Ketten neu deklariert und fremde
+  Regeln wegwirft. Bei gesperrtem Ping bleiben `destination-unreachable`,
+  `time-exceeded`, `parameter-problem` und `echo-reply` erlaubt, sonst bricht
+  die Pfad-MTU-Erkennung. Weiterleitungen sind `tcp`/`udp` auf eine IPv4-Adresse
+  mit optionalem `MASQUERADE`; Loopback, `0.0.0.0`, Broadcast, Multicast und
+  Link-Local sind gesperrt (die Cloud-Metadaten-Adresse `169.254.169.254` wäre
+  sonst aus dem Internet erreichbar). Jede Änderung sichert die alte Datei nach
+  `before.rules.kodimans.bak`, ruft `ufw reload` und stellt bei einem Fehler die
+  alte Datei samt Reload wieder her; ein leerer Zustand entfernt den Block
+  restlos. Neue IPC-Requests `FirewallIcmp`, `FirewallForwardAdd`,
+  `FirewallForwardRemove`, Audit `firewall_icmp`/`firewall_forward_add`/
+  `firewall_forward_remove`. Nur Admins; ohne `/etc/ufw/before.rules` erklärt
+  die Seite die Lage statt eines Schalters ohne Wirkung.
+
+* **Netz-Diagnose (`/net`).** Ping und Traceroute aus dem Panel, ohne rohe
+  Sockets: der Daemon ruft `ping -c 4 -W 2 -n` bzw. `traceroute -n -w 2 -q 2 -m
+  12` mit fester Argumentliste auf. Das Ziel ist der einzige freie Wert und wird
+  gegen die DNS-Grammatik geprüft — ein führendes `-` ist ein Validierungsfehler,
+  damit aus dem Formular keine Option (`-f` = Flood) wird. Ein Timeout (20 s
+  bzw. 60 s, Gruppen-Kill über `panel_system::exec`) und ein nicht installiertes
+  Werkzeug sind **Ergebnisse**, keine Fehler (`timed_out`, `available: false`);
+  die Ausgabe ist auf 8 KiB gekürzt und wird escaped im `<pre>` gezeigt. IPv6
+  nur mit `ping`, weil `traceroute` dafür ein eigenes Werkzeug bräuchte — die
+  Meldung sagt das. Lesen dürfen alle Rollen, starten nur mit Schreibrecht.
+* **PHP-Erweiterungen nachinstallieren (`/php`).** Je installierter PHP-Version
+  zeigt die Seite alle Module, die das Panel anbietet, und ob der Paketmanager
+  sie hat — gelesen mit `dpkg-query`, nicht mit `php -m`, damit die Anzeige zu
+  dem passt, was `apt-get` installieren würde. Der Name kommt immer aus einer
+  Liste im Binary (`panel_system::phpext::MODULES`, 23 Module); ein Paketname
+  aus dem Formular existiert nicht, also kann die Seite nicht zu
+  `apt-get install <beliebig>` als root werden. Installieren (nur Admins,
+  auditiert als `php_module_install`) läuft über
+  `apt-get install -y --no-install-recommends php<version>-<modul>` mit 300 s
+  Timeout und anschließendem `systemctl reload php<version>-fpm`; scheitert der
+  Reload, sagt die Seite das, statt ein Modul anzuzeigen, das die Worker nicht
+  geladen haben. Beide Aufrufe laufen über `panel_system::exec` (Pipes werden
+  während des Laufs geleert, ein Timeout tötet die Prozessgruppe). Ein bereits
+  installiertes Modul geht nicht erneut an apt; ein laufender Paketvorgang
+  („Could not get lock“) wird als solcher erklärt.
+* **Content-Security-Policy je Site.** Das Vhost-Formular hat ein eigenes
+  Fieldset: ein Schalter „Policy senden“, eine Liste zusätzlicher Quellen und
+  vier Unter-Schalter (Inline-Skripte, Inline-Styles, `data:`-Bilder, eigene
+  Einbettung). Der Header wird **nicht** als Freitext entgegengenommen, sondern
+  aus geprüften Teilen gebaut (`panel_core::Csp`): Quellen sind
+  `https://host[:port][/pfad]` mit optionalem `*.`-Label, nur `https`
+  (eine `http://`-Quelle würde genau den Mixed Content erlauben, den der Header
+  verhindert), höchstens zwölf Stück. `object-src 'none'`, `base-uri 'self'` und
+  `form-action 'self'` stehen immer drin; `frame-ancestors` ist `'none'`, sofern
+  die Site sich nicht selbst einbetten darf. `Csp::validate` prüft dasselbe
+  erneut im Daemon (IPC und Datenbank), `NginxInstaller::render` schreibt
+  `add_header Content-Security-Policy … always;` — ein Test im
+  nginx-Sandkasten belegt, dass der Header auf einer echten Antwort ankommt und
+  ohne Schalter wieder verschwindet. Quellen ohne den Schalter sind ein
+  Formularfehler statt einer stillen Verwerfung.
 * **`packaging/apt/verify-published.sh` prüft die veröffentlichte URL.** Die
   Signaturkette lief bisher nur lokal: `selftest.sh` baut das Repository selbst
   und zeigt apt per `file://` darauf. Was der Webserver tatsächlich ausliefert,
@@ -27,9 +249,39 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
   weiterhin installierbar. Beides sind Patch-Releases ohne API-Änderung
   (`0.2.19`, `0.11.3`); betroffen ist nur das Lockfile, `Cargo.toml` und
   Quelltext bleiben unverändert.
+* **Die beiden gitleaks-Ausnahmen von 0.1.14 tragen keine `paths`-Bedingung
+  mehr.** Ihr Pfadmuster war tot — `crates/panel-web/src/tests\\.rs$` steht in
+  einem TOML-Literalstring, beide Backslashes sind also literal, und die Regel
+  verlangte damit einen Backslash im Dateinamen. Erlaubt hat den Fund allein die
+  Zeilennadel; die damalige Formulierung „auf Datei **und** Zeilenmuster
+  eingegrenzt“ beschrieb eine Absicht, die nie gegriffen hat. Aufgefallen ist es
+  beim PEM-Eintrag: der nennt seine Begründung für den Verzicht auf `paths`
+  ausdrücklich als gemessen, und daneben standen zwei Einträge, die es anders
+  gemacht haben. Wichtiger als die toten Zeichen ist die Richtung: eine
+  *treffende* Pfadbedingung wäre das Gegenteil einer Einschränkung — gitleaks
+  8.30.1 erlaubt einen Fund, sobald irgendeine Bedingung eines Eintrags passt
+  (nachgemessen: Pfad trifft, Regex trifft nie → kein Fund). Sie hätte also jeden
+  weiteren Schlüsselfund in `crates/panel-web/src/tests.rs` still erlaubt. Die
+  Ausnahme ist jetzt die Nadel selbst, und die Kopfzeile der Datei nennt die
+  Semantik, damit sie nicht wieder als Dateifilter gelesen wird. Gegenprobe mit
+  8.30.1: ohne die beiden Einträge meldet der History-Scan fünf Funde (viermal
+  `generic-api-key` in `tests.rs`, einmal `APT_GPG_KEY=` in `docs/WORKLOG.md`),
+  mit den Nadeln keinen — und ein `api_key = "…"` in derselben Testdatei wird
+  weiterhin gemeldet, genau das hätte der Dateifilter verhindert.
 
 ### Behoben
 
+* **Ein Import auf einer ACME-Site wäre nach Monaten still überschrieben
+  worden.** `pending_renewals` erkennt ACME-Sites an `<ssl>/<slug>/acme.json` —
+  und der Import hat die Datei liegen lassen. Die importierte Kette war damit
+  nur so lange sicher, bis sie in die 30-Tage-Frist rutschte; dann hätte der
+  nächste Lauf ein Let's-Encrypt-Zertifikat bestellt und das gekaufte Paar
+  ersetzt, ohne dass jemand das angeordnet hat. Die Zertifikatsseite hätte dabei
+  sogar „automatisch durch paneld“ gemeldet (`managed` kommt aus derselben
+  Datei). `certificates::import` entfernt `acme.json` jetzt nach einem
+  erfolgreichen Import (`drop_acme_state`, Fehler beim Löschen landen als
+  `error!` im Journal); ein abgelehnter Import lässt sie unangetastet. Zwei
+  Tests in `paneld/src/certificates.rs` halten beide Richtungen fest.
 * **wp-cli konnte an einer vollen Pipe hängen und meldete dann einen falschen
   Timeout.** `wordpress.rs` las stdout/stderr erst *nach* dem Prozessende. Ab
   etwa 64 KiB Ausgabe (der Pipe-Puffer) blockiert `wp` beim Schreiben, das
@@ -45,6 +297,36 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
   Tests in `exec.rs` decken beide Fälle ab: 1 MiB Ausgabe wird vollständig
   gelesen, und ein Hintergrundprozess des Skripts ist nach dem Timeout nachweislich
   beendet (ohne Gruppen-Kill schlägt der Test fehl).
+
+### Dokumentation
+
+* **[`docs/ABNAHME-ZERTIFIKAT-IMPORT.md`](docs/ABNAHME-ZERTIFIKAT-IMPORT.md)**
+  ist der Prüfplan zum Zertifikat-Import, im Stil von
+  [`docs/ABNAHME-ICMP-DNAT.md`](docs/ABNAHME-ICMP-DNAT.md): Ausgangslage
+  sichern, importieren (mit `journalctl`-, Audit-, Datei- und
+  `openssl s_client`-Gegenproben), ein zweites Speichern und ein zweiter Import,
+  ein abgelehnter Schlüssel bei weiterlaufender Site, drei Rückwege — und am
+  Ende, was der Lauf nicht abdeckt (fehlendes Zwischenzertifikat, SAN-Passung,
+  Passphrase, Erneuerung, Migration 0013 auf Bestand). Bei ACME-Sites prüft der
+  Plan mit, dass `acme.json` nach dem Import weg ist.
+* **[`docs/OFFEN.md`](docs/OFFEN.md)** ist die Abhakliste zum Stand 0.3.4: was
+  über aaPanel hinausgeht (mit Belegstelle und einem Prüfkommando je Punkt), was
+  nur noch abgenommen werden muss, welche Features fehlen (mit Begründung,
+  Aufwand und Einstieg), was bewusst nicht kommt und in welcher Reihenfolge es
+  weitergeht. Sie ersetzt die Roadmap nicht und liegt ab dem nächsten Paket auch
+  unter `/usr/share/doc/kodimans-panel/OFFEN.md`.
+* **README**: Die Wellen-Tabelle reicht bis 13, der Abschnitt „Offen“ verweist
+  auf die Abhakliste, und das Integritätsmanifest steht dort nicht mehr als
+  offener Punkt (gebaut mit Punkt 38).
+* **Doku zum Zertifikat-Import**: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+  hat einen eigenen Abschnitt „Eigenes Zertifikat importieren
+  (`CertificateImport`)“ — Reihenfolge (erst prüfen und schreiben, dann
+  `tls = imported`), was im Staging geprüft wird, warum `apply_site` für
+  `Imported` nichts tut und warum Migration 0013 die Tabelle neu baut; das
+  `siteform.rs`-Verzeichnis nennt `imported` als vierten TLS-Modus.
+  [`docs/OFFEN.md`](docs/OFFEN.md) führt den Punkt jetzt unter „Nachweis offen“
+  (Abnahme mit einem echten Paar) statt unter „fehlt“, und Abschnitt 6 warnt vor
+  dem Update auf 0013 (`panel.db` vorher kopieren).
 
 ## [0.3.4] - 3.12.2026
 

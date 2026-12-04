@@ -11,7 +11,7 @@
 //! called from the daemon's blocking IPC handler without an async runtime.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use panel_core::Domain;
 
@@ -100,6 +100,12 @@ impl OpenSslCertIssuer {
             .output()
             .map(|out| out.status.success())
             .unwrap_or(false)
+    }
+
+    /// Path of the openssl binary, so callers that shell out themselves (the
+    /// certificate import) use the same one the issuer was built with.
+    pub fn bin(&self) -> &Path {
+        &self.bin
     }
 
     /// Reuse an existing pair when it stays valid for at least 14 days.
@@ -417,6 +423,170 @@ pub(crate) fn write_private_file(path: &Path, contents: &str) -> Result<(), Cert
     write_with_mode(path, contents, 0o600)
 }
 
+/// Largest pair the panel accepts through the socket, chain and key together.
+///
+/// A normal chain is a few kilobytes. The limit keeps a broken client from
+/// pushing an arbitrary amount of text through the IPC socket and onto disk.
+pub const MAX_IMPORTED_PEM_BYTES: usize = 128 * 1024;
+
+/// Validate an uploaded pair and install it for `dir`.
+///
+/// Everything is checked in a staging directory *below* `dir` first: the chain
+/// must parse, the key must belong to the certificate and the certificate must
+/// still be valid. Only then [`write_pair`] replaces the files nginx serves, so
+/// a rejected upload can never leave a site without a working pair. The staging
+/// directory is removed on both paths.
+///
+/// `now` is Unix seconds and passed in, so the expiry check is testable without
+/// waiting for a certificate to die.
+pub fn import_pair(
+    dir: &Path,
+    fullchain: &str,
+    privkey: &str,
+    bin: &Path,
+    now: i64,
+) -> Result<(CertPaths, CertFacts), CertError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let check = |what: &str, pem: &str| -> Result<(), CertError> {
+        if pem.trim().is_empty() {
+            return Err(CertError::Other(format!("the {what} is empty")));
+        }
+        if pem.len() > MAX_IMPORTED_PEM_BYTES {
+            return Err(CertError::Other(format!(
+                "the {what} is larger than {MAX_IMPORTED_PEM_BYTES} bytes"
+            )));
+        }
+        if pem.contains('\0') {
+            return Err(CertError::Other(format!("the {what} contains a NUL byte")));
+        }
+        Ok(())
+    };
+
+    check("certificate", fullchain)?;
+    check("private key", privkey)?;
+
+    if !fullchain.contains("-----BEGIN CERTIFICATE-----") {
+        return Err(CertError::Other(
+            "the certificate is not a PEM chain (no BEGIN CERTIFICATE block)".into(),
+        ));
+    }
+    if !privkey.contains("PRIVATE KEY-----") {
+        return Err(CertError::Other(
+            "the private key is not a PEM block (no PRIVATE KEY block)".into(),
+        ));
+    }
+
+    // A symlinked certificate directory would let an imported pair land outside
+    // `<ssl>`; refuse it before writing anything.
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(CertError::Other(
+                "the certificate directory is a symlink".into(),
+            ));
+        }
+    }
+
+    let staging = dir.join(".import");
+    std::fs::create_dir_all(&staging).map_err(|e| CertError::io(&staging, e))?;
+    // `create_dir_all` creates `dir` with the process umask when it is missing;
+    // tighten it now rather than after a failed import.
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| CertError::io(dir, e))?;
+
+    let staged_chain = staging.join("fullchain.pem");
+    let staged_key = staging.join("privkey.pem");
+
+    let outcome = (|| -> Result<CertFacts, CertError> {
+        write_with_mode(&staged_chain, fullchain, 0o600)?;
+        write_with_mode(&staged_key, privkey, 0o600)?;
+
+        let facts = inspect(bin, &staged_chain)?;
+
+        match facts.not_after {
+            Some(not_after) if not_after > now => {}
+            Some(_) => {
+                return Err(CertError::Other(
+                    "the uploaded certificate has already expired".into(),
+                ))
+            }
+            None => {
+                return Err(CertError::Other(
+                    "the uploaded certificate has no readable notAfter".into(),
+                ))
+            }
+        }
+
+        let from_cert = public_key_of_certificate(bin, &staged_chain)?;
+        let from_key = public_key_of_key(bin, &staged_key)?;
+        if from_cert != from_key {
+            return Err(CertError::Other(
+                "the private key does not belong to the certificate".into(),
+            ));
+        }
+
+        Ok(facts)
+    })();
+
+    let _ = std::fs::remove_dir_all(&staging);
+    let facts = outcome?;
+
+    let paths = write_pair(dir, fullchain, privkey)?;
+    Ok((paths, facts))
+}
+
+/// Public key of the first certificate in a chain, as PEM (`openssl x509`).
+fn public_key_of_certificate(bin: &Path, cert: &Path) -> Result<String, CertError> {
+    let output = Command::new(bin)
+        .args(["x509", "-noout", "-pubkey", "-in"])
+        .arg(cert)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| CertError::OpenSslMissing(bin.display().to_string()))?;
+
+    if !output.status.success() {
+        return Err(CertError::OpenSsl(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Public key of a private key, as PEM (`openssl pkey`).
+///
+/// `stdin` is `/dev/null` on purpose: an encrypted key would otherwise make
+/// openssl wait for a passphrase, and nginx cannot use such a key either.
+///
+/// No `-noout`: OpenSSL 4 drops the encoded output when `-noout` is combined
+/// with `-pubout`, OpenSSL 3 keeps it. Without `-noout` both print the SPKI,
+/// and an empty answer is treated as an error instead of a mismatch.
+fn public_key_of_key(bin: &Path, key: &Path) -> Result<String, CertError> {
+    let output = Command::new(bin)
+        .args(["pkey", "-pubout", "-in"])
+        .arg(key)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| CertError::OpenSslMissing(bin.display().to_string()))?;
+
+    if !output.status.success() {
+        return Err(CertError::OpenSsl(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+
+    let pem = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if pem.is_empty() {
+        return Err(CertError::OpenSsl(format!(
+            "{} printed no public key for {}",
+            bin.display(),
+            key.display()
+        )));
+    }
+
+    Ok(pem)
+}
+
 fn write_with_mode(path: &Path, contents: &str, mode: u32) -> Result<(), CertError> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -701,5 +871,155 @@ mod tests {
         assert_eq!(days_left(0, 0), 0);
         assert_eq!(days_left(0, 1), -1);
         assert_eq!(days_left(0, day + 1), -2);
+    }
+
+    fn unix_now() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    /// A real PEM pair, read back from disk, for the import tests.
+    fn self_signed_pair(dir: &Path) -> (String, String) {
+        let issuer = OpenSslCertIssuer::new();
+        let paths = issuer.issue_self_signed(&domains(), dir).unwrap();
+        (
+            std::fs::read_to_string(&paths.fullchain).unwrap(),
+            std::fs::read_to_string(&paths.privkey).unwrap(),
+        )
+    }
+
+    #[test]
+    fn import_installs_a_valid_pair_with_tight_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let issuer = OpenSslCertIssuer::new();
+        if !issuer.is_available() {
+            eprintln!("openssl not available, skipping");
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let (chain, key) = self_signed_pair(&root.path().join("source"));
+        let target = root.path().join("ssl/demo");
+
+        let (paths, facts) =
+            import_pair(&target, &chain, &key, Path::new("openssl"), unix_now()).unwrap();
+
+        assert!(paths.fullchain.is_file());
+        assert_eq!(std::fs::read_to_string(&paths.fullchain).unwrap(), chain);
+        assert_eq!(std::fs::read_to_string(&paths.privkey).unwrap(), key);
+        assert_eq!(facts.subject.as_deref(), Some("CN=example.com"));
+        assert!(
+            !target.join(".import").exists(),
+            "the staging directory must be removed"
+        );
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&paths.privkey)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn import_refuses_a_key_that_does_not_belong_to_the_certificate() {
+        let issuer = OpenSslCertIssuer::new();
+        if !issuer.is_available() {
+            eprintln!("openssl not available, skipping");
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let (chain_a, _) = self_signed_pair(&root.path().join("a"));
+        let (_, key_b) = self_signed_pair(&root.path().join("b"));
+        let target = root.path().join("ssl/demo");
+
+        let err = import_pair(&target, &chain_a, &key_b, Path::new("openssl"), unix_now())
+            .expect_err("a foreign key must be refused");
+        assert!(
+            err.to_string().contains("does not belong"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !target.join("fullchain.pem").exists(),
+            "a rejected import must not install anything"
+        );
+    }
+
+    #[test]
+    fn import_refuses_an_expired_certificate() {
+        let issuer = OpenSslCertIssuer::new();
+        if !issuer.is_available() {
+            eprintln!("openssl not available, skipping");
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let (chain, key) = self_signed_pair(&root.path().join("source"));
+        let target = root.path().join("ssl/demo");
+
+        // Year 2100: every self-signed test pair died long before.
+        let err = import_pair(&target, &chain, &key, Path::new("openssl"), 4_102_444_800)
+            .expect_err("an expired certificate must be refused");
+        assert!(
+            err.to_string().contains("expired"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn import_refuses_garbage_and_oversized_input() {
+        let bin = Path::new("openssl");
+        let now = unix_now();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ssl/demo");
+
+        let err = import_pair(&target, "", "-----BEGIN PRIVATE KEY-----\n", bin, now).unwrap_err();
+        assert!(err.to_string().contains("empty"), "unexpected error: {err}");
+
+        let err = import_pair(&target, "nope", "nope", bin, now).unwrap_err();
+        assert!(
+            err.to_string().contains("not a PEM chain"),
+            "unexpected error: {err}"
+        );
+
+        let big = "x".repeat(MAX_IMPORTED_PEM_BYTES + 1);
+        let err = import_pair(&target, &big, "x", bin, now).unwrap_err();
+        assert!(
+            err.to_string().contains("larger than"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn import_refuses_a_symlinked_certificate_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = root.path().join("ssl/demo");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let err = import_pair(
+            &link,
+            "-----BEGIN CERTIFICATE-----\n",
+            "-----BEGIN PRIVATE KEY-----\n",
+            Path::new("openssl"),
+            unix_now(),
+        )
+        .expect_err("a symlinked target must be refused");
+        assert!(
+            err.to_string().contains("symlink"),
+            "unexpected error: {err}"
+        );
+        assert!(std::fs::read_dir(&real).unwrap().next().is_none());
     }
 }

@@ -131,6 +131,51 @@ fn http_get_with_referer(port: u16, host: &str, path: &str, referer: Option<&str
     response
 }
 
+#[test]
+fn a_wildcard_server_name_is_served_by_nginx() {
+    let Some(h) = harness() else {
+        eprintln!("nginx not installed, skipping integration test");
+        return;
+    };
+
+    let slug = Slug::parse("wildcard").unwrap();
+    let releases = ReleaseManager::new(h.installer.layout().clone());
+    let release = releases.prepare(&slug).unwrap();
+    std::fs::write(release.join("index.html"), "<h1>Wildcard-Shop</h1>").unwrap();
+    releases.publish(&slug, &release).unwrap();
+
+    // `*.` is a leading label and nothing else, which is what nginx accepts as
+    // a `server_name` too. The parent name is listed on its own: a wildcard
+    // certificate and a wildcard `server_name` both cover exactly one level.
+    let spec = SiteSpec::new(
+        "Wildcard",
+        "*.wild.example.com",
+        vec!["wild.example.com".to_string()],
+        SiteKind::Static,
+        RewritePreset::None,
+    )
+    .unwrap();
+    let report = h
+        .installer
+        .apply(&spec)
+        .expect("nginx accepts the wildcard");
+    assert!(report.reloaded);
+    assert!(std::fs::read_to_string(&report.config_path)
+        .unwrap()
+        .contains("server_name *.wild.example.com wild.example.com;"));
+
+    // One label below the parent is the wildcard's job …
+    wait_until(&h, "nginx to answer the wildcard", || {
+        http_get(h.http_port, "shop.wild.example.com", "/").contains("200")
+    });
+    let body = http_get(h.http_port, "shop.wild.example.com", "/");
+    assert!(body.contains("Wildcard-Shop"), "got: {body}");
+
+    // … and the parent itself is served because it is listed separately.
+    let parent = http_get(h.http_port, "wild.example.com", "/");
+    assert!(parent.contains("Wildcard-Shop"), "got: {parent}");
+}
+
 fn wait_until<F: Fn() -> bool>(h: &Harness, what: &str, predicate: F) {
     // Ten seconds used to be tight: `cargo test --workspace` starts several
     // hundred processes at once, and nginx has to bind, fork workers and swap
@@ -187,6 +232,9 @@ struct Harness {
     _dir: tempfile::TempDir,
     installer: NginxInstaller,
     http_port: u16,
+    /// Port of the TLS vhosts; only the tests that read the served certificate
+    /// use it.
+    https_port: u16,
     root: PathBuf,
 }
 
@@ -240,6 +288,7 @@ fn harness() -> Option<Harness> {
         installer,
         _guard: guard,
         http_port,
+        https_port,
         root,
     })
 }
@@ -428,6 +477,118 @@ fn issues_and_serves_a_self_signed_tls_site() {
     );
 }
 
+/// An imported pair is what nginx serves — the part of the acceptance run
+/// (`docs/ABNAHME-ZERTIFIKAT-IMPORT.md`) that needs no purchased chain:
+/// `certs::import_pair` writes the files, `apply` renders the vhost, and
+/// `openssl s_client` compares the certificate on the socket with the uploaded
+/// leaf. What is left for the VM is the browser and a real CA chain.
+#[test]
+fn an_imported_pair_is_served_by_nginx() {
+    let Some(h) = harness() else {
+        eprintln!("nginx not installed, skipping integration test");
+        return;
+    };
+
+    let issuer = OpenSslCertIssuer::new();
+    if !issuer.is_available() {
+        eprintln!("openssl not installed, skipping TLS test");
+        return;
+    }
+
+    let spec = static_site(&h.installer).with_tls(TlsState::Imported);
+    let domains: Vec<_> = spec.all_domains().cloned().collect();
+
+    // Stand-in for the pair an operator buys: the import path checks the PEM, the
+    // key/certificate match and the expiry, not who signed the chain.
+    let source = tempfile::tempdir().expect("tempdir");
+    let uploaded = issuer
+        .issue_self_signed(&domains, source.path())
+        .expect("generate a pair to import");
+    let chain = std::fs::read_to_string(&uploaded.fullchain).unwrap();
+    let key = std::fs::read_to_string(&uploaded.privkey).unwrap();
+
+    let cert_dir = h.installer.layout().cert_dir(&spec.slug);
+    let (paths, facts) =
+        panel_system::certs::import_pair(&cert_dir, &chain, &key, issuer.bin(), unix_now())
+            .expect("import the pair");
+
+    assert!(
+        facts.names.iter().any(|name| name == "demo.example.com"),
+        "the SANs come from the uploaded chain: {facts:?}"
+    );
+    assert!(
+        facts.not_after.unwrap_or(0) > unix_now(),
+        "an imported pair has to be valid now: {facts:?}"
+    );
+
+    // The modes the acceptance run checks by hand.
+    use std::os::unix::fs::PermissionsExt;
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&cert_dir), 0o700, "certificate directory");
+    assert_eq!(mode(&paths.fullchain), 0o644, "chain");
+    assert_eq!(mode(&paths.privkey), 0o600, "key");
+    assert!(
+        !cert_dir.join(".import").exists(),
+        "the staging directory is removed on success"
+    );
+
+    h.installer.apply(&spec).expect("apply the imported pair");
+
+    // Plain HTTP redirects, and the TLS socket presents exactly the leaf that was
+    // imported — the byte comparison of the acceptance run, without the browser.
+    wait_until(&h, "the redirect to answer", || {
+        http_get(h.http_port, "demo.example.com", "/").contains("301")
+    });
+
+    let expected = fingerprint(&paths.fullchain);
+    assert!(
+        expected
+            .to_ascii_lowercase()
+            .contains("sha256 fingerprint="),
+        "openssl printed no fingerprint: `{expected}`"
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while served_fingerprint(h.https_port) != expected {
+        assert!(
+            Instant::now() < deadline,
+            "nginx never presented the imported certificate ({expected})"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// SHA-256 fingerprint of the first certificate in `file`, as `openssl` prints it.
+fn fingerprint(file: &std::path::Path) -> String {
+    let output = Command::new("openssl")
+        .args(["x509", "-in"])
+        .arg(file)
+        .args(["-noout", "-fingerprint", "-sha256"])
+        .output()
+        .expect("openssl x509");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// The same line for the certificate the TLS socket presents; empty while nginx
+/// is still starting, which keeps the polling loop above honest.
+fn served_fingerprint(port: u16) -> String {
+    let script = format!(
+        "echo | openssl s_client -connect 127.0.0.1:{port} -servername demo.example.com \
+         2>/dev/null | openssl x509 -noout -fingerprint -sha256"
+    );
+    match Command::new("sh").arg("-c").arg(script).output() {
+        Ok(output) => String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        Err(_) => String::new(),
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 // --------------------------------------------------- redirect and hotlink --
 
 #[test]
@@ -579,6 +740,9 @@ fn a_rate_limit_passes_nginx_t_and_cleans_up() {
             burst: 10,
             conns: Some(4),
         }),
+        // The throttle travels in the same server block; `nginx -t` is the
+        // proof that `limit_rate <n>k` is spelled correctly.
+        bandwidth_kbps: Some(2048),
         ..VhostOptions::default()
     });
 
@@ -609,12 +773,78 @@ fn a_rate_limit_passes_nginx_t_and_cleans_up() {
         config.contains("limit_conn kodimans_demo_conn 4;"),
         "{config}"
     );
+    assert!(config.contains("limit_rate 2048k;"), "{config}");
 
     // Switching the limit off must leave a configuration that still passes.
     let plain = static_site(&h.installer);
     h.installer.apply(&plain).expect("apply without a limit");
     assert!(!layout.limit_zones_conf().exists());
     assert!(!layout.limit_fragment(&plain.slug).exists());
+}
+
+// ------------------------------------------------------- content security --
+
+/// The policy header has to survive `nginx -t` and arrive on a real response;
+/// a site without the option must not get one.
+#[test]
+fn a_csp_header_is_served_with_the_vhost() {
+    let Some(h) = harness() else {
+        eprintln!("nginx not installed, skipping integration test");
+        return;
+    };
+
+    let plain = static_site(&h.installer);
+    h.installer.apply(&plain).expect("apply plain site");
+    wait_until(&h, "the plain site to answer", || {
+        http_get(h.http_port, "demo.example.com", "/").contains("200")
+    });
+    let without = http_get(h.http_port, "demo.example.com", "/");
+    assert!(
+        !without.contains("Content-Security-Policy"),
+        "got: {without}"
+    );
+
+    let spec = plain.clone().with_vhost(VhostOptions {
+        csp: Some(panel_core::Csp {
+            sources: vec!["https://cdn.example.com".to_string()],
+            inline_styles: true,
+            data_images: true,
+            ..panel_core::Csp::default()
+        }),
+        ..VhostOptions::default()
+    });
+    let report = h.installer.apply(&spec).expect("apply policy");
+    assert!(report.reloaded);
+
+    let response = poll_response(
+        &h,
+        "the policy header to be served",
+        || http_get(h.http_port, "demo.example.com", "/"),
+        |response| response.contains("Content-Security-Policy"),
+    );
+    assert!(
+        response.contains(
+            "Content-Security-Policy: default-src 'self'; \
+             script-src 'self' https://cdn.example.com; \
+             style-src 'self' https://cdn.example.com 'unsafe-inline'; \
+             img-src 'self' https://cdn.example.com data:; \
+             font-src 'self' https://cdn.example.com; \
+             connect-src 'self' https://cdn.example.com; \
+             object-src 'none'; base-uri 'self'; form-action 'self'; \
+             frame-ancestors 'none'"
+        ),
+        "got: {response}"
+    );
+
+    // Switching it off restores a response without a policy.
+    h.installer.apply(&plain).expect("apply without a policy");
+    let again = poll_response(
+        &h,
+        "the policy header to disappear",
+        || http_get(h.http_port, "demo.example.com", "/"),
+        |response| !response.contains("Content-Security-Policy"),
+    );
+    assert!(!again.contains("Content-Security-Policy"), "got: {again}");
 }
 
 // ------------------------------------------------------------ path rules --

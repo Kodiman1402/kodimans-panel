@@ -932,10 +932,19 @@ mod tests {
 
     #[test]
     fn a_closed_port_is_not_reachable() {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        assert!(!port_open(port));
+        // The OS may hand the just-freed port to a parallel test (the sandbox
+        // tests start nginx on ephemeral ports), so one round is not proof:
+        // retry with a fresh port instead of turning a port race into a red
+        // build.
+        for _ in 0..5 {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+            if !port_open(port) {
+                return;
+            }
+        }
+        panic!("every port probed was taken again by another process");
     }
 
     #[test]

@@ -49,7 +49,9 @@ pub fn scan(layout: &Layout) -> Vec<ScannedSite> {
         let tls = if conf.contains("ssl_certificate") {
             // Both panel issuers write the same file pair; only the
             // certificate itself can tell a self-signed pair apart.
-            match certificates::status(layout, slug.as_str()) {
+            // Only the pair itself is asked for here; the dns-01 facts are not
+            // rendered on this page, so no issuer is passed.
+            match certificates::status(layout, None, slug.as_str()) {
                 Response::Certificate(report) if report.self_signed => "self_signed",
                 _ => "acme",
             }

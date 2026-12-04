@@ -1,6 +1,8 @@
-//! ACME (RFC 8555) issuance against Let's Encrypt, http-01 only.
+//! ACME (RFC 8555) issuance against Let's Encrypt: http-01 and dns-01.
 //!
 //! ## Flow
+//!
+//! http-01 (normal names):
 //!
 //! 1. `paneld` activates a temporary HTTP-only vhost for the site
 //!    ([`crate::nginx::NginxInstaller::apply_acme_bootstrap`]) so that
@@ -10,20 +12,37 @@
 //! 3. `paneld` renders the real TLS vhost — and restores the previous
 //!    configuration when anything in between failed.
 //!
+//! dns-01 (`*.example.com`, and names whose port 80 is not reachable) runs in
+//! two steps, because the TXT record has to be published by a human:
+//!
+//! 1. [`AcmeIssuer::start_dns_order`] creates the order and returns the
+//!    `_acme-challenge.…` records; it does *not* tell the CA they are ready.
+//!    The order URL and the exact values land in `acme-pending.json`.
+//! 2. The operator publishes them, then [`AcmeIssuer::finish_dns_order`]
+//!    resumes the order, re-checks that the values are still the ones that were
+//!    shown, asks the CA to validate and stores the pair.
+//!
+//! No DNS provider is contacted: the panel has no credentials for one, and a
+//! token in `panel.toml` would be one more secret on every host. The price is
+//! honest and recorded: a dns-01 certificate is **not** renewed automatically
+//! (see [`Renewal::needs_human`]), unlike an http-01 one.
+//!
 //! ## Renewal
 //!
 //! A certificate is reissued when it expires within
 //! [`ACME_RENEWAL_WINDOW_SECS`] or when the requested domain set or the CA
 //! directory changed. Both facts are recorded in `acme.json` next to the
-//! certificate, so no extra database is involved.
+//! certificate, so no extra database is involved. `acme.json` also records the
+//! challenge the pair was obtained with: the background renewer must not
+//! attempt a dns-01 order it cannot finish.
 //!
 //! ## Testing
 //!
 //! Everything except the network round-trip is covered by unit tests: the
-//! renewal decision, the challenge file placement, credential handling and the
-//! TLS bootstrap/render path. A full issuance needs a public domain and can be
-//! exercised against Let's Encrypt staging or Pebble by pointing
-//! `acme_directory` at it (see `README.md`).
+//! renewal decision, the challenge file placement, the pending dns-01 state,
+//! credential handling and the TLS bootstrap/render path. A full issuance needs
+//! a public domain and can be exercised against Let's Encrypt staging or Pebble
+//! by pointing `acme_directory` at it (see `README.md`).
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -48,8 +67,12 @@ const POLL_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// File in `<ssl>/<slug>/` describing which domains the certificate covers.
 const META_FILE: &str = "acme.json";
+/// File in `<ssl>/<slug>/` for a dns-01 order waiting for its TXT records.
+const PENDING_FILE: &str = "acme-pending.json";
 /// Panel-wide account credentials, shared by all sites of one CA directory.
 const ACCOUNT_FILE: &str = "acme-account.json";
+/// Label the dns-01 record lives under.
+const ACME_TXT_LABEL: &str = "_acme-challenge";
 
 /// CA endpoint plus the contact address used for the account.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +216,108 @@ impl AcmeConfig {
 struct IssuedMeta {
     domains: Vec<String>,
     directory: String,
+    /// Challenge the pair was obtained with. Missing in files written before
+    /// dns-01 existed — those are http-01, which the renewer handles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    challenge: Option<ChallengeKind>,
+}
+
+/// How the CA validated the domain.
+///
+/// The distinction decides whether `paneld` may renew the pair on its own:
+/// http-01 is served by the running vhost, dns-01 needs someone to publish a
+/// TXT record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChallengeKind {
+    // Named explicitly: `kebab-case` would turn `Http01` into `http01`, and the
+    // name in `acme.json` is the one [`ChallengeKind::as_str`] reports.
+    #[serde(rename = "http-01")]
+    Http01,
+    #[serde(rename = "dns-01")]
+    Dns01,
+}
+
+impl ChallengeKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ChallengeKind::Http01 => "http-01",
+            ChallengeKind::Dns01 => "dns-01",
+        }
+    }
+
+    /// `true` when a renewal needs a human, because the panel cannot publish
+    /// the TXT record itself.
+    pub fn needs_human(&self) -> bool {
+        matches!(self, ChallengeKind::Dns01)
+    }
+}
+
+/// One TXT record an operator has to publish for a dns-01 order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsRecord {
+    /// `_acme-challenge.example.com`.
+    pub name: String,
+    /// The value; two records can share a name and differ here.
+    pub value: String,
+}
+
+impl DnsRecord {
+    /// Name and value as one line, for logs and the audit trail.
+    pub fn as_line(&self) -> String {
+        format!("{} IN TXT \"{}\"", self.name, self.value)
+    }
+}
+
+/// `acme-pending.json`: the order a dns-01 run waits on.
+///
+/// The values are public by nature (a CA reads them from DNS), so the file is
+/// only protected by the 0700 certificate directory it lives in.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingDns {
+    /// Order URL at the CA; `Account::order` resumes it in the second step.
+    order: String,
+    /// Identifiers of the order, in the order they were requested.
+    domains: Vec<String>,
+    /// Records as they were shown to the operator.
+    records: Vec<DnsRecord>,
+}
+
+/// A certificate that needs a new order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renewal {
+    pub slug: Slug,
+    pub domains: Vec<Domain>,
+    /// `true` when the background renewer cannot do it: the pair was issued
+    /// over dns-01, so an operator has to publish the TXT records.
+    pub needs_human: bool,
+}
+
+/// The parts of `acme-account.json` this module reads besides the key.
+///
+/// `instant_acme::AccountCredentials` keeps its fields private, and the update
+/// `POST` goes to the *stored* account URL — so the CA an account belongs to
+/// has to be visible here, before any request leaves the host.
+#[derive(Debug, Deserialize)]
+struct StoredAccount {
+    /// Account URL at the CA.
+    #[serde(default)]
+    id: String,
+    /// Directory URL the account belongs to. Missing in files written by older
+    /// `instant_acme` releases, which stored the endpoint list instead.
+    #[serde(default)]
+    directory: Option<String>,
+}
+
+/// What the CA holds for the panel-wide account after
+/// [`AcmeIssuer::update_account`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountContacts {
+    /// Contact URIs as registered now (`mailto:`, exactly what was sent).
+    pub contacts: Vec<String>,
+    /// Directory URL the stored account belongs to, when the file records it.
+    pub directory: Option<String>,
+    /// Account URL at the CA.
+    pub account: String,
 }
 
 /// Obtains and renews certificates through ACME http-01.
@@ -218,10 +343,15 @@ impl AcmeIssuer {
     }
 
     /// `<ssl>/acme-account.json`; the account is shared by every site.
+    pub fn account_file(ssl_dir: &Path) -> PathBuf {
+        ssl_dir.join(ACCOUNT_FILE)
+    }
+
+    /// The same file, addressed from one site's certificate directory.
     pub fn account_path(cert_dir: &Path) -> PathBuf {
         match cert_dir.parent() {
-            Some(parent) => parent.join(ACCOUNT_FILE),
-            None => cert_dir.join(ACCOUNT_FILE),
+            Some(parent) => Self::account_file(parent),
+            None => Self::account_file(cert_dir),
         }
     }
 
@@ -279,6 +409,180 @@ impl AcmeIssuer {
 
         block_on(self.run(domains, cert_dir, webroot))?;
         Ok(paths)
+    }
+
+    /// Send the configured contact address to the account that already exists.
+    ///
+    /// A new account is registered once, with the address from the first order;
+    /// afterwards the CA keeps that address until it is replaced
+    /// (RFC 8555 §7.3.2, `POST` to the account URL). `panel.toml` alone cannot
+    /// change it, and the request must not sit inside a save — so this is its
+    /// own entry point, called once from `/settings`.
+    ///
+    /// `Ok(None)` means there is no account file yet: the next order registers
+    /// one with the current address, nothing to update.
+    pub fn update_account(&self, ssl_dir: &Path) -> Result<Option<AccountContacts>, CertError> {
+        self.config.validate()?;
+
+        let path = Self::account_file(ssl_dir);
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(CertError::Io { path, source }),
+        };
+        let stored: StoredAccount = serde_json::from_str(&raw).map_err(|err| {
+            CertError::Acme(format!(
+                "cannot parse ACME account file {}: {err}",
+                path.display()
+            ))
+        })?;
+
+        // The `POST` addresses the account URL, so it reaches the CA the account
+        // was created with. If `acme_directory` was switched since then, that is
+        // the *other* endpoint — staging instead of production, say. Editing
+        // that record would hide the mistake, so it is refused by name.
+        if let Some(directory) = &stored.directory {
+            if directory != &self.config.directory {
+                return Err(CertError::Other(format!(
+                    "the stored ACME account belongs to {directory}, not {}: the contact was not \
+                     changed (delete {} to register a fresh account)",
+                    self.config.directory,
+                    path.display()
+                )));
+            }
+        }
+
+        let credentials: AccountCredentials = serde_json::from_str(&raw).map_err(|err| {
+            CertError::Acme(format!(
+                "cannot parse ACME account file {}: {err}",
+                path.display()
+            ))
+        })?;
+
+        let contacts = self.config.contacts();
+        let contact_refs: Vec<&str> = contacts.iter().map(String::as_str).collect();
+
+        block_on(async {
+            let account = Account::builder()
+                .map_err(acme_error)?
+                .from_credentials(credentials)
+                .await
+                .map_err(acme_error)?;
+            account
+                .update_contacts(&contact_refs)
+                .await
+                .map_err(acme_error)
+        })?;
+
+        tracing::info!(
+            contacts = %contacts.join(","),
+            directory = %self.config.directory,
+            "updated the ACME account contacts"
+        );
+
+        Ok(Some(AccountContacts {
+            contacts,
+            directory: stored.directory,
+            account: stored.id,
+        }))
+    }
+
+    /// `true` when the domain set cannot be validated over HTTP.
+    ///
+    /// A wildcard has no host to fetch `/.well-known/…` from, so the CA asks
+    /// for a TXT record instead.
+    pub fn dns_required(domains: &[Domain]) -> bool {
+        domains.iter().any(Domain::is_wildcard)
+    }
+
+    /// Challenge the stored pair was obtained with, `None` without `acme.json`.
+    ///
+    /// A missing field in `acme.json` means http-01: those files were written
+    /// before dns-01 existed, and their certificates *are* renewed in the
+    /// background.
+    pub fn challenge_of(&self, cert_dir: &Path) -> Option<ChallengeKind> {
+        let meta = self.read_meta(cert_dir)?;
+        Some(meta.challenge.unwrap_or(ChallengeKind::Http01))
+    }
+
+    /// Records of an unfinished dns-01 order, `None` when there is none.
+    ///
+    /// The certificate page renders these, so a reload keeps the values an
+    /// operator already pasted into their DNS zone.
+    pub fn pending_dns(&self, cert_dir: &Path) -> Option<Vec<DnsRecord>> {
+        self.read_pending(cert_dir)
+            .ok()
+            .flatten()
+            .map(|order| order.records)
+    }
+
+    /// First step of a dns-01 order: create it and hand out the TXT records.
+    ///
+    /// Nothing is confirmed to the CA here. Confirming early would make the CA
+    /// validate a record that does not exist yet, and a failed validation costs
+    /// a rate-limited attempt.
+    ///
+    /// An existing unfinished order is replaced: its records are no longer what
+    /// the operator needs, and keeping both would only confuse the second step.
+    pub fn start_dns_order(
+        &self,
+        domains: &[Domain],
+        cert_dir: &Path,
+    ) -> Result<Vec<DnsRecord>, CertError> {
+        if domains.is_empty() {
+            return Err(CertError::Other("no domains given".into()));
+        }
+        self.config.validate()?;
+
+        tracing::info!(
+            domains = %domain_names(domains).join(","),
+            directory = %self.config.directory,
+            "starting a dns-01 order"
+        );
+
+        let pending = block_on(self.begin_dns_order(domains, cert_dir))?;
+        let records = pending.records.clone();
+        self.write_pending(cert_dir, &pending)?;
+
+        for record in &records {
+            tracing::info!(record = %record.as_line(), "waiting for a TXT record");
+        }
+        Ok(records)
+    }
+
+    /// Second step: the operator published the records, finish the order.
+    ///
+    /// The TXT values are derived from the account key and the order's tokens,
+    /// so they are recomputed and compared with what was shown. A mismatch
+    /// means this is not the order the operator answered — publishing a
+    /// different value would fail validation with a message the CA does not
+    /// explain.
+    pub fn finish_dns_order(&self, cert_dir: &Path) -> Result<CertPaths, CertError> {
+        self.config.validate()?;
+
+        let pending = self.read_pending(cert_dir)?.ok_or_else(|| {
+            CertError::Other(format!(
+                "no open DNS challenge in {}: start the order again",
+                cert_dir.display()
+            ))
+        })?;
+
+        block_on(self.complete_dns_order(cert_dir, pending))
+    }
+
+    /// Forget an unfinished dns-01 order (the site is gone, or the domain set
+    /// changed).
+    pub fn discard_dns_order(&self, cert_dir: &Path) {
+        let path = cert_dir.join(PENDING_FILE);
+        match std::fs::remove_file(&path) {
+            Ok(()) => tracing::info!(path = %path.display(), "dropped the open dns-01 order"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "cannot drop the open dns-01 order"
+            ),
+        }
     }
 
     async fn run(
@@ -391,7 +695,147 @@ impl AcmeIssuer {
         let paths = certs::write_pair(cert_dir, &chain_pem, &privkey_pem)?;
         tracing::info!(fullchain = %paths.fullchain.display(), "certificate issued");
 
-        self.write_meta(cert_dir, domains)
+        self.write_meta(cert_dir, domains, ChallengeKind::Http01)
+    }
+
+    async fn begin_dns_order(
+        &self,
+        domains: &[Domain],
+        cert_dir: &Path,
+    ) -> Result<PendingDns, CertError> {
+        let account = self.account(cert_dir).await?;
+
+        let identifiers: Vec<Identifier> = domains
+            .iter()
+            .map(|domain| Identifier::Dns(domain.as_str().to_string()))
+            .collect();
+        let mut order = account
+            .new_order(&NewOrder::new(&identifiers))
+            .await
+            .map_err(acme_error)?;
+        let url = order.url().to_string();
+
+        let mut records: Vec<DnsRecord> = Vec::new();
+        {
+            let mut authorizations = order.authorizations();
+            while let Some(result) = authorizations.next().await {
+                let mut authz = result.map_err(acme_error)?;
+                let name = authz.identifier().to_string();
+                match authz.status {
+                    // The CA reused a recent validation: nothing to publish.
+                    AuthorizationStatus::Valid => continue,
+                    AuthorizationStatus::Pending => {}
+                    other => {
+                        return Err(CertError::Acme(format!(
+                            "authorization for {name} is {other:?}"
+                        )))
+                    }
+                }
+
+                let Some(challenge) = authz.challenge(ChallengeType::Dns01) else {
+                    return Err(CertError::Acme(format!(
+                        "the CA offered no dns-01 challenge for {name}"
+                    )));
+                };
+
+                let record = DnsRecord {
+                    name: txt_name(&name),
+                    value: challenge.key_authorization().dns_value(),
+                };
+                // `example.com` and `*.example.com` share one record name but
+                // need different values, so only exact duplicates are dropped.
+                if !records.contains(&record) {
+                    records.push(record);
+                }
+            }
+        }
+
+        Ok(PendingDns {
+            order: url,
+            domains: domain_names(domains),
+            records,
+        })
+    }
+
+    async fn complete_dns_order(
+        &self,
+        cert_dir: &Path,
+        pending: PendingDns,
+    ) -> Result<CertPaths, CertError> {
+        let account = self.account(cert_dir).await?;
+        let mut order = account
+            .order(pending.order.clone())
+            .await
+            .map_err(acme_error)?;
+
+        {
+            let mut authorizations = order.authorizations();
+            while let Some(result) = authorizations.next().await {
+                let mut authz = result.map_err(acme_error)?;
+                let name = authz.identifier().to_string();
+                match authz.status {
+                    AuthorizationStatus::Valid => continue,
+                    AuthorizationStatus::Pending => {}
+                    other => {
+                        return Err(CertError::Acme(format!(
+                            "authorization for {name} is {other:?}: start the challenge again"
+                        )))
+                    }
+                }
+
+                let Some(mut challenge) = authz.challenge(ChallengeType::Dns01) else {
+                    return Err(CertError::Acme(format!(
+                        "the CA offered no dns-01 challenge for {name}"
+                    )));
+                };
+
+                let record = DnsRecord {
+                    name: txt_name(&name),
+                    value: challenge.key_authorization().dns_value(),
+                };
+                if !pending.records.contains(&record) {
+                    return Err(CertError::Other(format!(
+                        "the open order now expects a different value for {} than the one that \
+                         was shown; start the challenge again",
+                        record.name
+                    )));
+                }
+
+                challenge.set_ready().await.map_err(acme_error)?;
+            }
+        }
+
+        let status = order
+            .poll_ready(&retry_policy())
+            .await
+            .map_err(acme_error)?;
+        if status != OrderStatus::Ready {
+            return Err(CertError::Acme(format!(
+                "certificate order ended in status {status:?}"
+            )));
+        }
+
+        let privkey_pem = order.finalize().await.map_err(acme_error)?;
+        let chain_pem = order
+            .poll_certificate(&retry_policy())
+            .await
+            .map_err(acme_error)?;
+
+        let paths = certs::write_pair(cert_dir, &chain_pem, &privkey_pem)?;
+        tracing::info!(fullchain = %paths.fullchain.display(), "certificate issued over dns-01");
+
+        let domains = pending
+            .domains
+            .iter()
+            .map(|domain| Domain::parse(domain))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| {
+                CertError::Other(format!("cannot read back the order's domains: {err}"))
+            })?;
+        self.write_meta(cert_dir, &domains, ChallengeKind::Dns01)?;
+        self.discard_dns_order(cert_dir);
+
+        Ok(paths)
     }
 
     /// Load the panel-wide account or register a new one.
@@ -461,6 +905,34 @@ impl AcmeIssuer {
         serde_json::from_str(&raw).ok()
     }
 
+    fn read_pending(&self, cert_dir: &Path) -> Result<Option<PendingDns>, CertError> {
+        let path = cert_dir.join(PENDING_FILE);
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(CertError::Io { path, source }),
+        };
+        serde_json::from_str(&raw).map(Some).map_err(|err| {
+            CertError::Acme(format!(
+                "cannot parse the open dns-01 order {}: {err}",
+                path.display()
+            ))
+        })
+    }
+
+    fn write_pending(&self, cert_dir: &Path, pending: &PendingDns) -> Result<(), CertError> {
+        let json = serde_json::to_string_pretty(pending)
+            .map_err(|err| CertError::Acme(format!("cannot encode {PENDING_FILE}: {err}")))?;
+        let path = cert_dir.join(PENDING_FILE);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| CertError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        std::fs::write(&path, json).map_err(|source| CertError::Io { path, source })
+    }
+
     /// Domains recorded for an already issued certificate.
     pub fn recorded_domains(&self, cert_dir: &Path) -> Option<Vec<Domain>> {
         let meta = self.read_meta(cert_dir)?;
@@ -473,10 +945,14 @@ impl AcmeIssuer {
     /// Sites below `ssl_dir` that need a new order.
     ///
     /// Only directories with an `acme.json` are considered, so self-signed
-    /// certificates are never touched. Renewal needs no bootstrap vhost: every
-    /// rendered TLS vhost already answers `/.well-known/acme-challenge/` on
-    /// plain HTTP.
-    pub fn pending_renewals(&self, ssl_dir: &Path) -> Vec<(Slug, Vec<Domain>)> {
+    /// certificates are never touched. Renewal over http-01 needs no bootstrap
+    /// vhost: every rendered TLS vhost already answers
+    /// `/.well-known/acme-challenge/` on plain HTTP.
+    ///
+    /// A pair obtained over dns-01 is listed with
+    /// [`Renewal::needs_human`]: the background renewer has no way to publish
+    /// the TXT record, so it must not spend a rate-limited attempt on it.
+    pub fn pending_renewals(&self, ssl_dir: &Path) -> Vec<Renewal> {
         let mut pending = Vec::new();
         let Ok(entries) = std::fs::read_dir(ssl_dir) else {
             return pending;
@@ -500,18 +976,31 @@ impl AcmeIssuer {
                 continue;
             }
             if self.needs_issue(&path, &domains) {
-                pending.push((slug, domains));
+                let needs_human = self
+                    .challenge_of(&path)
+                    .is_some_and(|kind| kind.needs_human());
+                pending.push(Renewal {
+                    slug,
+                    domains,
+                    needs_human,
+                });
             }
         }
 
-        pending.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        pending.sort_by(|a, b| a.slug.as_str().cmp(b.slug.as_str()));
         pending
     }
 
-    fn write_meta(&self, cert_dir: &Path, domains: &[Domain]) -> Result<(), CertError> {
+    fn write_meta(
+        &self,
+        cert_dir: &Path,
+        domains: &[Domain],
+        challenge: ChallengeKind,
+    ) -> Result<(), CertError> {
         let meta = IssuedMeta {
             domains: domain_names(domains),
             directory: self.config.directory.clone(),
+            challenge: Some(challenge),
         };
         let json = serde_json::to_string_pretty(&meta)
             .map_err(|err| CertError::Acme(format!("cannot encode {META_FILE}: {err}")))?;
@@ -531,6 +1020,17 @@ fn domain_names(domains: &[Domain]) -> Vec<String> {
         .iter()
         .map(|domain| domain.as_str().to_string())
         .collect()
+}
+
+/// `_acme-challenge.example.com` for `example.com` and for `*.example.com`.
+///
+/// The record of a wildcard lives under its parent: the `*` is not part of the
+/// name an operator can publish. The identifier comes straight from the CA, so
+/// this uses string surgery instead of [`Domain::parse`] — a CA that answers
+/// with something unexpected must produce a record we can show, not an error.
+fn txt_name(identifier: &str) -> String {
+    let parent = identifier.strip_prefix("*.").unwrap_or(identifier);
+    format!("{ACME_TXT_LABEL}.{parent}")
 }
 
 /// ACME tokens are base64url-encoded; anything else must never become a file
@@ -663,6 +1163,52 @@ mod tests {
             path,
             PathBuf::from("/var/lib/paneld/certs/acme-account.json")
         );
+        // The daemon addresses the same file from the certificate root, because
+        // the account is panel-wide and not a site's property.
+        assert_eq!(
+            AcmeIssuer::account_file(Path::new("/var/lib/paneld/certs")),
+            path
+        );
+    }
+
+    #[test]
+    fn an_account_that_does_not_exist_yet_is_not_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        // No `acme-account.json`: the first order registers the account with the
+        // address from `panel.toml`. Reporting that as an update would be a lie,
+        // and reporting it as an error would make a fresh install look broken.
+        let outcome = issuer().update_account(dir.path()).unwrap();
+        assert!(outcome.is_none());
+        assert!(!AcmeIssuer::account_file(dir.path()).exists());
+    }
+
+    #[test]
+    fn an_account_of_another_ca_is_refused_before_any_request() {
+        let dir = tempfile::tempdir().unwrap();
+        // Registered against staging while the operator was testing; the file
+        // carries the directory it was created with.
+        std::fs::write(
+            AcmeIssuer::account_file(dir.path()),
+            format!(
+                r#"{{"id":"https://acme-staging-v02.api.letsencrypt.org/acme/acct/1","key_pkcs8":"AAAA","directory":"{LETS_ENCRYPT_STAGING}"}}"#
+            ),
+        )
+        .unwrap();
+
+        // The panel now points at production. Posting would edit the *staging*
+        // account's contact, which is not what `/settings` promises.
+        let err = issuer().update_account(dir.path()).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains(LETS_ENCRYPT_STAGING), "{text}");
+        assert!(text.contains(LETS_ENCRYPT_PRODUCTION), "{text}");
+        assert!(
+            text.contains("acme-account.json"),
+            "the operator needs the file that has to go: {text}"
+        );
+
+        // The key in the fixture is a dummy, so a path that got past the check
+        // would fail on it instead — the message proves the order.
+        assert!(!text.contains("key_pkcs8"), "{text}");
     }
 
     #[test]
@@ -699,7 +1245,9 @@ mod tests {
         // Fresh certificate but no metadata: we cannot know what it covers.
         assert!(issuer.needs_issue(&cert_dir, &domains()));
 
-        issuer.write_meta(&cert_dir, &domains()).unwrap();
+        issuer
+            .write_meta(&cert_dir, &domains(), ChallengeKind::Http01)
+            .unwrap();
         assert!(!issuer.needs_issue(&cert_dir, &domains()));
 
         let more = vec![
@@ -726,7 +1274,9 @@ mod tests {
         openssl.issue_self_signed(&domains(), &cert_dir).unwrap();
 
         let issuer = issuer();
-        issuer.write_meta(&cert_dir, &domains()).unwrap();
+        issuer
+            .write_meta(&cert_dir, &domains(), ChallengeKind::Http01)
+            .unwrap();
 
         // No CA is contacted here: the files are complete and fresh.
         let paths = issuer
@@ -764,20 +1314,34 @@ mod tests {
         let demo = ssl.join("demo");
         let domains = domains();
         openssl.issue_self_signed(&domains, &demo).unwrap();
-        issuer.write_meta(&demo, &domains).unwrap();
+        issuer
+            .write_meta(&demo, &domains, ChallengeKind::Http01)
+            .unwrap();
 
         // Fresh certificate, but issued by another CA directory.
         let swap = ssl.join("swap");
         openssl.issue_self_signed(&domains, &swap).unwrap();
         AcmeIssuer::new(AcmeConfig::staging("admin@example.com"))
-            .write_meta(&swap, &domains)
+            .write_meta(&swap, &domains, ChallengeKind::Http01)
             .unwrap();
 
         // Metadata exists, the certificate file is gone.
         let broken = ssl.join("broken");
         std::fs::create_dir_all(&broken).unwrap();
         issuer
-            .write_meta(&broken, &[Domain::parse("broken.example.com").unwrap()])
+            .write_meta(
+                &broken,
+                &[Domain::parse("broken.example.com").unwrap()],
+                ChallengeKind::Http01,
+            )
+            .unwrap();
+
+        // Valid, but obtained over dns-01: the renewer must leave it alone.
+        let manual = ssl.join("manual");
+        let wildcard = vec![Domain::parse("*.example.com").unwrap()];
+        openssl.issue_self_signed(&wildcard, &manual).unwrap();
+        issuer
+            .write_meta(&manual, &wildcard, ChallengeKind::Dns01)
             .unwrap();
 
         // Self-signed only: never touched by the renewer.
@@ -791,10 +1355,14 @@ mod tests {
         let pending: Vec<(String, Vec<String>)> = issuer
             .pending_renewals(&ssl)
             .into_iter()
-            .map(|(slug, domains)| {
+            .map(|renewal| {
                 (
-                    slug.as_str().to_string(),
-                    domains.iter().map(|d| d.as_str().to_string()).collect(),
+                    renewal.slug.as_str().to_string(),
+                    renewal
+                        .domains
+                        .iter()
+                        .map(|d| d.as_str().to_string())
+                        .collect(),
                 )
             })
             .collect();
@@ -810,10 +1378,192 @@ mod tests {
     }
 
     #[test]
+    fn a_dns_01_certificate_is_listed_as_needing_a_human() {
+        let openssl = OpenSslCertIssuer::new();
+        if !openssl.is_available() {
+            eprintln!("openssl not available, skipping");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ssl = dir.path().join("certs");
+        std::fs::create_dir_all(&ssl).unwrap();
+        let issuer = issuer();
+
+        // Fresh http-01 pair: renewed by the daemon, nobody has to look.
+        let domains = domains();
+        openssl
+            .issue_self_signed(&domains, &ssl.join("auto"))
+            .unwrap();
+        issuer
+            .write_meta(&ssl.join("auto"), &domains, ChallengeKind::Http01)
+            .unwrap();
+
+        // Fresh dns-01 pair that needs a new order (the pair is missing).
+        let wildcard = vec![Domain::parse("*.example.com").unwrap()];
+        let manual = ssl.join("manual");
+        std::fs::create_dir_all(&manual).unwrap();
+        issuer
+            .write_meta(&manual, &wildcard, ChallengeKind::Dns01)
+            .unwrap();
+
+        let renewals = issuer.pending_renewals(&ssl);
+        assert_eq!(renewals.len(), 1, "got: {renewals:?}");
+        assert_eq!(renewals[0].slug.as_str(), "manual");
+        assert!(
+            renewals[0].needs_human,
+            "a dns-01 pair cannot be renewed in the background"
+        );
+
+        // The renewal decision is unchanged by the challenge kind.
+        assert!(issuer.challenge_of(&manual).unwrap().needs_human());
+        assert_eq!(
+            issuer.challenge_of(&ssl.join("auto")),
+            Some(ChallengeKind::Http01)
+        );
+        // No `acme.json` (self-signed, imported): nothing is known.
+        assert_eq!(issuer.challenge_of(&ssl.join("legacy")), None);
+    }
+
+    #[test]
+    fn an_old_meta_file_without_a_challenge_counts_as_http_01() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_dir = dir.path().join("demo");
+        std::fs::create_dir_all(&cert_dir).unwrap();
+        // Written before dns-01 existed: the field is simply absent.
+        std::fs::write(
+            cert_dir.join(META_FILE),
+            format!(r#"{{"domains":["example.com"],"directory":"{LETS_ENCRYPT_PRODUCTION}"}}"#),
+        )
+        .unwrap();
+
+        // Those certificates *are* renewed in the background, so an upgrade
+        // must not turn every site into a manual one.
+        assert_eq!(
+            issuer().challenge_of(&cert_dir),
+            Some(ChallengeKind::Http01)
+        );
+        assert!(!issuer().challenge_of(&cert_dir).unwrap().needs_human());
+    }
+
+    /// The challenge name in `acme.json` is a contract: `certificates.rs` and
+    /// the docs read `dns-01`, so the writer must not invent `dns01`.
+    #[test]
+    fn the_challenge_kind_is_written_as_the_rfc_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_dir = dir.path().join("demo");
+        std::fs::create_dir_all(&cert_dir).unwrap();
+        let issuer = issuer();
+
+        issuer
+            .write_meta(&cert_dir, &domains(), ChallengeKind::Dns01)
+            .unwrap();
+        let raw = std::fs::read_to_string(cert_dir.join(META_FILE)).unwrap();
+        assert!(raw.contains("\"dns-01\""), "got: {raw}");
+        assert_eq!(issuer.challenge_of(&cert_dir), Some(ChallengeKind::Dns01));
+
+        issuer
+            .write_meta(&cert_dir, &domains(), ChallengeKind::Http01)
+            .unwrap();
+        let raw = std::fs::read_to_string(cert_dir.join(META_FILE)).unwrap();
+        assert!(raw.contains("\"http-01\""), "got: {raw}");
+        assert_eq!(issuer.challenge_of(&cert_dir), Some(ChallengeKind::Http01));
+
+        // The strings the API reports are the same ones.
+        assert_eq!(ChallengeKind::Http01.as_str(), "http-01");
+        assert_eq!(ChallengeKind::Dns01.as_str(), "dns-01");
+    }
+
+    #[test]
     fn pending_renewals_tolerates_a_missing_ssl_directory() {
         let dir = tempfile::tempdir().unwrap();
         let pending = issuer().pending_renewals(&dir.path().join("nope"));
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn only_wildcards_force_dns_01() {
+        assert!(!AcmeIssuer::dns_required(&domains()));
+        assert!(!AcmeIssuer::dns_required(&[]));
+
+        let wildcard = vec![Domain::parse("*.example.com").unwrap()];
+        assert!(AcmeIssuer::dns_required(&wildcard));
+
+        // A mixed set needs it too: the wildcard has no host to fetch
+        // `/.well-known/…` from, and one order runs one challenge type.
+        let mixed = vec![
+            Domain::parse("example.com").unwrap(),
+            Domain::parse("*.example.com").unwrap(),
+        ];
+        assert!(AcmeIssuer::dns_required(&mixed));
+    }
+
+    #[test]
+    fn txt_records_live_under_the_wildcard_parent() {
+        assert_eq!(txt_name("example.com"), "_acme-challenge.example.com");
+        // The `*` is not part of a record an operator can publish.
+        assert_eq!(txt_name("*.example.com"), "_acme-challenge.example.com");
+        assert_eq!(
+            txt_name("shop.example.com"),
+            "_acme-challenge.shop.example.com"
+        );
+    }
+
+    #[test]
+    fn a_pending_order_can_be_read_back_and_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_dir = dir.path().join("demo");
+        let issuer = issuer();
+
+        // Nothing started yet.
+        assert!(issuer.pending_dns(&cert_dir).is_none());
+
+        // The file `begin_dns_order` would have written.
+        let pending = PendingDns {
+            order: "https://acme.example/order/1".to_string(),
+            domains: vec!["*.example.com".to_string()],
+            records: vec![DnsRecord {
+                name: "_acme-challenge.example.com".to_string(),
+                value: "abc-_123".to_string(),
+            }],
+        };
+        issuer.write_pending(&cert_dir, &pending).unwrap();
+
+        // The page renders these; a reload must not lose them.
+        assert_eq!(issuer.pending_dns(&cert_dir).unwrap(), pending.records);
+
+        issuer.discard_dns_order(&cert_dir);
+        assert!(issuer.pending_dns(&cert_dir).is_none());
+
+        // Dropping twice is not an error: a site can be removed twice.
+        issuer.discard_dns_order(&cert_dir);
+    }
+
+    #[test]
+    fn finishing_without_a_pending_order_is_refused_before_any_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_dir = dir.path().join("demo");
+
+        // No order was started, so there is nothing to finish. The message is
+        // produced locally — no CA is contacted with a half-known order.
+        let err = issuer().finish_dns_order(&cert_dir).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("no open DNS challenge"), "got: {text}");
+        assert!(text.contains("demo"), "got: {text}");
+    }
+
+    #[test]
+    fn a_broken_pending_file_is_an_error_not_an_empty_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_dir = dir.path().join("demo");
+        std::fs::create_dir_all(&cert_dir).unwrap();
+        std::fs::write(cert_dir.join(PENDING_FILE), "{ not json").unwrap();
+
+        // `pending_dns` hides it (the page falls back to "no challenge"), but
+        // finishing must say that something is wrong instead of starting a
+        // second order behind the operator's back.
+        let err = issuer().finish_dns_order(&cert_dir).unwrap_err();
+        assert!(err.to_string().contains(PENDING_FILE), "got: {err}");
     }
 
     #[test]

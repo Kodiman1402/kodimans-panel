@@ -21,8 +21,11 @@ pub mod git;
 pub mod integrity;
 pub mod logs;
 pub mod monitoring;
+pub mod net;
 pub mod notifications;
 pub mod php;
+pub mod phpext;
+pub mod postgres;
 pub mod project;
 pub mod protect;
 pub mod registries;
@@ -297,6 +300,24 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(sites::certificate),
         )
         .route(
+            // Write: verifies and installs an uploaded chain/key pair, then
+            // switches the site to `tls = imported` and re-renders the vhost.
+            // Body limit: two PEM fields, each capped at 128 KiB by the daemon.
+            "/sites/{slug}/certificate/import",
+            post(sites::certificate_import).layer(DefaultBodyLimit::max(512 * 1024)),
+        )
+        .route(
+            // Write: two-step dns-01 for wildcard names. `start` creates the
+            // order and shows the TXT records, `finish` validates them and
+            // renders the vhost with the new pair.
+            "/sites/{slug}/certificate/dns-start",
+            post(sites::dns_start),
+        )
+        .route(
+            "/sites/{slug}/certificate/dns-finish",
+            post(sites::dns_finish),
+        )
+        .route(
             // Recursive chown of the active release to `web_user`; the form sits
             // on the edit page, because that is where an operator looks after a
             // "permission denied" in the site.
@@ -326,6 +347,12 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(settings::page),
         )
         .route("/settings/save", post(settings::save))
+        .route(
+            // One `POST` to the CA, separate from the save above: it is a
+            // network call and has to be repeatable on its own.
+            "/settings/acme-account",
+            post(settings::update_account),
+        )
         .route(
             // Channels and per-event subscriptions. Admin-only: the page shows
             // and edits outbound credentials.
@@ -414,6 +441,20 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/backups/remote/action", post(remote::act))
         .route("/backups/remote/file", post(remote::file))
         .route(
+            // The modules of every installed PHP version. Read-only for every
+            // account; installing is admin-only and decided in the handler.
+            "/php",
+            get(phpext::page),
+        )
+        .route("/php/extensions", post(phpext::install))
+        .route(
+            // Read-only for every account; a probe sends traffic and therefore
+            // needs write access.
+            "/net",
+            get(net::page),
+        )
+        .route("/net/probe", post(net::probe))
+        .route(
             // Read-only for every account; adding, deleting and switching a
             // rule is admin-only because a wrong rule cuts the SSH connection.
             "/firewall",
@@ -422,6 +463,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/firewall/add", post(firewall::add))
         .route("/firewall/remove", post(firewall::remove))
         .route("/firewall/toggle", post(firewall::toggle))
+        .route("/firewall/icmp", post(firewall::icmp))
+        .route("/firewall/forward/add", post(firewall::forward_add))
+        .route("/firewall/forward/remove", post(firewall::forward_remove))
         .route(
             // Read-only for every account; banning, lifting a ban and switching
             // a jail are admin-only and decided inside the handlers.
@@ -498,6 +542,19 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/databases/slow",
             get(databases::slow_page).post(databases::slow_save),
         )
+        .route(
+            // PostgreSQL databases the panel owns. Static as well, so it wins
+            // against `/databases/{slug}`.
+            "/databases/postgres",
+            get(postgres::page),
+        )
+        .route("/databases/postgres/create", post(postgres::create))
+        .route("/databases/postgres/rotate", post(postgres::rotate))
+        .route("/databases/postgres/drop", post(postgres::drop))
+        // Two steps: the drop itself is a POST behind a confirmation page.
+        .route("/databases/postgres/delete", get(postgres::delete_confirm))
+        .route("/databases/postgres/detail", get(postgres::detail))
+        .route("/databases/postgres/dump", get(postgres::dump))
         .route(
             // Tables, sizes and the server's connections; the dump is a
             // separate route because it is a download and is audited.

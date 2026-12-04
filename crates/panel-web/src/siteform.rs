@@ -11,7 +11,7 @@
 use std::str::FromStr;
 
 use panel_core::{
-    Domain, PhpVersion, Protection, ProxyRoute, RateLimit, Redirect, RewritePreset, SiteKind,
+    Csp, Domain, PhpVersion, Protection, ProxyRoute, RateLimit, Redirect, RewritePreset, SiteKind,
     SiteSpec, Slug, TlsState, Upstream, ValidationError, VhostOptions,
 };
 
@@ -37,6 +37,8 @@ pub struct SiteDraft {
     pub max_body_mb: String,
     /// Proxy timeout in seconds; empty keeps 60.
     pub timeout_secs: String,
+    /// `limit_rate` in KiB per second; empty means no throttle.
+    pub bandwidth_kbps: String,
     /// Redirect target; empty serves the site itself.
     pub redirect_to: String,
     /// `true` = 301, `false` = 302.
@@ -57,6 +59,20 @@ pub struct SiteDraft {
     pub protection_paths: bool,
     /// Refuse empty user agents and known scan tools.
     pub protection_scanners: bool,
+    /// Send a `Content-Security-Policy` header (an explicit switch, because the
+    /// strictest policy allows nothing but `'self'` and has no other field
+    /// set).
+    pub csp_enabled: bool,
+    /// Extra origins for the policy, separated by commas or whitespace.
+    pub csp_sources: String,
+    /// `'unsafe-inline'` for scripts.
+    pub csp_inline_scripts: bool,
+    /// `'unsafe-inline'` for styles.
+    pub csp_inline_styles: bool,
+    /// `data:` for images.
+    pub csp_data_images: bool,
+    /// The site may embed itself (`frame-ancestors 'self'`).
+    pub csp_allow_frames: bool,
 }
 
 impl SiteDraft {
@@ -85,6 +101,11 @@ impl SiteDraft {
                 .vhost
                 .timeout_secs
                 .map(|secs| secs.to_string())
+                .unwrap_or_default(),
+            bandwidth_kbps: site
+                .vhost
+                .bandwidth_kbps
+                .map(|kbps| kbps.to_string())
                 .unwrap_or_default(),
             redirect_to: site
                 .vhost
@@ -139,6 +160,21 @@ impl SiteDraft {
                 .protection
                 .as_ref()
                 .is_some_and(|protection| protection.block_scanners),
+            csp_enabled: site.vhost.csp.is_some(),
+            csp_sources: site
+                .vhost
+                .csp
+                .as_ref()
+                .map(Csp::source_list)
+                .unwrap_or_default(),
+            csp_inline_scripts: site
+                .vhost
+                .csp
+                .as_ref()
+                .is_some_and(|csp| csp.inline_scripts),
+            csp_inline_styles: site.vhost.csp.as_ref().is_some_and(|csp| csp.inline_styles),
+            csp_data_images: site.vhost.csp.as_ref().is_some_and(|csp| csp.data_images),
+            csp_allow_frames: site.vhost.csp.as_ref().is_some_and(|csp| csp.allow_frames),
         }
     }
 
@@ -226,6 +262,7 @@ impl SiteDraft {
             "" | "plain" => Ok(TlsState::Plain),
             "self_signed" => Ok(TlsState::SelfSigned),
             "acme" => Ok(TlsState::Acme),
+            "imported" => Ok(TlsState::Imported),
             other => Err(format!("Unbekannter TLS-Modus „{other}“.")),
         }
     }
@@ -266,6 +303,15 @@ impl SiteDraft {
                 Some(secs)
             }
         };
+        let bandwidth_kbps = match self.bandwidth_kbps.trim() {
+            "" => None,
+            raw => {
+                let kbps: u32 = raw.parse().map_err(|_| {
+                    format!("Bandbreite „{raw}“ ist keine ganze Zahl in KiB pro Sekunde.")
+                })?;
+                Some(kbps)
+            }
+        };
 
         let redirect = match self.redirect_to.trim() {
             "" => None,
@@ -282,8 +328,10 @@ impl SiteDraft {
             assets_cache: self.assets_cache,
             max_body_mb,
             timeout_secs,
+            bandwidth_kbps,
             rate_limit: self.rate_limit()?,
             protection: self.protection(),
+            csp: self.csp()?,
         };
         vhost
             .validate()
@@ -385,6 +433,37 @@ impl SiteDraft {
         };
         protection.is_active().then_some(protection)
     }
+
+    /// The `Content-Security-Policy`, or `None` when the switch is off.
+    ///
+    /// Sources and switches without the switch are an error and not silently
+    /// dropped: a policy the operator filled in but forgot to enable is exactly
+    /// the state nobody notices.
+    fn csp(&self) -> Result<Option<Csp>, String> {
+        let sources =
+            Csp::parse_sources(&self.csp_sources).map_err(|err| format!("CSP-Quellen: {err}"))?;
+
+        let csp = Csp {
+            sources,
+            inline_scripts: self.csp_inline_scripts,
+            inline_styles: self.csp_inline_styles,
+            data_images: self.csp_data_images,
+            allow_frames: self.csp_allow_frames,
+        };
+
+        if !self.csp_enabled {
+            if !csp.sources.is_empty() || csp.is_active() {
+                return Err(
+                    "Für die CSP sind Quellen oder Schalter gesetzt, aber „Policy senden“ ist \
+                     nicht angehakt — bitte anhaken oder die Angaben entfernen."
+                        .to_string(),
+                );
+            }
+            return Ok(None);
+        }
+
+        Ok(Some(csp))
+    }
 }
 
 /// Turn the daemon's rules into text a user can act on.
@@ -417,6 +496,7 @@ mod tests {
             assets_cache: false,
             max_body_mb: String::new(),
             timeout_secs: String::new(),
+            bandwidth_kbps: String::new(),
             redirect_to: String::new(),
             redirect_permanent: true,
             hotlink: false,
@@ -427,6 +507,12 @@ mod tests {
             protection_methods: false,
             protection_paths: false,
             protection_scanners: false,
+            csp_enabled: false,
+            csp_sources: String::new(),
+            csp_inline_scripts: false,
+            csp_inline_styles: false,
+            csp_data_images: false,
+            csp_allow_frames: false,
         }
     }
 
@@ -504,19 +590,45 @@ mod tests {
         form.websocket = false;
         form.max_body_mb = " 64 ".into();
         form.timeout_secs = "120".into();
+        form.bandwidth_kbps = "512".into();
 
         let vhost = form.to_spec().unwrap().vhost;
         assert!(vhost.assets_cache);
         assert!(!vhost.websocket);
         assert_eq!(vhost.max_body_mb, Some(64));
         assert_eq!(vhost.timeout_secs, Some(120));
+        assert_eq!(vhost.bandwidth_kbps, Some(512));
 
         // Blank fields mean "keep the default".
         form.max_body_mb = "  ".into();
         form.timeout_secs = String::new();
+        form.bandwidth_kbps = String::new();
         let vhost = form.to_spec().unwrap().vhost;
         assert_eq!(vhost.max_body_mb, None);
         assert_eq!(vhost.timeout_secs, None);
+        assert_eq!(vhost.bandwidth_kbps, None);
+    }
+
+    /// The bandwidth field works on its own: a site may throttle transfers
+    /// without an `limit_req` limit, which is a different feature.
+    #[test]
+    fn a_bandwidth_limit_needs_no_rate_limit() {
+        let mut form = draft();
+        form.bandwidth_kbps = "256".into();
+
+        let vhost = form.to_spec().unwrap().vhost;
+        assert_eq!(vhost.bandwidth_value().as_deref(), Some("256k"));
+        assert_eq!(vhost.rate_limit, None);
+    }
+
+    #[test]
+    fn a_bandwidth_limit_is_prefilled_from_a_stored_site() {
+        let mut site = stored();
+        site.vhost.bandwidth_kbps = Some(4096);
+
+        let draft = SiteDraft::from_site(&site);
+        assert_eq!(draft.bandwidth_kbps, "4096");
+        assert_eq!(SiteDraft::from_site(&stored()).bandwidth_kbps, "");
     }
 
     #[test]
@@ -530,6 +642,18 @@ mod tests {
         form.timeout_secs = "9999".into();
         let err = form.to_spec().unwrap_err();
         assert!(err.contains("timeout"), "{err}");
+
+        let mut form = draft();
+        form.bandwidth_kbps = "schnell".into();
+        let err = form.to_spec().unwrap_err();
+        assert!(err.contains("Bandbreite"), "{err}");
+
+        // Zero is "no limit" for nginx and has its own field state (empty), so
+        // the core's bound message comes back instead of a silent switch-off.
+        let mut form = draft();
+        form.bandwidth_kbps = "0".into();
+        let err = form.to_spec().unwrap_err();
+        assert!(err.contains("bandwidth limit"), "{err}");
     }
 
     #[test]
@@ -537,6 +661,20 @@ mod tests {
         let mut form = draft();
         form.tls = "acme".into();
         assert_eq!(form.to_spec().unwrap().tls, TlsState::Acme);
+    }
+
+    /// `imported` is written by `/certificates`, not chosen here — but the edit
+    /// form has to read it back. Without the option the select would show
+    /// „kein TLS“ and the next save would silently drop the imported pair.
+    #[test]
+    fn an_imported_pair_survives_the_form() {
+        let mut form = draft();
+        form.tls = "imported".into();
+        assert_eq!(form.to_spec().unwrap().tls, TlsState::Imported);
+
+        let mut site = stored();
+        site.tls = "imported".into();
+        assert_eq!(SiteDraft::from_site(&site).tls, "imported");
     }
 
     #[test]
@@ -704,6 +842,89 @@ mod tests {
         draft.upstream = "127.0.0.1:3000".into();
         let spec = draft.to_spec().unwrap();
         assert_eq!(spec.routes, site.routes);
+    }
+
+    #[test]
+    fn a_ticked_csp_switch_produces_the_policy() {
+        let mut form = draft();
+        form.csp_enabled = true;
+
+        let csp = form.to_spec().unwrap().vhost.csp.expect("csp");
+        assert!(csp.sources.is_empty());
+        assert!(!csp.inline_scripts);
+        // The strictest policy is still a policy: it allows only `'self'`.
+        assert!(csp.policy().starts_with("default-src 'self';"));
+
+        form.csp_sources = "https://cdn.example.com, https://*.example.net".into();
+        form.csp_inline_scripts = true;
+        form.csp_data_images = true;
+        let csp = form.to_spec().unwrap().vhost.csp.expect("csp");
+        assert_eq!(
+            csp.sources,
+            vec!["https://cdn.example.com", "https://*.example.net"]
+        );
+        assert!(csp.policy().contains(
+            "script-src 'self' https://cdn.example.com https://*.example.net 'unsafe-inline'"
+        ));
+        assert!(csp
+            .policy()
+            .contains("img-src 'self' https://cdn.example.com https://*.example.net data:"));
+
+        // No switch means no header at all.
+        form.csp_enabled = false;
+        form.csp_sources = String::new();
+        form.csp_inline_scripts = false;
+        form.csp_data_images = false;
+        assert_eq!(form.to_spec().unwrap().vhost.csp, None);
+    }
+
+    #[test]
+    fn a_bad_csp_source_names_the_field() {
+        let mut form = draft();
+        form.csp_enabled = true;
+        form.csp_sources = "http://cdn.example.com".into();
+
+        let error = form.to_spec().unwrap_err();
+        assert!(error.contains("CSP-Quellen"), "{error}");
+        assert!(error.contains("https://"), "{error}");
+    }
+
+    #[test]
+    fn csp_settings_without_the_switch_are_refused() {
+        // Typed a CDN but forgot the switch: silently dropping it would be the
+        // state nobody notices.
+        let mut form = draft();
+        form.csp_sources = "https://cdn.example.com".into();
+        let error = form.to_spec().unwrap_err();
+        assert!(error.contains("Policy senden"), "{error}");
+
+        // The same for a lone sub-switch.
+        let mut form = draft();
+        form.csp_data_images = true;
+        assert!(form.to_spec().unwrap_err().contains("Policy senden"));
+    }
+
+    #[test]
+    fn the_csp_fields_are_prefilled_on_edit() {
+        let mut site = stored();
+        site.vhost.csp = Some(Csp {
+            sources: vec!["https://cdn.example.com".to_string()],
+            inline_scripts: false,
+            inline_styles: true,
+            data_images: true,
+            allow_frames: false,
+        });
+
+        let draft = SiteDraft::from_site(&site);
+        assert!(draft.csp_enabled);
+        assert_eq!(draft.csp_sources, "https://cdn.example.com");
+        assert!(draft.csp_inline_styles);
+        assert!(draft.csp_data_images);
+        assert!(!draft.csp_inline_scripts);
+        assert!(!draft.csp_allow_frames);
+
+        // Round trip: editing nothing keeps the stored policy.
+        assert_eq!(draft.to_spec().unwrap().vhost.csp, site.vhost.csp);
     }
 
     fn stored() -> Site {

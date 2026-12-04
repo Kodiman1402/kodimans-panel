@@ -25,9 +25,10 @@ Debian-Paket mit zwei gehärteten systemd-Units und getrennten Benutzern.
 * `panel-web` — unprivilegierte UI (Axum, SSR): Setup-Wizard für den ersten
   Admin, Login/Logout, Dashboard, Site-CRUD inkl. Bearbeiten (`/sites`,
   `/sites/{slug}`), Logs je Site (`/sites/{slug}/logs`), Zertifikatsstatus
-  (`/certificates`, `/sites/{slug}/certificate`), Backups (`/backups`),
-  Konten-Verwaltung (`/account`, `/users`), `/healthz`,
-  `/api/diagnose`. Bindet nur Loopback, TLS gehört vor einen Reverse-Proxy.
+  (`/certificates`, `/sites/{slug}/certificate`), PHP-Erweiterungen (`/php`),
+  Netz-Diagnose (`/net`), Backups (`/backups`), Konten-Verwaltung (`/account`,
+  `/users`), `/healthz`, `/api/diagnose`. Bindet nur Loopback, TLS gehört vor
+  einen Reverse-Proxy.
 * Site-Formulare validieren vor dem Daemon-Aufruf (Domains, Slugs, Upstreams)
   und zeigen Daemon-Fehler im Formular an; abgelehnte Vhosts bleiben mit
   Status `error` und `last_error` in der Liste sichtbar. „Bearbeiten“ schreibt
@@ -41,6 +42,24 @@ Debian-Paket mit zwei gehärteten systemd-Units und getrennten Benutzern.
   `security.limit_extensions = .php`; ohne PHP bleibt es bei `404` für jede
   `.php`-Datei. Die Version muss installiert sein (`php8.3-fpm`), sonst lehnt
   der Daemon ab, statt auf einen Socket zu zeigen, den es nie geben wird.
+* PHP-Erweiterungen (`/php`): je installierter Version eine Tabelle mit allen
+  Modulen, die das Panel anbietet (`gd`, `intl`, `mbstring`, `zip`, …) und ob sie
+  installiert sind. Der Stand kommt aus `dpkg-query`, nicht aus einem `php -m`
+  einer anderen SAPI. „Erweiterung installieren“ (nur Admins) schickt genau einen
+  Namen aus einer Liste im Binary an den Daemon: `apt-get install -y
+  --no-install-recommends php<version>-<modul>` mit Timeout, danach
+  `systemctl reload php<version>-fpm`. Ohne den Reload meldet die Seite das
+  ausdrücklich, statt ein Modul anzuzeigen, das die Worker nicht geladen haben.
+  Ein laufender Paketvorgang (Update, unattended-upgrades) wird als solcher
+  erklärt. Jede Installation steht im Audit-Log.
+* Netz-Diagnose (`/net`): **Ping** (`-c 4 -W 2 -n`) und **Traceroute** (`-n -w 2
+  -q 2 -m 12`) gegen eine Adresse oder einen Hostnamen. Das Panel öffnet keine
+  rohen Sockets, sondern ruft die Systemwerkzeuge mit fester Argumentliste auf;
+  das Ziel ist der einzige freie Wert und wird gegen die DNS-Grammatik geprüft —
+  ein Wert mit führendem `-` wird abgelehnt, damit aus dem Formular keine Option
+  wird. Ein Timeout (20 s/60 s) und ein fehlendes Werkzeug sind **Zustände der
+  Antwort**, keine Fehlerseiten; die Ausgabe wird auf 8 KiB gekürzt, escaped im
+  `<pre>` gezeigt. Lesen alle Rollen, starten nur mit Schreibrecht.
 * Logs je Site: **Logs** in der Liste zeigt die letzten Zeilen von
   `<slug>.access.log` bzw. `<slug>.error.log`, umschaltbar zwischen beiden und
   zwischen 100/200/500 Zeilen. Gelesen wird im Daemon (die Dateien gehören
@@ -54,6 +73,15 @@ Debian-Paket mit zwei gehärteten systemd-Units und getrennten Benutzern.
   neu bestellt — steht „läuft bald ab“, danach „abgelaufen“; fehlende oder
   unlesbare Dateien sind eigene Zustände. Den Inhalt liest `paneld` mit
   `openssl` (die Dateien gehören `root`); über den Socket gehen nur Fakten.
+  Dieselbe Seite nimmt ein **eigenes Zertifikat** auf: für `admin` und
+  `operator` stehen dort zwei Felder für Kette und Schlüssel, „Importieren und
+  Vhost neu laden“ prüft im Daemon (PEM, `openssl`, Schlüssel zum Zertifikat,
+  Restlaufzeit), ersetzt das Paar erst nach bestandener Prüfung und schaltet die
+  Site auf `Eigenes Zertifikat`; ein abgelehnter Upload lässt die Site laufen
+  und nennt den Grund über dem Formular. Mit dem Paar verschwindet
+  `<ssl>/<slug>/acme.json`: nur diese Datei erkennt die Erneuerungsschleife als
+  ACME-Site, und ein gekauftes Zertifikat darf sie nie durch ein
+  Let's-Encrypt-Zertifikat ersetzen.
 * Backups: **Backups** in der Navigation (`/backups`) zeigt die Kopien aus
   `/var/backups/kodimans-panel` mit Stand, Teil, Größe und Alter (Ortszeit des
   Servers, darunter UTC); fehlt eine
@@ -125,9 +153,10 @@ Debian-Paket mit zwei gehärteten systemd-Units und getrennten Benutzern.
   **mit automatischem Rollback**, wenn der Test fehlschlägt.
 * Statische Sites (auch SPA/WordPress/Laravel-Presets) und Reverse-Proxys,
   ACME-Challenge-Pfad, `.git`/`.env`-Schutz, PHP-Quellcode-Schutz.
-* Optional TLS: selbstsignierte Zertifikate (SAN für alle Domains) oder
+* Optional TLS: selbstsignierte Zertifikate (SAN für alle Domains),
   Let's Encrypt über ACME http-01 inkl. automatischer Erneuerung alle sechs
-  Stunden, HTTP→HTTPS-Redirect.
+  Stunden, oder ein selbst importiertes Paar (dann erneuert niemand außer einem
+  neuen Import), HTTP→HTTPS-Redirect.
 * Release-Verzeichnisse mit atomarem `current`-Symlink und Retention.
 * ZIP-Deploy pro statischer Site: Upload wird gestreamt (512-KiB-Chunks über den
   Socket, Limit 64 MiB), im Daemon zwischengelagert (`0600`), entpackt,
@@ -164,7 +193,13 @@ Debian-Paket mit zwei gehärteten systemd-Units und getrennten Benutzern.
   `memory-high` und `load-high` über dieselbe Benachrichtigungs-Pipeline.
 * **Firewall und Fail2ban**: `ufw`-Regeln lesen, hinzufügen, entfernen und
   schalten (Admin), Jails lesen, Adressen sperren/entsperren und Jails
-  schalten; jede Änderung antwortet mit dem frischen Zustand.
+  schalten; jede Änderung antwortet mit dem frischen Zustand. Dazu zwei
+  Schalter, die `ufw` selbst nicht kann und die deshalb als verwalteter Block
+  in `/etc/ufw/before.rules` stehen: **Ping** von außen annehmen oder
+  verwerfen, und **Port-Weiterleitung** (DNAT) auf eine Adresse im internen
+  Netz, mit `FORWARD`-Erlaubnis, optionalem `MASQUERADE` und den Zielen, die
+  kein Tor öffnen dürfen (Loopback, Multicast, Link-Local). Fehlt die Datei,
+  sagt die Seite das, statt einen Schalter ohne Wirkung anzubieten.
 * **Härtungs-Check** (`/security`): zwölf Prüfungen, die nur lesen — SSH-Login
   per Passwort und als root, Bindeadresse des Panels, Rechte von `panel.toml`
   und `panel.db`, Zertifikat und Restlaufzeit je Site, `ufw` inklusive offener
@@ -190,6 +225,21 @@ Debian-Paket mit zwei gehärteten systemd-Units und getrennten Benutzern.
   pro Abfrage, höchstens 200 Zeilen, zehn Sekunden; Schreibendes, Kommentare,
   ein zweites Statement und jeder Backslash werden abgelehnt (`\!` wäre ein
   Shell-Befehl als root).
+* **PostgreSQL** (zweite Engine, panel-eigen): Die Karte auf `/databases` zeigt
+  Version, Datenbanken, Eigentümer und Größe des lokalen Clusters, gelesen über
+  `psql` als Systembenutzer `postgres` (`runuser`, weil Peer-Auth nur den
+  akzeptiert) — auch, was nicht dem Panel gehört. Angelegt, umbenannt im
+  Passwort und gelöscht wird auf `/databases/postgres`: Aus `shop` werden
+  `site_shop` und die Rolle `s_shop`, das Passwort steht in der Tabelle,
+  „Neues Passwort“ ersetzt es, „Löschen“ geht über eine Bestätigungsseite
+  (`DROP DATABASE` samt Rolle, offene Verbindungen werden vorher getrennt).
+  Dazu Tabellen mit Größen (Schätzung aus `reltuples`), die Verbindungen des
+  Clusters — nur lesend, weil ein `pg_terminate_backend` auf der falschen PID die
+  Sitzung eines Menschen beendet — und `pg_dump` als Download (`--no-owner
+  --no-acl`), der als `postgres_dump` im Audit-Log steht. Ein fehlendes `psql`
+  und ein nicht antwortender Server sind zwei verschiedene Zustände mit
+  Begründung, keine Fehlerseite. Eine Engine-Wahl je Site gibt es bewusst nicht:
+  PostgreSQL-Datenbanken hier sind panel-eigen, keine Site-Ressource.
 * **Site-Statistik** (`/sites/{slug}/stats`): Requests pro Tag, 4xx/5xx, Bytes,
   Statusklassen, Top-Pfade, Top-Referrer (auf den Host gekürzt, ohne `Referer`
   `(direkt)`), Top-Clients mit Crawler-Marke und Crawler-Anteil, Top-404 sowie
@@ -245,7 +295,9 @@ Debian-Paket mit zwei gehärteten systemd-Units und getrennten Benutzern.
   admin-only und auditiert, `panelctl integrity <slug>` liefert dieselben
   Zeilen mit Exit 0/2, und der Alarm `integrity:<slug>` meldet Abweichungen.
 * **Vhost-Optionen je Site** (Formular „Site bearbeiten“): WebSocket-Upgrade,
-  Asset-Cache, `client_max_body_size`, Proxy-Timeout, **Weiterleitung**
+  Asset-Cache, `client_max_body_size`, Proxy-Timeout, **Bandbreiten-Limit**
+  (`limit_rate` je Verbindung in KiB/s — eine große Datei oder ein Video lädt
+  nicht schneller; die Anfragen zählt weiter das Rate-Limit), **Weiterleitung**
   (`return 301`/`302`, Ziel mit `$request_uri`), **Hotlink-Schutz**
   (`valid_referers`, nur statische Sites), **Rate-Limits**
   (`limit_req`/`limit_conn` je Client-Adresse, 429) und **Pfadregeln** für einen
@@ -505,6 +557,11 @@ acme_email = "admin@example.com"                 # schaltet ACME ein (Pflicht)
 # acme_eab_hmac = "base64url-schluessel-von-der-ca"
 ```
 
+Kontaktadresse und Directory-URL lassen sich auch im Panel unter **Einstellungen**
+eintragen (nur Administratoren); `paneld` übernimmt sie nach dem Speichern ohne
+Neustart. External Account Binding bleibt der Datei vorbehalten — der HMAC ist ein
+Geheimnis und gehört nicht in ein Formular.
+
 ```bash
 ./target/release/panelctl site apply --name Shop --domain shop.example.com --tls acme
 ```
@@ -525,7 +582,64 @@ so läuft ein DNS- oder Port-80-Fehler nicht ins Rate-Limit des CA. Zum
 Ausprobieren ohne Rate-Limit-Risiko `acme_directory` auf die Staging-URL setzen
 (Zertifikate sind dort nicht vertrauenswürdig). Ohne `acme_email` ist ACME aus; das Dashboard
 zeigt dann eine Warnung und `tls = acme` wird mit `acme_not_configured`
-abgelehnt.
+abgelehnt. Wird die Adresse später auf **Einstellungen** nachgetragen, läuft die
+Erneuerung sofort mit — bereits registrierte CA-Konten behalten allerdings die
+Adresse, mit der sie angelegt wurden (`<root>/certs/acme-account.json`). Damit
+die neue Adresse auch dort ankommt, hat **Einstellungen** unter dem Formular den
+Knopf **Konto aktualisieren**: er schickt die Adresse aus `panel.toml` per
+RFC-8555-`POST` an das bestehende Konto (getrennt vom Speichern, damit ein
+Speichern nicht an der Erreichbarkeit der CA hängt). Gehört das gespeicherte
+Konto zu einer anderen Directory als der eingestellten — etwa staging, während
+Produktion konfiguriert ist —, lehnt der Daemon ab und nennt beide URLs; dann
+muss `<root>/certs/acme-account.json` weg, und die nächste Ausstellung legt ein
+Konto bei der eingestellten CA an. Ohne Kontodatei meldet die Seite „gibt es noch
+kein Konto“. Der Vorgang steht als `acme_account_update` im Audit-Log.
+
+### Wildcards: dns-01 statt http-01
+
+Eine Wildcard-Domain (`*.example.com`) kann keine Zertifizierungsstelle über
+HTTP prüfen — es gibt keinen Host, der `/.well-known/acme-challenge/…`
+ausliefert. Dafür gibt es dns-01: ein TXT-Record unter
+`_acme-challenge.example.com`. Das Panel hat **keine** Zugangsdaten für eine
+DNS-Zone, deshalb läuft die Challenge in zwei Schritten, und der Record kommt von
+Hand:
+
+1. Site mit `*.example.com` und `tls = acme` speichern. Der Daemon lehnt den
+   Vhost mit `acme_dns01` ab — ohne Paar gäbe es nichts zu liefern — und nennt den
+   Weg. Im Browser legt die Oberfläche die Zeile als `ausstehend` an und startet
+   den Auftrag selbst; auf der Seite **Zertifikat**
+   (`/sites/<slug>/certificate`) stehen dann die Records. Auf der Kommandozeile
+   zwei Schritte:
+
+   ```bash
+   ./target/release/panelctl site apply --name Shop --domain '*.example.com' --tls acme
+   #   → error: Wildcard-Domains werden über DNS bestätigt …
+   ./target/release/panelctl site dns-start shop --domain '*.example.com'
+   #   → dns-01 order open for `shop`
+   #     _acme-challenge.example.com IN TXT "9Xr1…"
+   ```
+2. Records in der Zone eintragen (Typ TXT). `*.example.com` und `example.com`
+   im selben Zertifikat teilen sich den Namen `_acme-challenge.example.com`, aber
+   mit **zwei verschiedenen Werten**: beide bleiben nebeneinander stehen.
+3. Abschließen. Der Daemon setzt den Auftrag fort, vergleicht die Werte mit den
+   gezeigten (`acme-pending.json`), lässt die CA validieren und schreibt
+   `<root>/certs/<slug>/{fullchain,privkey}.pem`. Den Vhost rendert danach
+   derselbe Weg wie immer — im Browser automatisch, auf der Kommandozeile mit
+   `panelctl site dns-finish shop` und dem abschließenden `panelctl site apply`.
+   Die Records dürfen anschließend weg.
+
+Ein Fehlversuch ist harmlos: solange die Zone nicht überall verteilt ist, sagt
+die CA das, die Seite bleibt mit den Records stehen, und derselbe Knopf startet
+einen neuen Versuch.
+
+**Der Preis, ehrlich gesagt:** ein so ausgestelltes Paar erneuert `paneld`
+**nicht** automatisch — es kann den TXT-Record nicht setzen. `acme.json` merkt
+sich `"challenge": "dns-01"`, die Erneuerungsschleife überspringt solche Sites
+und legt stattdessen eine Warnung ab („bitte im Panel unter Zertifikat neu
+ausstellen“); fällt die Restlaufzeit unter 30 Tage, erscheint auf der
+Zertifikatsseite der Knopf **Auftrag starten**. Wer die Erneuerung automatisieren
+will, braucht eine Provider-Anbindung (Cloudflare & Co.) — die ist offen, siehe
+[`docs/OFFEN.md`](docs/OFFEN.md), Abschnitt 3.
 
 ## Deploy (ZIP-Upload)
 
@@ -831,13 +945,15 @@ docs/                  Architektur, Installation (Ubuntu), Sicherheit, Release
 
 Die Feature-Entwicklung läuft in Wellen. Was in welcher Welle steckt und **was
 bewusst nicht gebaut wird**, steht mit Begründung in
-[`docs/ROADMAP.md`](docs/ROADMAP.md) — Wellen 1 bis 10 sind umgesetzt, aus Welle 9
-fehlen nur die bewusst zurückgestellten Punkte 44, 45 und 52. Der Nachzügler 38
-aus Welle 8 ist mit Welle 10 fertig geworden. Der aktuelle Stand ist **0.3.4** —
-Welle 7 bis 10 in einem Schnitt, dazu der Patch am SSH-Speichern, der
-CI-Nachlauf, die Startseite des APT-Repositorys, die jetzt beim Bauen aus einer
-Vorlage entsteht, und der Nachschnitt, mit dem das `.deb` wieder seine eigene
-Version mitbringt (Was sich geändert hat, steht in
+[`docs/ROADMAP.md`](docs/ROADMAP.md) — Wellen 1 bis 13 sind umgesetzt, aus Welle 9
+fehlen nur noch die bewusst zurückgestellten Punkte 44 und 45; 52 ist in Welle 12
+nachgeholt (Code fertig, VM-Abnahme offen). Der Nachzügler 38 aus Welle 8 ist mit
+Welle 10 fertig geworden. Was heute offen ist, steht als Abhakliste mit Aufwand,
+Einstieg und Reihenfolge in [`docs/OFFEN.md`](docs/OFFEN.md). Der aktuelle Stand
+ist **0.3.4** — Welle 7 bis 10 in einem Schnitt, dazu der Patch am
+SSH-Speichern, der CI-Nachlauf, die Startseite des APT-Repositorys, die jetzt
+beim Bauen aus einer Vorlage entsteht, und der Nachschnitt, mit dem das `.deb`
+wieder seine eigene Version mitbringt (Was sich geändert hat, steht in
 [`CHANGELOG.md`](CHANGELOG.md)):
 
 | Welle | Inhalt | Stand |
@@ -852,6 +968,17 @@ Version mitbringt (Was sich geändert hat, steht in
 | 8 | Härtungs-Check `/security`, Uptime und Service-Health, Analytics-Ausbau, Integritätsmanifest je Release | Punkte 35–38 fertig — Plan in [`docs/PLAN-WELLE-8.md`](docs/PLAN-WELLE-8.md) |
 | 9 | Docker-Auslastung und Inventar, Speicherbelegung, Registry-Zugänge, Daemon-Einstellungen, IP-Regel ohne Port | Punkte 39–43 fertig; 44/45/52 zurückgestellt |
 | 10 | Statistik-Verlauf, Advanced Website Protection, SSH, WordPress-Härtung, Datei-Upload und `chmod` | Punkte 47–51 fertig — Plan in [`docs/PLAN-WELLE-10.md`](docs/PLAN-WELLE-10.md) |
+| 11 | Content-Security-Policy je Site, PHP-Erweiterungen, Netz-Diagnose `/net` | Punkte 53–55 fertig; Punkt 52 an Welle 12 weitergereicht |
+| 12 | Ping-Schalter und Port-Weiterleitung (`/firewall`) | Punkt 52 fertig (Code), VM-Abnahme offen — [`docs/ABNAHME-ICMP-DNAT.md`](docs/ABNAHME-ICMP-DNAT.md) |
+| 13 | PostgreSQL als zweite Engine (lesend, dann schreibend) | Teil 1 und 2 fertig; Engine-Wahl je Site, Restore und MongoDB offen |
+
+Außerhalb der Wellen kam der **Import eines eigenen Zertifikats** dazu: ein
+Formular auf `/sites/{slug}/certificate`, der Request `CertificateImport`, der
+vierte TLS-Zustand `imported` und Migration 0013 (die Tabelle `sites` wird neu
+gebaut, weil SQLite eine CHECK-Bedingung nicht ändern kann). Der Punkt stand in
+[`docs/OFFEN.md`](docs/OFFEN.md) als Lücke; fertig ist er bis auf die Abnahme mit
+einem echten Zertifikat auf der Test-VM — der Prüfplan steht in
+[`docs/ABNAHME-ZERTIFIKAT-IMPORT.md`](docs/ABNAHME-ZERTIFIKAT-IMPORT.md).
 
 Davor, als Historie:
 
@@ -863,8 +990,11 @@ Davor, als Historie:
 2. **Phase 2** – Let's Encrypt (ACME http-01) inkl. Konto-Verwaltung,
    Bootstrap-Vhost, Hintergrund-Erneuerung und External Account Binding
    (`acme_eab_kid`/`acme_eab_hmac` für ZeroSSL, Google Trust Services und
-   interne CAs) sind fertig. Offen sind DNS-01 (Wildcards) und eine feinere
-   Retry-/Rate-Limit-Steuerung.
+   interne CAs) sind fertig. Dazu seit 0.3.4: die Kontoadresse eines
+   bestehenden Kontos ändern und Wildcards über **dns-01** (Panel zeigt die
+   TXT-Records, ein Mensch trägt sie ein — solche Paare erneuert `paneld`
+   bewusst nicht selbst). Offen sind eine feinere Retry-/Rate-Limit-Steuerung
+   und eine Provider-Anbindung, die dns-01 automatisch erneuert.
 3. **Phase 3** – ZIP-Upload inkl. Streaming zum Daemon, Zip-Slip-Schutz,
    Release-Aktivierung, Deploy-Historie, Rollback auf ein älteres Release per
    Klick, das Löschen einzelner Releases (aktives Release geschützt) und
@@ -898,20 +1028,23 @@ Davor, als Historie:
 
 ### Offen
 
-Diese Punkte sind bewusst zurückgestellt — jeweils mit Begründung im
-„Nicht enthalten“-Satz der Welle in [`docs/ROADMAP.md`](docs/ROADMAP.md):
+Die Abhakliste mit Aufwand, Einstieg und Reihenfolge steht in
+[`docs/OFFEN.md`](docs/OFFEN.md); hier die Kurzfassung. Diese Punkte sind
+bewusst zurückgestellt — jeweils mit Begründung im „Nicht enthalten“-Satz der
+Welle in [`docs/ROADMAP.md`](docs/ROADMAP.md):
 
-* **Zertifikate**: DNS-01 für Wildcards, feinere Retry-/Rate-Limit-Steuerung.
-* **Proxy**: `Content-Security-Policy` je Site. Pfadregeln (mehrere Upstreams)
-  und `limit_req`/`limit_conn` je Site sind mit Welle 7 gebaut.
+* **Zertifikate**: dns-01 für Wildcards ist gebaut, aber manuell — ein Mensch
+  trägt die TXT-Records ein und stößt die Erneuerung an; automatisch wird es
+  erst mit einer Provider-Anbindung (Cloudflare & Co., Zugangsdaten je Zone).
+  Offen ist außerdem eine feinere Retry-/Rate-Limit-Steuerung.
 * **WordPress**: Installation und Updates aus dem Panel, Staging-Klon. Ein
   Update schreibt ins Release und gehört damit in einen Deploy.
-* **Datenbanken**: zweite Engines (PostgreSQL/MongoDB). Die SQL-Konsole je
-  Datenbank ist gebaut — nur lesend.
-* **System**: `ping`/`traceroute` (braucht rohe Sockets) und ein
-  `rlimit`/`oom`-Blick auf einzelne Prozesse.
-* **PHP**: Erweiterungen nachinstallieren; braucht `apt-get` im Daemon und
-  damit eine eigene Allowlist.
+* **Datenbanken**: PostgreSQL ist als panel-eigene Engine gebaut (anlegen,
+  Passwort, löschen, Tabellen, Dump); offen sind die Engine-Wahl je Site, der
+  Restore eines PostgreSQL-Dumps und MongoDB. Die SQL-Konsole je Datenbank ist
+  gebaut — nur lesend.
+* **System**: `rlimit`/`oom`-Blick auf einzelne Prozesse. `ping` und
+  `traceroute` sind mit der Netz-Diagnose (`/net`) gebaut.
 * **Docker**: `exec` in einen Container, eigene Netzwerke **anlegen** und eine
   freie Compose-Datei aus dem Browser — heute wird sie aus `docker_stacks`
   **erzeugt**. Ein YAML-Dokument zu prüfen heißt, `privileged`, `network_mode:
@@ -921,13 +1054,14 @@ Diese Punkte sind bewusst zurückgestellt — jeweils mit Begründung im
   `docker volume rm` und `prune` sind der eine Klick, nach dem nichts mehr
   nachzuvollziehen ist, und `daemon.json` (Spiegel, Log-Rotation, cgroup-Treiber)
   gilt für jeden Container auf dem Host.
-* **Betrieb**: Integritätsmanifest pro Release, Auswertung mit GoAccess.
+* **Betrieb**: Auswertung mit GoAccess. Das Integritätsmanifest pro Release ist
+  mit Punkt 38 gebaut und auf `/sites/{slug}/integrity` sichtbar.
 * **APT-Repository**: Veröffentlichung unter einer festen Host-Adresse
   (Erzeugung, Signatur und Selbsttest sind fertig).
 
 Bewusst nicht geplant: Mailserver, unverschlüsseltes FTP (SFTP-Konten je Site
-gibt es), Web-Terminal, Online-Editor, KI-Assistent, App-Store mit
-Fremdinstallern, Multi-WebServer, Code-Editor im Browser.
+gibt es), Web-Terminal, Code-Editor mit Vorschau, KI-Assistent, App-Store mit
+Fremdinstallern, Multi-WebServer.
 
 ## Autor und Unterstützung
 

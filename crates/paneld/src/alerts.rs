@@ -194,12 +194,17 @@ fn notices(state: &DaemonState) -> Vec<Notice> {
     if let Response::Backups(report) = crate::backups::list() {
         notices.extend(backup_notice(&report, unix_now()));
     }
-    if let Response::Certificates(report) = crate::certificates::list(&state.layout) {
+    if let Response::Certificates(report) =
+        crate::certificates::list(&state.layout, crate::acme_now(state).as_deref())
+    {
         notices.extend(certificate_notices(&report));
     }
-    if let Response::Firewall(report) =
-        crate::firewall::status(state.firewall.as_ref(), state.config.ssh_port)
-    {
+    if let Response::Firewall(report) = crate::firewall::status(
+        state.firewall.as_ref(),
+        state.ufw_files.as_ref(),
+        &state.ufw_paths,
+        state.config.ssh_port,
+    ) {
         notices.extend(firewall_notice(&report));
     }
 
@@ -377,11 +382,18 @@ fn certificate_notices(report: &CertificateListReport) -> Vec<Notice> {
         .iter()
         .filter_map(|cert| {
             let days = cert.days_left?;
+            // A dns-01 pair is not renewed by the daemon, so the message has to
+            // say what to do instead of implying that it will fix itself.
+            let manual = if cert.dns01 {
+                " Die Ausstellung lief über DNS: bitte im Panel unter „Zertifikat“ neu ausstellen."
+            } else {
+                ""
+            };
             let (level, text) = if days < 0 {
                 (
                     Level::Critical,
                     format!(
-                        "Das Zertifikat für `{}` ist seit {} Tagen abgelaufen.",
+                        "Das Zertifikat für `{}` ist seit {} Tagen abgelaufen.{manual}",
                         cert.slug,
                         days.unsigned_abs()
                     ),
@@ -390,7 +402,7 @@ fn certificate_notices(report: &CertificateListReport) -> Vec<Notice> {
                 (
                     Level::Warning,
                     format!(
-                        "Das Zertifikat für `{}` läuft in {days} Tagen ab.",
+                        "Das Zertifikat für `{}` läuft in {days} Tagen ab.{manual}",
                         cert.slug
                     ),
                 )
@@ -590,6 +602,8 @@ mod tests {
             self_signed: false,
             managed: true,
             error: None,
+            dns01: false,
+            pending_dns: Vec::new(),
         }
     }
 
@@ -618,6 +632,32 @@ mod tests {
             "{}",
             notices[1].text
         );
+        // An http-01 pair is renewed in the background: no instruction needed.
+        assert!(
+            !notices[1].text.contains("neu ausstellen"),
+            "{}",
+            notices[1].text
+        );
+    }
+
+    #[test]
+    fn a_dns_01_certificate_points_at_the_manual_renewal() {
+        let mut manual = certificate("shop", Some(5));
+        manual.dns01 = true;
+        let report = CertificateListReport {
+            certs: vec![manual],
+        };
+
+        let notices = certificate_notices(&report);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        // The daemon will not renew it, so telling the operator *that* is the
+        // whole point of the notice.
+        assert!(
+            notices[0].text.contains("neu ausstellen"),
+            "{}",
+            notices[0].text
+        );
+        assert!(notices[0].text.contains("5 Tagen"), "{}", notices[0].text);
     }
 
     fn firewall(available: bool, enabled: bool) -> FirewallReport {
@@ -629,6 +669,9 @@ mod tests {
             ssh_port: 22,
             rules: Vec::new(),
             unmanaged: Vec::new(),
+            icmp_echo_request: true,
+            before_rules: true,
+            forwards: Vec::new(),
         }
     }
 

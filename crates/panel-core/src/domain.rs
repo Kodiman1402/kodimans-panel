@@ -18,6 +18,12 @@ const RESERVED_HOSTS: &[&str] = &["localhost", "localhost.localdomain", "ip6-loc
 /// Only ASCII / punycode input is accepted. IDN conversion is done by the web
 /// layer (or the user), which keeps this crate free of heavyweight unicode
 /// dependencies and makes the validation rules obvious.
+///
+/// A wildcard is allowed as exactly one leading label (`*.example.com`); it
+/// covers one level below its parent, so it is not a name that resolves on its
+/// own. Everything after the `*.` is validated like a normal domain, which is
+/// what keeps `*.com` or `foo.*.example.com` out. Certificates for such a name
+/// need ACME dns-01 — that is a decision of the issuance layer, not of parsing.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Domain(String);
@@ -33,14 +39,22 @@ impl Domain {
         if trimmed.len() > MAX_DOMAIN_LEN {
             return Err(ValidationError::DomainTooLong);
         }
-        if trimmed.contains('*') {
+
+        // A wildcard is the *first* label and nothing else: `*.example.com`.
+        // Any other `*` is a typo (`foo.*.com`, `a*.com`) and is refused, as is
+        // a bare `*.` without a domain behind it.
+        let (wildcard, base) = match trimmed.strip_prefix("*.") {
+            Some(rest) => (true, rest),
+            None => (false, trimmed),
+        };
+        if base.contains('*') || (wildcard && base.is_empty()) {
             return Err(ValidationError::Wildcard(trimmed.to_string()));
         }
         if !trimmed.is_ascii() {
             return Err(ValidationError::NonAscii(trimmed.to_string()));
         }
 
-        let name = trimmed.to_ascii_lowercase();
+        let name = base.to_ascii_lowercase();
 
         if name.parse::<std::net::IpAddr>().is_ok() {
             return Err(ValidationError::IpAddress(name));
@@ -66,7 +80,7 @@ impl Domain {
             return Err(ValidationError::Reserved(name));
         }
 
-        Ok(Self(name))
+        Ok(Self(if wildcard { format!("*.{name}") } else { name }))
     }
 
     /// The canonical representation.
@@ -74,8 +88,38 @@ impl Domain {
         &self.0
     }
 
+    /// `true` for `*.example.com`.
+    ///
+    /// Such a name never resolves on its own; it only matches one label level
+    /// below its parent, and a CA can only validate it over DNS.
+    pub fn is_wildcard(&self) -> bool {
+        self.0.starts_with("*.")
+    }
+
+    /// `example.com` for `*.example.com`, the name itself otherwise.
+    ///
+    /// This is the name the ACME dns-01 record lives under
+    /// (`_acme-challenge.<parent>`).
+    pub fn wildcard_parent(&self) -> &str {
+        self.0.strip_prefix("*.").unwrap_or(&self.0)
+    }
+
     /// `true` when `self` is `other` or a subdomain of `other`.
+    ///
+    /// A wildcard covers exactly one label level: `x.example.com` lies within
+    /// `*.example.com`, `a.b.example.com` does not. The other direction still
+    /// holds — a wildcard lies within its parent.
     pub fn is_within(&self, other: &Domain) -> bool {
+        if other.is_wildcard() {
+            let Some(rest) = self.0.strip_suffix(other.wildcard_parent()) else {
+                return false;
+            };
+            let Some(label) = rest.strip_suffix('.') else {
+                return false;
+            };
+            return !label.is_empty() && !label.contains('.');
+        }
+
         self.0 == other.0
             || self
                 .0
@@ -208,8 +252,62 @@ mod tests {
     }
 
     #[test]
-    fn rejects_wildcards() {
-        assert!(matches!(err("*.example.com"), ValidationError::Wildcard(_)));
+    fn accepts_a_single_leading_wildcard() {
+        assert_eq!(ok("*.example.com"), "*.example.com");
+        assert_eq!(ok("*.example.co.uk"), "*.example.co.uk");
+        // Same canonicalisation as any other name.
+        assert_eq!(ok("  *.Example.COM.  "), "*.example.com");
+
+        let wildcard = Domain::parse("*.example.com").unwrap();
+        assert!(wildcard.is_wildcard());
+        assert_eq!(wildcard.wildcard_parent(), "example.com");
+
+        let plain = Domain::parse("www.example.com").unwrap();
+        assert!(!plain.is_wildcard());
+        assert_eq!(plain.wildcard_parent(), "www.example.com");
+    }
+
+    #[test]
+    fn rejects_wildcards_that_are_not_a_leading_label() {
+        let wildcard = |input: &str| matches!(err(input), ValidationError::Wildcard(_));
+
+        // A star somewhere else is a typo, not a wildcard.
+        assert!(wildcard("foo.*.example.com"));
+        assert!(wildcard("a*.example.com"));
+        assert!(wildcard("*example.com"));
+        assert!(wildcard("**.example.com"));
+        assert!(wildcard("*.*.example.com"));
+        // A bare star has no domain behind it.
+        assert!(wildcard("*."));
+        assert!(wildcard("*"));
+
+        // A wildcard still needs a registrable domain: `*.com` is not one, and
+        // `*.` over an IP address makes no sense either.
+        assert!(matches!(err("*.com"), ValidationError::MissingDot(_)));
+        assert!(matches!(
+            err("*.192.168.0.1"),
+            ValidationError::IpAddress(_)
+        ));
+        assert!(matches!(
+            err("*.example.local"),
+            ValidationError::Reserved(_)
+        ));
+    }
+
+    #[test]
+    fn wildcard_is_within_its_parent_but_not_the_other_way_round() {
+        let wildcard = Domain::parse("*.example.com").unwrap();
+        let parent = Domain::parse("example.com").unwrap();
+        let one = Domain::parse("x.example.com").unwrap();
+        let deeper = Domain::parse("a.b.example.com").unwrap();
+
+        assert!(wildcard.is_within(&parent));
+        // A wildcard stands for exactly one label level.
+        assert!(one.is_within(&wildcard));
+        assert!(!deeper.is_within(&wildcard));
+        // The parent does not sit inside the wildcard: a certificate for
+        // `*.example.com` does not cover `example.com`.
+        assert!(!parent.is_within(&wildcard));
     }
 
     #[test]

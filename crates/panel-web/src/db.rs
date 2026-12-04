@@ -103,7 +103,22 @@ pub struct SiteDatabase {
     pub created_at: i64,
 }
 
-/// One entry of the deploy history of a site.
+/// One PostgreSQL database the panel created (see `migrations/0012`).
+///
+/// Not tied to a site: the role lives in the whole cluster and the database is
+/// not a resource of `/var/www/<slug>`. The row is what makes a database
+/// *panel-owned* — the page drops only what it can show here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgDatabase {
+    pub id: i64,
+    /// Full database name (`site_<stem>`).
+    pub name: String,
+    /// The cluster-wide role that owns it (`s_<stem>`).
+    pub db_role: String,
+    /// Generated password, stored so the operator can look it up again.
+    pub password: String,
+    pub created_at: i64,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeployRow {
     /// Release directory name, e.g. `0000000001-000000000`.
@@ -190,6 +205,17 @@ fn database_row(row: &SqliteRow) -> Result<SiteDatabase> {
         site_name: row.try_get("site_name")?,
         name: row.try_get("name")?,
         db_user: row.try_get("db_user")?,
+        password: row.try_get("password")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+/// Read one `pg_databases` row; both queries select the same columns.
+fn pg_database_row(row: &SqliteRow) -> Result<PgDatabase> {
+    Ok(PgDatabase {
+        id: row.try_get("id")?,
+        name: row.try_get("name")?,
+        db_role: row.try_get("db_role")?,
         password: row.try_get("password")?,
         created_at: row.try_get("created_at")?,
     })
@@ -1385,6 +1411,69 @@ impl Db {
         Ok(())
     }
 
+    // --------------------------------------------------- postgres databases --
+
+    /// Every PostgreSQL database the panel created, oldest first.
+    pub async fn pg_databases(&self) -> Result<Vec<PgDatabase>> {
+        let rows = sqlx::query(
+            "SELECT id, name, db_role, password, created_at FROM pg_databases \
+             ORDER BY name",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(pg_database_row).collect()
+    }
+
+    /// One row by its full database name.
+    pub async fn pg_database(&self, name: &str) -> Result<Option<PgDatabase>> {
+        let rows = sqlx::query(
+            "SELECT id, name, db_role, password, created_at FROM pg_databases \
+             WHERE name = ?1",
+        )
+        .bind(name)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.first().map(pg_database_row).transpose()
+    }
+
+    /// Record a database the daemon just created (or repaired).
+    ///
+    /// `name` is the key: a second create for the same name ends in the same
+    /// row with the new password, exactly like the MariaDB table keys on the
+    /// site.
+    pub async fn save_pg_database(
+        &self,
+        name: &str,
+        db_role: &str,
+        password: &str,
+        now: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO pg_databases (name, db_role, password, created_at) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (name) DO UPDATE SET db_role = excluded.db_role, \
+             password = excluded.password",
+        )
+        .bind(name)
+        .bind(db_role)
+        .bind(password)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Forget one database after it was dropped.
+    pub async fn delete_pg_database(&self, name: &str) -> Result<()> {
+        sqlx::query("DELETE FROM pg_databases WHERE name = ?1")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Revoke one session, but only if it belongs to `user_id`.
     pub async fn delete_user_session(&self, user_id: i64, id: &str) -> Result<bool> {
         let done = sqlx::query("DELETE FROM sessions WHERE id = ?1 AND user_id = ?2")
@@ -1532,12 +1621,144 @@ mod tests {
             .count()
     }
 
+    /// Migration 0013 baut `sites` neu, weil SQLite eine CHECK-Bedingung nicht
+    /// ändern kann. Der Test spielt den gefährlichen Teil durch: eine Datenbank
+    /// auf Stand 0012 mit Zeilen in *allen* Kindtabellen, dann 0013. Ohne die
+    /// `PRAGMA foreign_keys = OFF`-Klammer in der Migration würde der
+    /// `DROP TABLE sites` über `ON DELETE CASCADE` alles darunter mitlöschen —
+    /// ohne Fehlermeldung.
+    #[tokio::test]
+    async fn migration_0013_keeps_domains_deploys_and_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = SqliteConnectOptions::new()
+            .filename(dir.path().join("panel.db"))
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+
+        // Stand 0012: alles bis zur neuen Migration einzeln einspielen.
+        for migration in MIGRATOR.iter() {
+            if migration.version >= 13 {
+                break;
+            }
+            sqlx::raw_sql(migration.sql.clone())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        sqlx::raw_sql(
+            "INSERT INTO sites (id, slug, name, kind, preset, tls, status, docroot, \
+             created_at, updated_at, hook_token) \
+             VALUES (7, 'demo', 'Demo', 'static', 'none', 'acme', 'active', \
+             '/var/www/demo', 1, 2, 'hook'); \
+             INSERT INTO site_domains (site_id, domain, is_primary) \
+             VALUES (7, 'example.com', 1); \
+             INSERT INTO deploys (site_id, release, source, created_at) \
+             VALUES (7, 'r1', 'manual', 3); \
+             INSERT INTO site_databases (site_id, name, db_user, password, created_at) \
+             VALUES (7, 'site_demo', 's_demo', 'secret', 4);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Wie der Migrator: die Datei als Ganzes, ohne äußere Transaktion.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(
+            include_str!("../../../migrations/0013_site_tls_imported.sql").to_string(),
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Die Site hat den Umbau samt Id überlebt.
+        let (slug, tls): (String, String) =
+            sqlx::query_as("SELECT slug, tls FROM sites WHERE id = 7")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(slug, "demo");
+        assert_eq!(tls, "acme");
+
+        // Und die Kindtabellen zeigen weiter auf `sites`, nicht auf `sites_new`.
+        for (table, count_sql) in [
+            (
+                "site_domains",
+                "SELECT COUNT(*) FROM site_domains WHERE site_id = 7",
+            ),
+            ("deploys", "SELECT COUNT(*) FROM deploys WHERE site_id = 7"),
+            (
+                "site_databases",
+                "SELECT COUNT(*) FROM site_databases WHERE site_id = 7",
+            ),
+        ] {
+            let rows: i64 = sqlx::query_scalar(count_sql)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(rows, 1, "{table} hat den Umbau nicht überlebt");
+
+            let sql: String = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name = ?1")
+                .bind(table)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert!(
+                sql.contains("REFERENCES sites ("),
+                "{table} zeigt nach der Migration auf die falsche Tabelle: {sql}"
+            );
+        }
+
+        let violations = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(violations.is_empty(), "Fremdschlüssel sind kaputt");
+
+        // Der neue Zustand ist erlaubt, Unsinn bleibt verboten.
+        sqlx::query("UPDATE sites SET tls = 'imported' WHERE id = 7")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let rejected = sqlx::query("UPDATE sites SET tls = 'bogus' WHERE id = 7")
+            .execute(&pool)
+            .await;
+        assert!(rejected.is_err(), "die CHECK-Bedingung fehlt");
+
+        // Das AUTOINCREMENT läuft hinter der übernommenen Id weiter und der
+        // Teilindex aus 0002 ist wieder da.
+        let next: i64 = sqlx::query_scalar(
+            "INSERT INTO sites (slug, name, kind, preset, tls, status, docroot, \
+             created_at, updated_at) \
+             VALUES ('zwei', 'Zwei', 'static', 'none', 'plain', 'pending', '/var/www/zwei', 5, 5) \
+             RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(next, 8);
+
+        let duplicate = sqlx::query("UPDATE sites SET hook_token = 'hook' WHERE id = 8")
+            .execute(&pool)
+            .await;
+        assert!(
+            duplicate.is_err(),
+            "idx_sites_hook_token wurde nicht neu angelegt"
+        );
+    }
+
     #[tokio::test]
     async fn migrations_create_an_empty_schema() {
         let (_dir, db) = temp_db().await;
         assert_eq!(db.user_count().await.unwrap(), 0);
         assert_eq!(db.audit_count().await.unwrap(), 0);
         assert!(db.setting("web.secret").await.unwrap().is_none());
+        // 0012 legt `pg_databases` an; ohne die Tabelle scheitert die Abfrage.
+        assert!(db.pg_databases().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1946,6 +2167,7 @@ mod tests {
             assets_cache: true,
             max_body_mb: Some(64),
             timeout_secs: Some(120),
+            bandwidth_kbps: Some(2048),
             ..panel_core::VhostOptions::default()
         };
         let mut record = demo_site(&domains);

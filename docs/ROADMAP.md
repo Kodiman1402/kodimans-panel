@@ -149,7 +149,7 @@ Regeln für alle Punkte:
 
 | # | Feature | Umsetzung | Status |
 |---|---------|-----------|--------|
-| 32 | **Rate-Limits je Site** (aus „Offen“) | `VhostOptions::rate_limit` (`RateLimit{rps,burst,conns}`): `limit_req` je Client-Adresse mit `burst … nodelay` und `limit_req_status 429` (ein Limit ist kein kaputter Server, 503 wäre gelogen), optional `limit_conn`. Die **Zonen** gehören in den `http`-Block, den das Distributionspaket besitzt — deshalb schreibt `paneld` nie in `nginx.conf`, sondern je Site ein Fragment (`<paneld>/limits/<slug>.conf`, nur `limit_req_zone`/`limit_conn_zone`) und daraus die geladene Datei `conf.d/kodimans-limits.conf`; die Sandbox-Root-Conf bekommt dafür ein eigenes `include conf.d/*.conf`, eine bestehende wird beim Start aktualisiert (nur wenn sie unseren Header trägt). Fehlt bei einer Produktions-Installation der `conf.d`-Include, sagt der Fehler das mit Pfad statt still nichts zu begrenzen. Zonenname `kodimans_<slug>_req`/`_conn` (`-` → `_`), damit zwei Sites nicht eine Rate teilen; `SiteRemove` räumt das Fragment mit ab, ein fehlgeschlagenes `apply` stellt die Zonendatei byteweise zurück. Grenzen im Core (`rps` 1…10 000, `burst` ≤ 10 000, `conns` 1…10 000), Formular mit drei Zahlenfeldern, Default-Burst 20 | fertig |
+| 32 | **Rate-Limits je Site** (aus „Offen“) | `VhostOptions::rate_limit` (`RateLimit{rps,burst,conns}`): `limit_req` je Client-Adresse mit `burst … nodelay` und `limit_req_status 429` (ein Limit ist kein kaputter Server, 503 wäre gelogen), optional `limit_conn`. Die **Zonen** gehören in den `http`-Block, den das Distributionspaket besitzt — deshalb schreibt `paneld` nie in `nginx.conf`, sondern je Site ein Fragment (`<paneld>/limits/<slug>.conf`, nur `limit_req_zone`/`limit_conn_zone`) und daraus die geladene Datei `conf.d/kodimans-limits.conf`; die Sandbox-Root-Conf bekommt dafür ein eigenes `include conf.d/*.conf`, eine bestehende wird beim Start aktualisiert (nur wenn sie unseren Header trägt). Fehlt bei einer Produktions-Installation der `conf.d`-Include, sagt der Fehler das mit Pfad statt still nichts zu begrenzen. Zonenname `kodimans_<slug>_req`/`_conn` (`-` → `_`), damit zwei Sites nicht eine Rate teilen; `SiteRemove` räumt das Fragment mit ab, ein fehlgeschlagenes `apply` stellt die Zonendatei byteweise zurück. Grenzen im Core (`rps` 1…10 000, `burst` ≤ 10 000, `conns` 1…10 000), Formular mit drei Zahlenfeldern, Default-Burst 20. **Nachtrag 4.12.2026:** dazu `VhostOptions::bandwidth_kbps` → `limit_rate <n>k` je Verbindung (1…1 000 000 KiB/s, Feld im selben Formular, `nginx -t` in der Sandbox) — aaPanels „Traffic Limit“ ist eine Übertragungsrate, keine Anfragen-Bremse | fertig |
 | 33 | **SQL-Konsole, nur lesend** (aus „Offen“) | `DatabaseQuery{site,sql}` → `DatabaseQueryReport{columns,rows,truncated,milliseconds}`. Der Guard (`check_read_only_query`) ist die eigentliche Arbeit: genau ein Statement (kein `;`), keine Kommentare (`/*`, `--`, `#`), **kein Backslash** (der `mysql`-Client führt `\!` als Shell-Befehl **als root** aus), nur `SELECT`/`SHOW`/`DESCRIBE`/`EXPLAIN`/`TABLE`/`WITH … SELECT`, kein `OUTFILE`/`DUMPFILE`, kein `FOR UPDATE`. Tokens werden mit übersprungenen String-Literalen gebildet, damit `WHERE action = 'delete'` kein `DELETE` ist. Grenzen: 8 KiB Statement, 200 Zeilen, 128 KiB Ausgabe (an der letzten vollen Zeile gekürzt, `truncated` sagt es), 10 Sekunden Wanduhr über `timeout(1)` (Exit 124 → „nach 10 Sekunden abgebrochen“) — der Client bekommt das Statement über stdin, die Datenbank über `argv` (beides `SqlId`). Admin/Operator, Audit `database_query` mit gekürztem Statement (200 Zeichen), die Seite escapt jede Zelle und lässt `NULL` als `NULL` stehen. Kein `SET`, kein `KILL`, keine Transaktionen: was schreibt, gehört in die Anwendung | fertig |
 | 34 | **Pfadregeln im Reverse-Proxy** (Punkt 9, Teil 1) | `SiteSpec::routes: Vec<ProxyRoute{path,upstream}>` — Regeln gehören zur Site, nicht zur Enum-Variante, damit ein Wechsel des Haupt-Upstreams sie nicht verliert. Persistenz in einer eigenen Spalte (`sites.proxy_routes`, Migration 0011, JSON, `NULL` = keine Regeln, kaputter Wert = keine Regeln), Formular als Textarea „`/api/ 127.0.0.1:9000` pro Zeile“. Pfad muss mit `/` beginnen **und** enden (sonst fängt `/api` auch `/apix`), kein `/`, kein `//`, kein `..`, nur `[A-Za-z0-9._~/-]`, ≤ 64 Zeichen, ≤ 8 Regeln, keine doppelten Pfade; eine statische Site lehnt Regeln ab (Core **und** Formular). Der Renderer schreibt je Regel ein `location <pfad>` **vor** den Catch-all, mit denselben Proxy-Headern, WebSocket-Upgrade und Timeouts wie der Haupt-Upstream; `proxy_pass` trägt keinen URI-Teil, der Pfad bleibt also erhalten. Ein `location`-Block ist der ganze Umfang: **kein** CSP-Feld, keine Header-Regeln je Pfad | fertig |
 
@@ -200,7 +200,7 @@ portlose Teil; ICMP und DNAT stehen als 52 zurück.
 | 41 | **Docker-Registry-Zugänge** | `/docker/registries`: welche Registries docker kennt, aus `<docker config dir>/config.json` (nur Server und „hat Zugangsdaten“, **nie** das `auth`-Feld — es ist `base64(user:password)`), plus `credsStore`/`credHelpers` als Hinweis. Anmelden geht über `docker login --username … --password-stdin`, Abmelden über `docker logout <server>`; das Panel speichert **kein** Passwort, es gibt also nichts zu rotieren. Server und Benutzer werden validiert (kein führendes `-`, keine Leerzeichen), ein Passwort mit Zeilenumbruch wird abgelehnt (`--password-stdin` liest eine Zeile). Admin-only, Audit `docker_registry_login`/`_logout` mit Server und Benutzer | fertig |
 | 42 | **Docker-Daemon-Einstellungen** | `/docker/daemon` für die Schlüssel, die sich gefahrlos modellieren lassen: `registry-mirrors` (max. 5, URL-geprüft), `log-driver` (`json-file`/`local`) mit `log-opts.max-size`/`max-file` (1–50), `cgroupdriver`, `iptables`, `ipv6` (jeweils drei Zustände: nicht gesetzt/ja/nein). Gespeichert wird **gemerged**: fremde Schlüssel und fremde `log-opts` bleiben stehen und werden benannt. Danach `systemctl restart docker` und `docker version` als Rückmeldung — antwortet der Daemon nicht, wird die vorherige Datei zurückgeschrieben und erneut gestartet; der Fehler sagt das. Ohne Änderung kein Neustart. `panelctl docker daemon` zeigt den Zustand (lesend, weil Speichern alle Container trifft) | fertig |
 | 43 | **IP-Regel ohne Port** | Eine Regel darf jetzt ohne Port gelten und deckt dann **alle** Ports einer Quelle (`ufw deny from 203.0.113.7`) — der Weg, eine Adresse überall zu sperren, statt sie portweise zu wiederholen. `port` ist im Modell, im IPC und im Formular `Option<u16>`; ohne Port sind eine Quelle und „TCP+UDP“ Pflicht (sonst meint die Regel den ganzen Host), Port 0 bleibt ein Fehler. `ufw status` druckt solche Regeln mit `Anywhere` im Ziel — der Parser erkennt sie, die Tabelle zeigt „alle Ports“, und die Regel lässt sich wieder löschen. **Block ICMP und Port-Weiterleitung (DNAT)** bleiben zurückgestellt, siehe Punkt 52 | fertig (Teil 1) |
-| 52 | **ICMP-Regeln und Port-Weiterleitung** | `ufw block icmp` nimmt jedem `ping`-Debug den Boden weg, ohne etwas zu schützen; `ufw route …` ist eine zweite Regeltabelle mit eigenen Zielen, die `ufw status` nicht zeigt — das Panel müsste sie aus `before.rules`-Fragmenten rekonstruieren. Beides zurückgestellt, bis ein echter Bedarf mit eigener Anzeige daneben steht | zurückgestellt |
+| 52 | **ICMP-Regeln und Port-Weiterleitung** | `ufw deny icmp` greift nicht (das ACCEPT steht in `ufw-before-input` vor der Nutzerkette), DNAT kennt `ufw` nicht — deshalb ein verwalteter Block in `/etc/ufw/before.rules` (`panel_system::ufwfiles`): Filter-Teil vor `# ok icmp codes for INPUT`, NAT-Teil in einem vorhandenen `*nat`-Abschnitt, beide zwischen Markern und idempotent. Ping-Schalter (die vier PMTU-Typen bleiben erlaubt), Weiterleitungen `tcp`/`udp` auf IPv4 mit `FORWARD`-ACCEPT und optionalem `MASQUERADE`; Ziele Loopback/`0.0.0.0`/Broadcast/Multicast/Link-Local gesperrt (Cloud-Metadaten!). Sichern → schreiben → `ufw reload`, bei Fehler Rückschreiben und erneut laden; leerer Zustand entfernt den Block restlos. Seite, IPC, Audit | fertig (Code) — **VM-Abnahme offen**, siehe [ABNAHME-ICMP-DNAT.md](ABNAHME-ICMP-DNAT.md) |
 | 44 | **System-Hardening (`chattr`)** | Dateien/Verzeichnisse gegen Änderung sperren („read“/„append“), Crontab-, Benutzer- und Dienst-Schutz mit einem Hauptschalter. Zurückgestellt, weil es genau die Operationen blockiert, die dieses Panel ausführt (Deploy, PHP-Pool, Vhost, `apt`); aaPanel verlangt selbst „vor Installation/Update ausschalten“ — ein Schalter, den man vor jedem Deploy umlegen muss, ist eine Falle | zurückgestellt |
 | 45 | **Scan-Erkennung** | Auswertung der nginx-Zugriffsprotokolle auf Port-Scans je IP mit Sperrliste. Zurückgestellt: das ist ein Auswertungsdienst mit eigener Datenhaltung (und ohne fail2ban ein zweites Sperrsystem daneben). Wer es braucht, fährt `fail2ban` mit einem `nginx-*`-Filter — das Panel zeigt dieses Jail schon | zurückgestellt |
 | 46 | **Ein-Klick-Vorlagen und Katalog** | `/docker` zeigt jede Vorlage als Karte mit eigenem Formular; ein Klick legt an und startet. Ohne Namen leitet der Daemon `<präfix><vorlage>-<n>` ab (erste freie Nummer, Kollisionsprüfung vor dem Anlegen der Verzeichnisse). Dazu ein Katalog im Binary (`panel-system::catalog`: nginx, redis, adminer, whoami) ohne `panel.toml`-Eintrag — zustandslos, ohne Zugangsdaten, Ports nur auf `127.0.0.1`; eine konfigurierte Vorlage gewinnt gegen den Katalog-Eintrag desselben Namens, Datenbanken bleiben in `panel.toml` (Passwort = Secret). Katalog-Einträge laufen in `cargo test` durch dieselben Prüfungen wie eine Vorlage; `panelctl docker create --template …` nimmt ohne `--name` denselben Weg | fertig |
@@ -228,35 +228,179 @@ antwortete `422`. Der Weg dorthin steht im Betriebstagebuch.
 | 50 | **WordPress-Härtung** | Das Preset `wordpress` **ist** die Entscheidung (kein zweites Häkchen, keine Migration): eine statische Site mit PHP bekommt `xmlrpc.php` → `403`, `wp-config.php`/`readme.html`/`license.txt` gesperrt, in `wp-content/uploads/` kein PHP und `wp-login.php` auf 5 Anfragen/Minute (`429`, `burst=10`) über die eigene Zone `kodimans_<slug>_login` im bestehenden `conf.d`-Fragment. Kein Plugin, keine Datei im Release — ein Deploy kann die Regeln nicht überschreiben. Die WordPress-Seite zeigt den Zustand je Regel. Ohne PHP bleibt es beim alten Verhalten | fertig |
 | 51 | **Datei-Upload und `chmod`** | **`chmod`**: `SiteFileMode{slug,path,mode}` mit `0o000`–`0o777` (kein setuid/setgid/sticky, kein Symlink-Ziel, nicht das Release-Wurzelverzeichnis), Web parst Oktal (`644`/`0644`/`0o644`) und lehnt `4755` mit `422` ab, Audit `file_chmod` mit Pfad und Modus. **Upload**: `multipart/form-data` im Web, gestreamt in 512-KiB-`SiteFileUploadChunk`-Frames; der Daemon staged in `<root>/uploads` (root-only), prüft den Zielpfad durch denselben Jail wie der Dateimanager, lehnt einen belegten Namen ab (kein stilles Überschreiben), schreibt `0644` + Eigentümer des Verzeichnisses und veröffentlicht per `hard_link` (nie `rename` über ein vorhandenes Ziel). Limit 64 MiB (wie `client_max_body_size`), Abbruch bei Verbindungsende/Fehler räumt die Staging-Datei, `uploads/` wird beim Start geleert. Audit `file_upload` mit Pfad und Größe | fertig |
 
+## Welle 11 — die zurückgestellten Reste — **teilweise fertig**
+
+Der letzte Durchgang nimmt die Liste „Offen — bewusst zurückgestellt“ Punkt für
+Punkt. Reihenfolge nach Risiko: was nur einen nginx-Header, ein `apt-get` mit
+Allowlist oder ein unprivilegiertes Diagnosewerkzeug braucht, zuerst; was eigene
+Protokolle, fremde Zugangsdaten, Infrastruktur oder eine Abnahme auf der
+Test-VM verlangt, zuletzt.
+
+**Fertig in dieser Welle:** CSP je Site (53), PHP-Erweiterungen (54),
+Netz-Diagnose (55).
+
+**Bewusst noch offen, mit Grund:**
+
+* **ICMP-Regeln und Port-Weiterleitung (Punkt 52)** — **in Welle 12 nachgeholt**,
+  nachdem der Weg klar war: nicht über die `ufw`-Kommandozeile, sondern über
+  einen verwalteten Block in `/etc/ufw/before.rules`. Die Begründung von damals
+  bleibt richtig — es braucht Schreibzugriff auf `/etc/ufw` und eine Abnahme auf
+  der VM; beides steht jetzt in [Welle 12](#welle-12--icmp-und-dnat--fertig-code-abnahme-offen).
+* **Freie Compose-Dateien und `exec` in Container** — `privileged`,
+  `network_mode: host`, `cap_add`, `devices` und fremde Bind-Mounts sind root
+  über ein Formular; ein `exec` mit freiem Befehl ist ein Web-Terminal im
+  Container und damit genau das, was „Bewusst nicht geplant“ ausschließt.
+* **Zweite Datenbank-Engines (PostgreSQL/MongoDB)** — PostgreSQL ist in
+  [Welle 13](#welle-13--postgresql-als-zweite-engine--teil-2-fertig-schreibend)
+  als panel-eigene Engine gebaut (anlegen, Passwort, löschen, Tabellen, Dump);
+  offen sind dort nur die Engine-Wahl je Site, der Restore und MongoDB, jeweils
+  mit Grund. Eigener Client, eigener Dump-Pfad, eigene Rechteverwaltung: ein
+  Umbau der Datenbank-Seiten, kein Zusatz.
+* **Panel-eigenes TLS** — das Panel hört auf Loopback hinter einem Proxy; ein
+  eigenes Zertifikat dort bringt nichts und ein Listener auf `0.0.0.0` wäre eine
+  neue Angriffsfläche, die eine eigene Abnahme braucht.
+* **Unterkonten je Site** — jede Site-Route müsste den Zugriff filtern; eine
+  Lücke wäre ein Datenleck zwischen Kunden. Eigener Schnitt mit eigenem
+  Berechtigungstest.
+* **WordPress-Installation und -Updates** — ein `core update` schreibt ins
+  Release **und** in die Datenbank (`update-db`); ein Release-Rollback macht die
+  Schemaänderung nicht rückgängig. Das braucht ein Konzept (Kopie, Sicherung,
+  Rückweg) und eine Test-Domain.
+* **ACME DNS-01 mit Provider-API, GoAccess, APT-Repository unter fester
+  Adresse** — die DNS-Challenge selbst ist gebaut (manuell, siehe
+  [`OFFEN.md`](OFFEN.md)); automatisch erneuern kann ein Wildcard-Paar erst mit
+  Zugangsdaten je Provider. GoAccess verlangt ein zusätzliches Paket (die eigene
+  Auswertung deckt Top-Pfade, Fehler und Besucher schon ab), und die feste
+  Host-Adresse ist eine DNS-/TLS-Aufgabe außerhalb dieses Repositories.
+
+| # | Punkt | Umfang | Stand |
+|---|-------|--------|-------|
+| 53 | **Content-Security-Policy je Site** (Rest von Punkt 9) | `panel_core::Csp{sources, inline_scripts, inline_styles, data_images, allow_frames}` in `VhostOptions::csp` (`Option`, `None` = kein Header). Der Header wird **gebaut**, nicht getippt: Quellen sind `https://host[:port][/pfad]` mit optionalem `*.`-Label (nur `https,` höchstens zwölf, Dedupe), `object-src 'none'`/`base-uri 'self'`/`form-action 'self'` sind immer dabei, `frame-ancestors` ist `'none'` außer bei `allow_frames`. Prüfung dreifach: Formular (`Csp::parse_sources`), Core (`VhostOptions::validate` → `Csp::validate`, also auch für IPC und Datenbank) und Renderer (`spec.validate()` vor dem Schreiben). Rendering: eine `add_header`-Zeile im bestehenden `security_headers`-Block, `nginx -t`-geprüft; der Sandkasten-Test sieht den Header auf einer echten Antwort und sein Verschwinden ohne Schalter. Ein Formularfehler, wenn Quellen oder Unter-Schalter ohne den Hauptschalter gesetzt sind, statt sie still zu verwerfen | fertig |
+| 54 | **PHP-Erweiterungen nachinstallieren** | `panel_system::phpext` mit einer Liste im Binary (`MODULES`: 23 Module, nur `php<version>-<modul>`-Pakete — PECL-Namen wie `php-redis` sind bewusst nicht dabei, weil sie ein zweites Namensschema wären). Lesen über `dpkg-query -W 'php8.3-*'` (nur `install ok installed`), nicht über `php -m`: die Seite zeigt, was der Paketmanager hat. Installieren über `apt-get install -y --no-install-recommends <paket>` mit 300 s Timeout (DEBIAN_FRONTEND/NEEDRESTART/LANG gesetzt) und anschließendem `systemctl reload php<v>-fpm`; ein fehlgeschlagener Reload wird gemeldet, nicht verschwiegen. Beide Aufrufe laufen über `panel_system::exec` (Pipe-Drain, Gruppen-Kill) — apt startet `dpkg` und `http`. Ein bereits installiertes Modul geht nicht erneut an apt (idempotent). Seite `/php` (Nav `Php`, Gruppe „Websites“): je Version eine Tabelle plus Formular, das nur die fehlenden Module anbietet; Installieren nur für Admins (`guard_admin`), Audit `php_module_install` mit Modul und Version. Fehlt apt, sagt die Seite das statt einer leeren Tabelle. Ein laufender Paketvorgang („Could not get lock“) wird erklärt | fertig |
+| 55 | **Netz-Diagnose (`/net`)** | `panel_system::netdiag`: `ping -c 4 -W 2 -n` und `traceroute -n -w 2 -q 2 -m 12`, beides mit fester Argumentliste — das Ziel ist der einzige freie Wert und wird gegen die DNS-Grammatik geprüft (Adresse oder Hostname, kein führendes `-`, also keine Option aus dem Formular). Keine rohen Sockets im Panel. Timeouts 20 s / 60 s über `exec` (Gruppen-Kill); ein Timeout ist ein **Ergebnis** (`timed_out`), kein Fehler, ein fehlendes Werkzeug ebenso (`available: false`). Ausgabe (stdout+stderr) auf 8 KiB gekappt und geflaggt, im `<pre>` escaped. IPv6 nur mit `ping` (traceroute bräuchte ein eigenes Werkzeug — der Fehler sagt das). Neue IPC-Requests `NetDiagnose`/`Response::NetDiagnose` (bewusst nicht `NetProbe`, das schon DNS/TCP prüft), Seite `/net` (Nav `Net`, Gruppe „System“). Lesen alle Rollen, starten nur mit Schreibrecht | fertig |
+
+## Welle 12 — ICMP und DNAT — **fertig (Code), Abnahme offen**
+
+Punkt 52 war der letzte Rest, der in Welle 11 aus gutem Grund liegen blieb: Er
+verlangt Schreibzugriff auf `/etc/ufw/before.rules`, und ein Fehler dort trennt
+den Host vom Netz. Der Durchgang hat ihn trotzdem genommen, weil die Alternative
+„für immer offen“ ist.
+
+**Fertig in dieser Welle:** Punkt 52 (Ping-Schalter und Port-Weiterleitung).
+
+Was die Abnahme auf der VM noch zeigen muss, steht Schritt für Schritt in
+[ABNAHME-ICMP-DNAT.md](ABNAHME-ICMP-DNAT.md): dass ein gesperrter Ping wirklich
+verworfen wird, dass die PMTU-Typen weiter durchkommen, dass eine Weiterleitung
+auf einen zweiten Host trägt, und dass der Rückweg (`before.rules` aus der
+Sicherung, `ufw reload`) den Ausgangszustand wiederherstellt. Die Unit-Tests
+prüfen den erzeugten Text und den Rollback, nicht den Kernel — deshalb steht
+„fertig (Code)“ und nicht „fertig“.
+
+**Bewusst noch offen, mit Grund:**
+
+* **IPv6-Weiterleitung.** DNAT läuft über `iptables`; für `ip6tables` bräuchte
+  es eine zweite Tabelle mit eigener Abnahme. Das Formular lehnt ein IPv6-Ziel
+  mit einem Satz ab, der das erklärt, statt es stillschweigend zu ignorieren.
+* **Docker neben `ufw`.** Ein vorhandener `*nat`-Abschnitt wird weiterbenutzt
+  (kein zweiter, der die Ketten neu deklariert), aber Docker setzt seine Ketten
+  zur Laufzeit selbst neu. Das ist ein Betriebsthema, kein Formularfeld.
+
+## Welle 13 — PostgreSQL als zweite Engine — **Teil 2 fertig (schreibend)**
+
+MariaDB ist die Engine, die das Panel **verwaltet**: Anlegen, Passwort,
+Rechte, Dump, Restore, Prozesse, SQL-Konsole — alles über Site-Slugs und
+`site_<slug>`. PostgreSQL daneben zu stellen heißt nicht „ein zweiter Client“,
+sondern jede dieser Flächen ein zweites Mal, mit eigenem Dialekt, eigenen
+Fehlerbildern und einer Rollen-Semantik, die es in MariaDB nicht gibt (Rollen
+sind clusterweit, `GRANT` gilt pro Datenbank, `DROP DATABASE` lässt die Rolle
+zurück). Deshalb ist die Welle geteilt.
+
+**Fertig in Teil 1:** `panel_system::pgsql` und die lesende Karte auf
+`/databases` — Version, Datenbanken, Eigentümer, Größe.
+
+**Fertig in Teil 2:** die schreibende Seite `/databases/postgres`. Anlegen
+(Datenbank, Rolle und `GRANT` in einem Skript), Passwort wechseln, Löschen
+(`pg_terminate_backend` vor `DROP DATABASE`, sonst bricht der Drop an einer
+offenen Verbindung ab), Tabellen mit Größen, die Verbindungen des Clusters und
+`pg_dump` als Download. Die Zeile in `pg_databases` (Migration 0012) merkt sich
+Name, Rolle und Passwort; gelöscht wird sie erst, wenn der Daemon den Drop
+bestätigt hat — ein fehlgeschlagener Drop versteckt die Datenbank nicht.
+
+Vier Entscheidungen, die den Zugriff prägen:
+
+* **`runuser -u postgres -- psql`.** Die Peer-Authentifizierung des
+  Unix-Sockets prüft den Systembenutzer; als `root` bekäme das Panel „Peer
+  authentication failed“, egal welches Passwort es mitgäbe.
+* **SQL über stdin, nie `-c`.** Ein Skript mit einem erzeugten Passwort stünde
+  sonst für jeden lokalen Benutzer in `ps`.
+* **`PgId` lehnt ab, was PostgreSQL abschneiden würde.** 63 Byte, `[a-z0-9_]`,
+  Sperrliste — ein stillschweigend gekürzter Name wäre eine andere Datenbank als
+  die, die das Formular anzeigt. Zu lange Eingaben werden abgelehnt, nicht
+  gekürzt.
+* **Die Namensgrenze steht an einer Stelle.** `pgsql::pair(db, rolle)` prüft
+  beide Namen zusammen: `site_<stamm>` gehört zu `s_<stamm>`, sonst nichts. Ein
+  manipulierter Request kann damit höchstens die eigene Datenbank treffen — und
+  nur, wenn das Panel eine Zeile für sie hat. `tables` und `dump` tragen nur den
+  Datenbanknamen und leiten die Rolle daraus ab, prüfen das Paar aber genauso.
+
+**Bewusst noch offen, mit Grund:**
+
+* **Engine-Wahl je Site.** Eine PostgreSQL-Datenbank ist hier *panel-eigen*, keine
+  Site-Ressource: `site_databases` hängt an einem Slug, `pg_databases` nicht.
+  Eine Site an eine Engine zu binden hieße, `SiteSpec` zu erweitern, und jeder
+  Deploy müsste die Wahl mitnehmen — ein eigener Entwurf, kein Häkchen dieser
+  Welle. Die Verbindungsdaten für die Anwendung stehen auf der Seite.
+* **Restore eines PostgreSQL-Dumps.** `pg_dump` liefert
+  `COPY`-Blöcke mit `\.`-Trennern; ein Restore über die bestehende
+  Upload-Strecke müsste das erkennen, statt es als SQL zu behandeln — sonst
+  importiert er Unsinn. Der Dump selbst ist fertig (`--no-owner --no-acl`, damit
+  er in eine frische Datenbank ohne die alten Rollen passt).
+* **Verbindungen beenden.** Die Aktivitätsseite ist bewusst lesend: ein
+  `pg_terminate_backend` auf der falschen PID beendet die Sitzung eines
+  Menschen. Wer das braucht, sieht die PID und benutzt `psql`. Der einzige
+  Terminate im Code ist der im Drop-Skript, auf die eigene Datenbank begrenzt.
+* **MongoDB.** Braucht einen eigenen Client, ein eigenes Rechte-Modell und hat
+  mit MariaDB/PostgreSQL keine gemeinsame Fläche — ein eigenes Modul, kein
+  dritter Zweig in diesem.
+
 ## Offen — bewusst zurückgestellt
 
-Diese Reste gehören zu bereits gebauten Punkten oder sind neu aus dem Abgleich
-vom 1.12.2026. Was hier steht, ist der Vorrat nach Welle 7:
+Die Abhakliste mit Aufwand, Einstieg und vorgeschlagener Reihenfolge steht in
+[`OFFEN.md`](OFFEN.md); hier steht die Herleitung. Diese Reste gehören zu
+bereits gebauten Punkten oder sind neu aus dem Abgleich vom 1.12.2026. Was hier
+steht, ist der Vorrat nach Welle 13; die Begründung je Punkt steht oben in
+[Welle 11](#welle-11--die-zurückgestellten-reste--teilweise-fertig),
+[Welle 12](#welle-12--icmp-und-dnat--fertig-code-abnahme-offen) und
+[Welle 13](#welle-13--postgresql-als-zweite-engine--teil-2-fertig-schreibend).
+CSP je Site, PHP-Erweiterungen, die Netz-Diagnose, die Firewall-Regeln für
+ICMP und DNAT sowie die schreibenden PostgreSQL-Flächen sind dort gebaut und
+deshalb nicht mehr in dieser Liste. Die **Adresse eines bestehenden
+ACME-Kontos** lässt sich seit dem 4.12.2026 über den Knopf **Konto
+aktualisieren** auf `/settings` ändern (`AcmeIssuer::update_account`,
+`Request::AcmeAccountUpdate`; der Daemon lehnt ab, wenn das gespeicherte Konto
+zu einer anderen `acme_directory` gehört) — dort fehlt nur noch der VM-Nachweis
+([`OFFEN.md`](OFFEN.md), Abschnitt 2).
 
-* **Content-Security-Policy je Site** (Rest von Punkt 9): Pfadregeln und mehrere
-  Upstreams sind mit Punkt 34 gebaut; eine CSP ist ein eigenes Feld mit einer
-  Liste erlaubter Quellen, die zu prüfen mehr ist als ein Textfeld.
 * **Freie Compose-Dateien** (`privileged`, `network_mode: host`, `cap_add`,
   `devices`, fremde Bind-Mounts) und `exec` in einen Container: heute erzeugt
   `paneld` die `docker-compose.yml` aus `docker_stacks`. Ein YAML-Dokument aus
   dem Browser zu prüfen heißt, jede dieser Zeilen zu kennen — ein vergessener
   Schlüssel wäre root über ein Formular. Wer mehr braucht, schreibt die Datei
   auf der Shell.
-* **PHP-Erweiterungen** nachinstallieren: braucht `apt-get` im Daemon und eine
-  Allowlist für Modulnamen (dieselbe Diskussion wie bei `docker_allowed_prefixes`).
-* **Zweite Datenbank-Engines** (PostgreSQL/MongoDB): eigener Satz an
-  Kommandos, eigener Dump-Pfad, eigene Rechteverwaltung.
+* **Zweite Datenbank-Engines** (PostgreSQL/MongoDB): PostgreSQL ist als
+  panel-eigene Engine gebaut (Welle 13), Site-gebundene PostgreSQL-Datenbanken
+  bräuchten eine Engine-Wahl in der Site-Spec und eine eigene
+  Berechtigungsprüfung; MongoDB ein eigenes Modul.
 * **Panel-eigenes TLS und Unterkonten** für einzelne Sites: das Panel hört
   heute auf `127.0.0.1` hinter einem Proxy; ein eigenes Zertifikat und
   site-beschränkte Rollen sind ein eigener Zuschnitt, kein Häkchen.
 * **WordPress** (Punkt 16): Installation und Updates aus dem Panel,
   Staging-Klon — ein Update schreibt ins Release und gehört in einen Deploy.
-* **Ohne Zuordnung**: Auswertung mit GoAccess, ACME DNS-01 für Wildcards,
-  `ping`/`traceroute` (rohe Sockets), Veröffentlichung des APT-Repositorys
+* **Ohne Zuordnung**: Auswertung mit GoAccess, dns-01 mit Provider-Anbindung
+  (die manuelle Challenge ist gebaut), Veröffentlichung des APT-Repositorys
   unter einer festen Host-Adresse (Erzeugung, Signatur und Selbsttest sind
-  fertig), ICMP-Regeln und Port-Weiterleitung in der Firewall (Punkt 52), die
-  Unterkonten je Site. Das Integritätsmanifest pro Release ist mit Punkt 38
-  gebaut.
+  fertig), die Unterkonten je Site. Das Integritätsmanifest pro Release ist mit
+  Punkt 38 gebaut.
 
 ## Bewusst nicht geplant
 

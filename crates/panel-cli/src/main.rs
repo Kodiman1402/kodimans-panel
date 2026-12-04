@@ -146,6 +146,26 @@ enum SiteAction {
         /// Site slug, e.g. demo
         slug: String,
     },
+    /// Open a dns-01 order for a wildcard site and print its TXT records
+    ///
+    /// A wildcard cannot be validated over HTTP, so the record has to be
+    /// published by hand. This creates the order and prints name and value;
+    /// `site dns-finish <slug>` completes it once the zone answers.
+    DnsStart {
+        /// Site slug, e.g. shop
+        slug: String,
+        /// Domain to certify, repeatable; `*.example.com` is allowed
+        #[arg(long)]
+        domain: Vec<String>,
+    },
+    /// Finish the open dns-01 order and install the certificate
+    ///
+    /// Afterwards `site apply` renders the vhost: the daemon keeps the vhost out
+    /// of the certificate path, so a failure cannot leave half a site behind.
+    DnsFinish {
+        /// Site slug, e.g. shop
+        slug: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1179,6 +1199,11 @@ async fn site(config: Config, action: SiteAction) -> Result<()> {
             spec: build_spec(name, domain, aliases, proxy, preset, tls, php)?,
         },
         SiteAction::Remove { slug } => Request::SiteRemove { slug },
+        SiteAction::DnsStart { slug, domain } => Request::AcmeDnsStart {
+            slug,
+            domains: domain,
+        },
+        SiteAction::DnsFinish { slug } => Request::AcmeDnsFinish { slug },
     };
 
     match client.call(&request).await? {
@@ -1190,6 +1215,27 @@ async fn site(config: Config, action: SiteAction) -> Result<()> {
             if !report.nginx_output.is_empty() {
                 println!("  nginx   {}", report.nginx_output);
             }
+        }
+        Response::AcmeDnsChallenge { slug, records } => {
+            println!("dns-01 order open for `{slug}`");
+            for record in &records {
+                println!("  {} IN TXT \"{}\"", record.name, record.value);
+            }
+            if records.is_empty() {
+                println!("  (the CA reused a recent validation, no record needed)");
+            }
+            println!("publish the records, wait for the zone to answer, then:");
+            println!("  panelctl site dns-finish {slug}");
+        }
+        Response::Certificate(report) => {
+            println!("certificate for `{}`: {:?}", report.slug, report.state);
+            println!("  fullchain {}", report.fullchain);
+            if !report.names.is_empty() {
+                println!("  names     {}", report.names.join(", "));
+            }
+            // The vhost deliberately stays with `site apply`: one code path
+            // renders it, so a CLI run cannot end up with a different config.
+            println!("render the vhost with: panelctl site apply … (domains as before)");
         }
         Response::Ok => println!("ok"),
         other => println!("{other:?}"),

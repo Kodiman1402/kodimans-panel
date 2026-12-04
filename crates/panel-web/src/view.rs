@@ -9,18 +9,20 @@ use panel_ipc::{
     DiskReport, DockerContainerReport, DockerDiskReport, DockerJobReport, DockerReport,
     DockerStackReport, DockerTemplateReport, FileEntryReport, FileListingReport, FilePreviewReport,
     FirewallReport, HostLogReport, HostLogSource, IntegrityReport, JailReport, JailStatusReport,
-    LogKind, MetricsReport, NetReport, NotifyReport, PhpReport, PhpSettingsReport, ProcessEntry,
-    ProcessReport, ProjectReport, ProtectReport, RemoteBackupFileReport, RemoteBackupReport,
-    ScannedSite, SecurityCheck, SecurityLevel, SecurityReport, ServiceAction, ServiceListReport,
-    ServiceUnitReport, SftpAccountReport, SftpReport, SiteLogsReport, SiteStatsHistoryReport,
-    SiteStatsReport, SshReport, SystemCronReport, SystemStatsReport, UpdatePackageReport,
-    UpdateReport, UptimeReport, UptimeState, WordPressReport, MAX_UPLOAD_BYTES,
-    SITE_HISTORY_WINDOWS, SITE_STATS_WINDOWS,
+    LogKind, MetricsReport, NetProbeReport, NetReport, NotifyReport, PhpExtensionsReport,
+    PhpReport, PhpSettingsReport, PostgresActivityReport, PostgresReport, PostgresTablesReport,
+    ProcessEntry, ProcessReport, ProjectReport, ProtectReport, RemoteBackupFileReport,
+    RemoteBackupReport, ScannedSite, SecurityCheck, SecurityLevel, SecurityReport, ServiceAction,
+    ServiceListReport, ServiceUnitReport, SftpAccountReport, SftpReport, SiteLogsReport,
+    SiteStatsHistoryReport, SiteStatsReport, SshReport, SystemCronReport, SystemStatsReport,
+    UpdatePackageReport, UpdateReport, UptimeReport, UptimeState, WordPressReport,
+    MAX_UPLOAD_BYTES, SITE_HISTORY_WINDOWS, SITE_STATS_WINDOWS,
 };
 use panel_system::local_stamp;
 
 use crate::db::{
-    ApiToken, AuditRow, DeployRow, SessionRow, Site, SiteDatabase, User, UserRow, AUDIT_EXPORT_MAX,
+    ApiToken, AuditRow, DeployRow, PgDatabase, SessionRow, Site, SiteDatabase, User, UserRow,
+    AUDIT_EXPORT_MAX,
 };
 use crate::siteform::SiteDraft;
 
@@ -35,6 +37,7 @@ pub enum Nav {
     Monitoring,
     Sites,
     Certificates,
+    Php,
     Security,
     Firewall,
     Fail2ban,
@@ -42,6 +45,7 @@ pub enum Nav {
     Databases,
     Services,
     System,
+    Net,
     Update,
     Docker,
     Cron,
@@ -60,11 +64,12 @@ impl Nav {
     ///
     /// The order also decides the groups of the sidebar, so the entries of one
     /// group have to stay adjacent.
-    const ENTRIES: [(Nav, &'static str, &'static str); 20] = [
+    const ENTRIES: [(Nav, &'static str, &'static str); 22] = [
         (Nav::Status, "/", "Status"),
         (Nav::Monitoring, "/monitoring", "Monitoring"),
         (Nav::Sites, "/sites", "Sites"),
         (Nav::Certificates, "/certificates", "Zertifikate"),
+        (Nav::Php, "/php", "PHP"),
         (Nav::Databases, "/databases", "Datenbanken"),
         (Nav::Backups, "/backups", "Backups"),
         (Nav::Security, "/security", "Sicherheit"),
@@ -73,6 +78,7 @@ impl Nav {
         (Nav::Audit, "/audit", "Audit"),
         (Nav::Services, "/services", "Dienste"),
         (Nav::System, "/system", "System"),
+        (Nav::Net, "/net", "Netz"),
         (Nav::Update, "/update", "Updates"),
         (Nav::Docker, "/docker", "Container"),
         (Nav::Cron, "/cron", "Cron"),
@@ -88,11 +94,12 @@ impl Nav {
     fn group(self) -> &'static str {
         match self {
             Nav::Status | Nav::Monitoring => "Übersicht",
-            Nav::Sites | Nav::Certificates => "Websites",
+            Nav::Sites | Nav::Certificates | Nav::Php => "Websites",
             Nav::Databases | Nav::Backups => "Daten",
             Nav::Security | Nav::Firewall | Nav::Fail2ban | Nav::Audit => "Sicherheit",
             Nav::Services
             | Nav::System
+            | Nav::Net
             | Nav::Update
             | Nav::Docker
             | Nav::Cron
@@ -120,7 +127,7 @@ impl Nav {
 
 /// Line icon per menu entry. Inline SVG keeps the panel free of static assets
 /// and of an icon font; `currentColor` lets the active entry tint its icon.
-const ICONS: [(Nav, &str); 20] = [
+const ICONS: [(Nav, &str); 22] = [
     (
         Nav::Status,
         r#"<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></svg>"#,
@@ -136,6 +143,11 @@ const ICONS: [(Nav, &str); 20] = [
     (
         Nav::Certificates,
         r#"<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v5.5c0 4.4-2.9 7.6-7 9.5-4.1-1.9-7-5.1-7-9.5V6z"/><path d="M9 12l2 2 4-4"/></svg>"#,
+    ),
+    (
+        // A module slot: a chip with a bracket, the usual "plugin" glyph.
+        Nav::Php,
+        r#"<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 10.5l-2 2.5 2 2.5"/><path d="M15 10.5l2 2.5-2 2.5"/><path d="M12 4V2"/><path d="M12 22v-2"/></svg>"#,
     ),
     (
         Nav::Databases,
@@ -168,6 +180,11 @@ const ICONS: [(Nav, &str); 20] = [
     (
         Nav::System,
         r#"<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="8.5" y="8.5" width="7" height="7" rx="1"/><path d="M9 2.5V4"/><path d="M15 2.5V4"/><path d="M9 20v1.5"/><path d="M15 20v1.5"/><path d="M2.5 9H4"/><path d="M2.5 15H4"/><path d="M20 9h1.5"/><path d="M20 15h1.5"/></svg>"#,
+    ),
+    (
+        // A signal path between two nodes: the shape of a traceroute.
+        Nav::Net,
+        r#"<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="12" r="2.5"/><path d="M7.5 12h9"/><path d="M11 8.5l2 3.5-2 3.5"/></svg>"#,
     ),
     (
         Nav::Docker,
@@ -1111,6 +1128,7 @@ fn tls_label(code: &str) -> &str {
         "plain" => "HTTP",
         "self_signed" => "Selbstsigniert",
         "acme" => "Let's Encrypt",
+        "imported" => "Eigenes Zertifikat",
         other => other,
     }
 }
@@ -1457,7 +1475,7 @@ pub fn site_form(
         .iter()
         .map(|code| option(code, preset_label(code), preset))
         .collect();
-    let tls_options: String = ["plain", "self_signed", "acme"]
+    let tls_options: String = ["plain", "self_signed", "acme", "imported"]
         .iter()
         .map(|code| option(code, tls_label(code), tls))
         .collect();
@@ -1585,6 +1603,13 @@ Schlägt ein Schritt fehl, bleibt die vorherige Konfiguration aktiv.</p>
              placeholder="60">
       <span class="hint"> Nur für Reverse-Proxy; leer heißt 60 Sekunden.</span>
     </label>
+    <label>Bandbreite je Verbindung (KiB/s)
+      <input type="number" name="bandwidth_kbps" value="{bandwidth}" min="{bandwidth_min}"
+             max="{bandwidth_max}" placeholder="leer = unbegrenzt">
+      <span class="hint">Gilt je Verbindung, nicht je Site: eine große Datei oder ein Video lädt
+        höchstens mit dieser Rate (<code>limit_rate</code>). Das Rate-Limit darunter begrenzt
+        dagegen die Anfragen. Leer heißt unbegrenzt.</span>
+    </label>
     <label>Rate-Limit: Anfragen pro Sekunde
       <input type="number" name="rate_rps" value="{rate_rps}" min="{rate_min}" max="{rate_max}"
              placeholder="leer = kein Limit">
@@ -1615,9 +1640,39 @@ Schlägt ein Schritt fehl, bleibt die vorherige Konfiguration aktiv.</p>
     keine stumme Verbindung — sonst wäre ein Fehlalarm nicht zu finden. Die Liste der
     Scan-Werkzeuge steckt im Binary (kein Nachladen aus dem Netz).</p>
   </fieldset>
+  <fieldset>
+    <legend>Content-Security-Policy</legend>
+    <label class="tick"><input type="checkbox" name="csp_enabled" value="on"{csp_checked}>
+      Policy senden (ohne Haken geht kein <code>Content-Security-Policy</code>-Header heraus)</label>
+    <label>Zusätzliche Quellen (optional)
+      <input type="text" name="csp_sources" value="{csp_sources}"
+             autocapitalize="none" spellcheck="false"
+             placeholder="https://cdn.example.com, https://*.example.net">
+      <span class="hint">Durch Komma oder Leerzeichen getrennt, höchstens {csp_max} Stück.
+        Nur <code>https://</code>-Origins, optional mit Port und Pfad; <code>*.example.com</code>
+        gilt für eine Ebene. <code>'self'</code> ist immer erlaubt.</span>
+    </label>
+    <label class="tick"><input type="checkbox" name="csp_inline_scripts" value="on"{csp_scripts_checked}>
+      Inline-Skripte erlauben (<code>'unsafe-inline'</code> für <code>script-src</code>)</label>
+    <label class="tick"><input type="checkbox" name="csp_inline_styles" value="on"{csp_styles_checked}>
+      Inline-Styles erlauben (<code>style</code>-Attribute und <code>&lt;style&gt;</code>)</label>
+    <label class="tick"><input type="checkbox" name="csp_data_images" value="on"{csp_data_checked}>
+      <code>data:</code>-Bilder erlauben (Icons, Inline-SVG)</label>
+    <label class="tick"><input type="checkbox" name="csp_allow_frames" value="on"{csp_frames_checked}>
+      Eigene Einbettung erlauben (<code>frame-ancestors 'self'</code> statt <code>'none'</code>)</label>
+    <p class="hint">Das Panel baut die Policy aus diesen Angaben: <code>object-src 'none'</code>,
+    <code>base-uri 'self'</code> und <code>form-action 'self'</code> stehen immer drin.
+    Ein Textfeld für den ganzen Header gibt es bewusst nicht — eine Direktive zwischen zwei
+    Semikolons würde sonst jede Antwort der Site mitreisen, ohne dass sie jemand geprüft hat.
+    Vor dem Aktivieren die Browser-Konsole beobachten: eine zu strenge Policy bricht
+    Skripte, die vorher liefen.</p>
+  </fieldset>
   <p class="muted">„Let's Encrypt“ benötigt eine öffentlich erreichbare Domain auf Port 80
-  und ein im Daemon konfiguriertes <code>acme_email</code>. Selbstsignierte Zertifikate
-  zeigen im Browser eine Warnung. PHP läuft in einem eigenen FPM-Pool der Site
+  und ein im Daemon konfiguriertes <code>acme_email</code>. Eine Wildcard-Domain
+  (<code>*.example.com</code>) bestätigt die Zertifizierungsstelle immer über DNS: nach dem
+  Speichern zeigt die Seite „Zertifikat“ die TXT-Records, die in die Zone gehören; ohne sie
+  entsteht kein Vhost. Solche Zertifikate erneuert paneld nicht automatisch. Selbstsignierte
+  Zertifikate zeigen im Browser eine Warnung. PHP läuft in einem eigenen FPM-Pool der Site
   (eigener Socket, <code>open_basedir</code> auf das Site-Verzeichnis); die Version
   muss auf dem Server installiert sein.</p>
   <button type="submit">{submit}</button>
@@ -1666,9 +1721,35 @@ Schlägt ein Schritt fehl, bleibt die vorherige Konfiguration aktiv.</p>
         } else {
             ""
         },
+        csp_checked = if draft.csp_enabled { " checked" } else { "" },
+        csp_sources = esc(&draft.csp_sources),
+        csp_max = panel_core::Csp::MAX_SOURCES,
+        csp_scripts_checked = if draft.csp_inline_scripts {
+            " checked"
+        } else {
+            ""
+        },
+        csp_styles_checked = if draft.csp_inline_styles {
+            " checked"
+        } else {
+            ""
+        },
+        csp_data_checked = if draft.csp_data_images {
+            " checked"
+        } else {
+            ""
+        },
+        csp_frames_checked = if draft.csp_allow_frames {
+            " checked"
+        } else {
+            ""
+        },
         rate_rps = esc(&draft.rate_rps),
         rate_burst = esc(&draft.rate_burst),
         rate_conns = esc(&draft.rate_conns),
+        bandwidth = esc(&draft.bandwidth_kbps),
+        bandwidth_min = panel_core::VhostOptions::MIN_BANDWIDTH_KBPS,
+        bandwidth_max = panel_core::VhostOptions::MAX_BANDWIDTH_KBPS,
         rate_min = panel_core::RateLimit::MIN_RPS,
         rate_max = panel_core::RateLimit::MAX_RPS,
         burst_max = panel_core::RateLimit::MAX_BURST,
@@ -2884,6 +2965,26 @@ pub struct FirewallDraft {
     pub proto: String,
     /// Empty means "Anywhere".
     pub from: String,
+    /// The forwarding form: public port, protocol, target and target port.
+    pub forward_port: String,
+    pub forward_proto: String,
+    pub forward_to: String,
+    pub forward_to_port: String,
+    pub forward_iface: String,
+    /// `MASQUERADE` is on unless the operator switches it off, because the
+    /// common case is a target behind this server.
+    pub forward_masquerade: bool,
+}
+
+impl FirewallDraft {
+    /// A draft whose forwarding form starts with the useful defaults.
+    pub fn new() -> Self {
+        Self {
+            forward_proto: "tcp".to_string(),
+            forward_masquerade: true,
+            ..Self::default()
+        }
+    }
 }
 
 fn firewall_action_label(code: &str) -> &'static str {
@@ -3120,9 +3221,11 @@ nicht mehr erreichbar.</p>"#,
 {defaults}
 {toggle}
 </section>
+{ping}
 <h3 style="font-size:1rem">Vom Panel verwaltete Regeln</h3>
 {table}
 {unmanaged}
+{forward}
 {form}
 "#,
         flash = flash_block(flash),
@@ -3130,8 +3233,10 @@ nicht mehr erreichbar.</p>"#,
         state_text = state_text,
         defaults = defaults,
         toggle = toggle,
+        ping = firewall_ping_card(report, &csrf, can_write),
         table = table,
         unmanaged = unmanaged,
+        forward = firewall_forward_card(report, &csrf, can_write, draft),
         form = form,
     );
 
@@ -3150,6 +3255,197 @@ fn draft_proto(draft: &FirewallDraft) -> &str {
         "" => "tcp",
         other => other,
     }
+}
+
+fn draft_forward_proto(draft: &FirewallDraft) -> &str {
+    match draft.forward_proto.trim() {
+        "" => "tcp",
+        other => other,
+    }
+}
+
+/// Der Ping-Schalter.
+///
+/// Steht nicht in `ufw status`: der Daemon schreibt ihn in einen verwalteten
+/// Block in `/etc/ufw/before.rules`, weil `ufw` für ICMP-Politik keine wirksame
+/// Regel kennt — sein ACCEPT für `echo-request` steht in `ufw-before-input`,
+/// also vor der Kette, in die `ufw deny icmp` schreibt.
+fn firewall_ping_card(report: &FirewallReport, csrf: &str, can_write: bool) -> String {
+    if !report.available {
+        return String::new();
+    }
+
+    let state = if !report.before_rules {
+        "<p class=\"hint\"><code>/etc/ufw/before.rules</code> fehlt auf diesem Server. \
+         Ohne die Datei lassen sich weder Ping noch Weiterleitung schalten.</p>"
+            .to_string()
+    } else if report.icmp_echo_request {
+        "<p><strong>antwortet auf Ping</strong> — <code>ufw</code>'s Standard.</p>".to_string()
+    } else {
+        "<p><strong>verwirft Ping</strong> — eingehende <code>echo-request</code> werden \
+         verworfen; <code>destination-unreachable</code>, <code>time-exceeded</code>, \
+         <code>parameter-problem</code> und <code>echo-reply</code> bleiben erlaubt, sonst \
+         bricht die Pfad-MTU-Erkennung.</p>"
+            .to_string()
+    };
+
+    let form = if can_write && report.before_rules {
+        let (target, label) = if report.icmp_echo_request {
+            ("off", "Ping abschalten")
+        } else {
+            ("on", "Ping erlauben")
+        };
+        format!(
+            r#"<form class="inline" method="post" action="/firewall/icmp">
+<input type="hidden" name="csrf" value="{csrf}">
+<input type="hidden" name="target" value="{target}">
+<button type="submit">{label}</button>
+</form>"#,
+            csrf = csrf,
+            target = target,
+            label = label,
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        "<section class=\"card\">\n<h2>Ping</h2>\n{state}\n{form}\n</section>",
+        state = state,
+        form = form
+    )
+}
+
+/// Die Weiterleitungen: Tabelle, Entfernen-Knöpfe und das Formular.
+fn firewall_forward_card(
+    report: &FirewallReport,
+    csrf: &str,
+    can_write: bool,
+    draft: &FirewallDraft,
+) -> String {
+    if !report.available {
+        return String::new();
+    }
+
+    let mut rows = String::new();
+    for rule in &report.forwards {
+        let masquerade = if rule.masquerade {
+            "ja"
+        } else {
+            "<span class=\"muted\">nein</span>"
+        };
+        let iface = match &rule.iface {
+            Some(iface) => format!("<code>{}</code>", esc(iface)),
+            None => "<span class=\"muted\">alle</span>".to_string(),
+        };
+        let control = if can_write {
+            format!(
+                r#"<form method="post" action="/firewall/forward/remove">
+<input type="hidden" name="csrf" value="{csrf}">
+<input type="hidden" name="proto" value="{proto}">
+<input type="hidden" name="port" value="{port}">
+<input type="hidden" name="to_port" value="{to_port}">
+<button class="link" type="submit">Entfernen</button>
+</form>"#,
+                csrf = csrf,
+                proto = esc(&rule.proto),
+                port = rule.port,
+                to_port = rule.to_port,
+            )
+        } else {
+            String::new()
+        };
+        rows.push_str(&format!(
+            "<tr><td><code>{port}/{proto}</code></td><td><code>{to}:{to_port}</code></td>\n\
+             <td>{masquerade}</td><td>{iface}</td><td class=\"row-actions\">{control}</td></tr>",
+            port = rule.port,
+            proto = esc(&rule.proto),
+            to = esc(&rule.to),
+            to_port = rule.to_port,
+            masquerade = masquerade,
+            iface = iface,
+            control = control,
+        ));
+    }
+
+    let table = if report.forwards.is_empty() {
+        "<p class=\"hint\">Keine Weiterleitung.</p>".to_string()
+    } else {
+        format!(
+            "<table>\n<thead><tr><th>Port</th><th>Ziel</th><th>MASQUERADE</th>\
+             <th>Schnittstelle</th><th></th></tr></thead>\n<tbody>{rows}</tbody>\n</table>"
+        )
+    };
+
+    let form = if can_write && report.before_rules {
+        let protos = [
+            option("tcp", "TCP", draft_forward_proto(draft)),
+            option("udp", "UDP", draft_forward_proto(draft)),
+        ]
+        .concat();
+        let checked = if draft.forward_masquerade {
+            " checked"
+        } else {
+            ""
+        };
+        format!(
+            r#"<h3 style="font-size:1rem">Port weiterleiten</h3>
+<form class="stacked" method="post" action="/firewall/forward/add">
+  <input type="hidden" name="csrf" value="{csrf}">
+  <label>Öffentlicher Port
+    <input type="text" name="port" value="{port}" placeholder="8080"
+           inputmode="numeric" autocomplete="off">
+  </label>
+  <label>Protokoll
+    <select name="proto">{protos}</select>
+  </label>
+  <label>Ziel-Adresse (intern)
+    <input type="text" name="to" value="{to}" placeholder="10.0.0.5"
+           autocapitalize="none" spellcheck="false" autocomplete="off">
+  </label>
+  <label>Ziel-Port
+    <input type="text" name="to_port" value="{to_port}" placeholder="80"
+           inputmode="numeric" autocomplete="off">
+  </label>
+  <label>Eingangsschnittstelle (leer = alle)
+    <input type="text" name="iface" value="{iface}" placeholder="eth0"
+           autocapitalize="none" spellcheck="false" autocomplete="off">
+  </label>
+  <label class="check">
+    <input type="checkbox" name="masquerade" value="1"{checked}>
+    Quell-Adresse umschreiben (MASQUERADE)
+  </label>
+  <button type="submit">Weiterleitung speichern</button>
+</form>
+<p class="hint">Der Daemon lehnt Loopback, Multicast und Link-Local als Ziel ab — die
+Metadaten-Schnittstelle <code>169.254.169.254</code> wäre sonst aus dem Internet
+erreichbar. MASQUERADE braucht es, wenn das Ziel den Client nicht selbst erreicht;
+im selben Netz schaltet man es besser aus. Für die Weiterleitung setzt das Panel
+<code>net/ipv4/ip_forward=1</code> in <code>/etc/ufw/sysctl.conf</code>.</p>"#,
+            csrf = csrf,
+            protos = protos,
+            port = esc(draft.forward_port.trim()),
+            to = esc(draft.forward_to.trim()),
+            to_port = esc(draft.forward_to_port.trim()),
+            iface = esc(draft.forward_iface.trim()),
+            checked = checked,
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        r#"<section class="card">
+<h2>Port-Weiterleitung</h2>
+<p class="hint">Das Panel schreibt die Regeln in einen verwalteten Block in
+<code>/etc/ufw/before.rules</code> und lädt <code>ufw</code> neu. Von Hand ändern
+sollte man diesen Block nicht — die Seite liest ihn bei jedem Aufruf zurück.</p>
+{table}
+{form}
+</section>"#,
+        table = table,
+        form = form,
+    )
 }
 
 /// The firewall page when the daemon could not read `ufw`.
@@ -4187,6 +4483,142 @@ pub fn fail2ban(
     shell(page, &body)
 }
 
+/// The `/net` page: two probes and, after a POST, their output.
+///
+/// The form is a plain POST, so the result survives a reload only as often as
+/// the browser resends it — a probe is cheap, and a page that silently repeats
+/// a traceroute every refresh would be worse.
+pub fn net_page(
+    page: &Page<'_>,
+    report: Option<&NetProbeReport>,
+    draft_target: &str,
+    can_write: bool,
+    error: Option<&str>,
+) -> String {
+    let csrf = esc(page.csrf.unwrap_or_default());
+
+    let alert = match error {
+        Some(message) => format!("<div class=\"alert\"><p>{}</p></div>", esc(message)),
+        None => String::new(),
+    };
+
+    let result = match report {
+        Some(report) => net_result(report),
+        None => String::new(),
+    };
+
+    let forms = if can_write {
+        // A rejected request keeps the target the operator typed; a result
+        // keeps the one that was probed.
+        let target = report
+            .map(|report| report.target.as_str())
+            .filter(|target| !target.is_empty())
+            .unwrap_or(draft_target);
+        format!(
+            r#"<section class="card">
+<h3 style="font-size:1rem">Ping</h3>
+<p class="muted">Vier Pakete, zwei Sekunden Wartezeit, keine Namensauflösung — der
+Gegencheck zu „die Site ist down“.</p>
+<form class="row-actions" method="post" action="/net/probe">
+<input type="hidden" name="csrf" value="{csrf}">
+<input type="hidden" name="kind" value="ping">
+<input type="text" name="target" value="{target}" required
+       autocapitalize="none" spellcheck="false" autocomplete="off"
+       placeholder="example.com oder 203.0.113.7">
+<button type="submit">Ping starten</button>
+</form>
+</section>
+<section class="card">
+<h3 style="font-size:1rem">Traceroute</h3>
+<p class="muted">Zwölf Hops, numerisch, zwei Sonden je Hop. Zeigt, wo ein Paket
+hängen bleibt.</p>
+<form class="row-actions" method="post" action="/net/probe">
+<input type="hidden" name="csrf" value="{csrf}">
+<input type="hidden" name="kind" value="traceroute">
+<input type="text" name="target" value="{target}" required
+       autocapitalize="none" spellcheck="false" autocomplete="off"
+       placeholder="example.com oder 203.0.113.7">
+<button type="submit">Traceroute starten</button>
+</form>
+</section>"#,
+            target = esc(target),
+        )
+    } else {
+        "<p class=\"hint\">Ping und Traceroute lösen ausgehenden Verkehr aus und sind deshalb \
+         Schreibrecht vorbehalten.</p>"
+            .to_string()
+    };
+
+    let body = format!(
+        r#"<h2>Netz-Diagnose</h2>
+{alert}
+{result}
+{forms}
+<p class="hint">Das Panel öffnet keine rohen Sockets: es ruft <code>ping</code> und
+<code>traceroute</code> des Systems mit festen Optionen auf. Das Ziel ist eine Adresse oder ein
+Hostname; ein Wert, der mit <code>-</code> beginnt, wird abgelehnt, damit aus dem Feld keine
+Option wird. Fehlt ein Werkzeug, sagt die Seite das — installierbar über
+<code>iputils-ping</code> bzw. <code>traceroute</code>. Ausgaben sind auf 8 KiB gekürzt,
+Laufzeiten auf 20 Sekunden (Ping) bzw. 60 Sekunden (Traceroute) begrenzt.</p>
+"#,
+        alert = alert,
+        result = result,
+        forms = forms,
+    );
+
+    shell(page, &body)
+}
+
+/// One probe result: verdict, exit code and the escaped output.
+fn net_result(report: &NetProbeReport) -> String {
+    let title = format!(
+        "{} gegen <code>{}</code>",
+        esc(&report.kind),
+        esc(&report.target)
+    );
+
+    let verdict = if !report.available {
+        "<div class=\"alert\"><p>Das Werkzeug ist auf diesem Host nicht installiert.</p></div>"
+            .to_string()
+    } else if report.timed_out {
+        "<p class=\"muted\"><strong>Keine Antwort</strong> innerhalb des Zeitlimits — das Ziel \
+         antwortet nicht oder der Weg dorthin ist zu langsam.</p>"
+            .to_string()
+    } else if report.exit == Some(0) {
+        "<p style=\"color:var(--ok)\"><strong>Antwort erhalten</strong></p>".to_string()
+    } else {
+        format!(
+            "<p class=\"muted\"><strong>Beendet mit Code {}</strong></p>",
+            report
+                .exit
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "?".into())
+        )
+    };
+
+    let output = if report.output.trim().is_empty() {
+        String::new()
+    } else {
+        format!("<pre class=\"log\">{}</pre>", esc(&report.output))
+    };
+
+    let truncated = if report.truncated {
+        "<p class=\"hint\">Die Ausgabe war länger als 8 KiB und ist hier gekürzt.</p>"
+    } else {
+        ""
+    };
+
+    format!(
+        r#"<section class="card">
+<h3 style="font-size:1rem">{title}</h3>
+{verdict}
+{output}
+{truncated}
+</section>
+"#
+    )
+}
+
 /// One jail: state, counters, banned addresses and the two actions.
 fn jail_card(jail: &JailStatusReport, csrf: &str, can_write: bool) -> String {
     let state = if jail.on {
@@ -4301,6 +4733,162 @@ fn jail_card(jail: &JailStatusReport, csrf: &str, can_write: bool) -> String {
         truncated = truncated,
         ban_form = ban_form,
     )
+}
+
+/// The `/php` page: one card per installed PHP version, with its modules.
+///
+/// The page answers from the daemon's report, so a module that apt refused can
+/// never look installed. Installing is admin-only; the hint says what the
+/// button runs, because a package manager call from a web form deserves a
+/// sentence about its scope.
+pub fn php_extensions(
+    page: &Page<'_>,
+    report: &PhpExtensionsReport,
+    can_write: bool,
+    flash: Option<&Flash<'_>>,
+    error: Option<&str>,
+) -> String {
+    let csrf = esc(page.csrf.unwrap_or_default());
+
+    let alert = match error {
+        Some(message) => format!("<div class=\"alert\"><p>{}</p></div>", esc(message)),
+        None => String::new(),
+    };
+
+    let notice = if report.available {
+        String::new()
+    } else {
+        "<div class=\"alert\"><p>Dieser Host hat weder <code>apt-get</code> noch \
+         <code>dpkg-query</code> — Erweiterungen lassen sich hier weder lesen noch \
+         installieren.</p></div>"
+            .to_string()
+    };
+
+    let mut cards = String::new();
+    for version in &report.versions {
+        cards.push_str(&php_version_card(version, &csrf, can_write));
+    }
+
+    let empty = if report.available && report.versions.is_empty() {
+        "<p class=\"hint\">Auf diesem Host ist keine PHP-Version installiert. Sobald \
+         <code>php</code>-FPM vorhanden ist, erscheinen hier seine Erweiterungen.</p>"
+    } else {
+        ""
+    };
+
+    let hint = if can_write {
+        "<p class=\"hint\">Installieren läuft über <code>apt-get install -y \
+         --no-install-recommends php&lt;version&gt;-&lt;modul&gt;</code> mit anschließendem \
+         <code>systemctl reload php&lt;version&gt;-fpm</code>; ohne den Reload sehen die \
+         laufenden Worker die Erweiterung nicht. Die Auswahl ist eine Liste im Binary, ein \
+         Paketname aus dem Formular kommt nicht vor. PECL-Erweiterungen (z. B. <code>redis</code>) \
+         heißen anders und sind nicht Teil der Liste. Jede Installation steht im Audit-Log.</p>"
+    } else {
+        "<p class=\"hint\">Erweiterungen installieren dürfen nur Admins — ein Paketvorgang \
+         betrifft jede Site, die diese PHP-Version nutzt.</p>"
+    };
+
+    let body = format!(
+        r#"<h2>PHP-Erweiterungen</h2>
+{flash}
+{alert}
+{notice}
+{cards}
+{empty}
+{hint}
+"#,
+        flash = flash_block(flash),
+        alert = alert,
+        notice = notice,
+        cards = cards,
+        empty = empty,
+        hint = hint,
+    );
+
+    shell(page, &body)
+}
+
+/// One version: the whole module table and the install form.
+fn php_version_card(
+    version: &panel_ipc::PhpVersionModulesReport,
+    csrf: &str,
+    can_write: bool,
+) -> String {
+    let total = version.modules.len();
+    let installed = version
+        .modules
+        .iter()
+        .filter(|module| module.installed)
+        .count();
+
+    let mut rows = String::new();
+    for module in &version.modules {
+        let status = if module.installed {
+            "<span style=\"color:var(--ok)\">installiert</span>"
+        } else {
+            "<span class=\"muted\">fehlt</span>"
+        };
+        rows.push_str(&format!(
+            "<tr><td><code>{}</code></td><td class=\"muted\"><code>{}</code></td>\
+             <td>{status}</td></tr>\n",
+            esc(&module.name),
+            esc(&module.package),
+        ));
+    }
+
+    let form = if can_write {
+        let mut options = String::new();
+        for module in version.modules.iter().filter(|module| !module.installed) {
+            options.push_str(&format!(
+                "<option value=\"{}\">{}</option>\n",
+                esc(&module.name),
+                esc(&module.name)
+            ));
+        }
+
+        if options.is_empty() {
+            "<p class=\"muted\">Alle Erweiterungen der Liste sind installiert.</p>".to_string()
+        } else {
+            format!(
+                r#"<form class="row-actions" method="post" action="/php/extensions">
+<input type="hidden" name="csrf" value="{csrf}">
+<input type="hidden" name="version" value="{version}">
+<select name="module">{options}</select>
+<button type="submit">Erweiterung installieren</button>
+</form>"#,
+                version = esc(&version.version),
+            )
+        }
+    } else {
+        String::new()
+    };
+
+    format!(
+        r#"<section class="card">
+<h3 style="font-size:1rem">PHP {version} <span class="muted">· {installed} von {total} Erweiterungen</span></h3>
+<table>
+<thead><tr><th>Modul</th><th>Paket</th><th>Status</th></tr></thead>
+<tbody>
+{rows}</tbody>
+</table>
+{form}
+</section>
+"#,
+        version = esc(&version.version),
+    )
+}
+
+/// The `/php` page when the daemon could not be asked at all.
+pub fn php_extensions_failed(page: &Page<'_>, message: &str) -> String {
+    let body = format!(
+        r#"<h2>PHP-Erweiterungen</h2>
+<div class="alert"><p>Der Daemon konnte die Paketliste nicht lesen: {message}</p></div>
+<p><a class="plain" href="/php">Erneut versuchen</a></p>
+"#,
+        message = esc(message),
+    );
+
+    shell(page, &body)
 }
 
 /// The fail2ban page when the daemon could not be asked at all.
@@ -4945,12 +5533,54 @@ fn cert_days_text(days: Option<i64>) -> String {
 
 /// Who replaces this certificate, and when.
 fn cert_renewal_text(report: &CertificateReport) -> &'static str {
-    if report.managed {
+    if report.dns01 {
+        "manuell — über DNS bestätigt, paneld erneuert es nicht"
+    } else if report.managed {
         "automatisch durch paneld (Let's Encrypt, ab 30 Tagen Restlaufzeit)"
     } else if report.self_signed {
         "manuell — beim nächsten Speichern der Site"
     } else {
         "manuell — paneld erneuert dieses Zertifikat nicht"
+    }
+}
+
+/// The open dns-01 order: the TXT records, one row each.
+///
+/// A value is long and case-sensitive, so it sits in a `<code>` of its own and
+/// is never wrapped by markup; the operator copies it with the zone editor's
+/// clipboard, not with a "copy" button (there is no JavaScript here).
+fn cert_dns_records(report: &CertificateReport) -> String {
+    if report.pending_dns.is_empty() {
+        return String::new();
+    }
+
+    let rows = report
+        .pending_dns
+        .iter()
+        .map(|record| {
+            format!(
+                "<tr><th>Name</th><td><code>{name}</code></td></tr>\
+                 <tr><th>Typ</th><td>TXT</td></tr>\
+                 <tr><th>Wert</th><td><code>{value}</code></td></tr>",
+                name = esc(&record.name),
+                value = esc(&record.value),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("<tr><th colspan=\"2\">—</th></tr>");
+
+    format!("<table>\n<tbody>\n{rows}\n</tbody>\n</table>")
+}
+
+/// Explain why a wildcard site has no certificate yet, in one sentence.
+fn cert_dns_pending_note(report: &CertificateReport) -> &'static str {
+    if report.pending_dns.is_empty() {
+        "Der Auftrag ist beim CA offen, verlangt aber keinen neuen Record: die Domain wurde \
+         bereits bestätigt. „Prüfen und ausstellen“ schließt ihn ab."
+    } else {
+        "Der Auftrag ist bei der Zertifizierungsstelle offen. Die Records unten in der DNS-Zone \
+         eintragen (TXT, mehrere Werte am selben Namen bleiben nebeneinander bestehen), dann \
+         „Prüfen und ausstellen“ drücken. Die Werte gelten nur für diesen Auftrag."
     }
 }
 
@@ -5051,8 +5681,21 @@ Speichern der Site.</p>"#,
 }
 
 /// Detail page of one certificate.
-pub fn site_certificate(page: &Page<'_>, site: &Site, report: &CertificateReport) -> String {
+///
+/// `writable` is false for a viewer: the page then shows the facts without the
+/// import form. `message` carries the reason a previous import failed; it is
+/// rendered above the form so the operator sees it next to the fields.
+pub fn site_certificate(
+    page: &Page<'_>,
+    site: &Site,
+    report: &CertificateReport,
+    writable: bool,
+    message: Option<&str>,
+) -> String {
     let slug = esc(&site.slug);
+    // A wildcard name can only be validated over DNS, so this page is where an
+    // operator starts and finishes that order.
+    let wildcard = site.domains.iter().any(|domain| domain.starts_with("*."));
     let alert = match report.error.as_deref() {
         Some(error) => format!("<div class=\"alert\"><p>{}</p></div>", esc(error)),
         None => String::new(),
@@ -5062,8 +5705,16 @@ pub fn site_certificate(page: &Page<'_>, site: &Site, report: &CertificateReport
         CertState::Missing if site.tls == "plain" => {
             "Diese Site nutzt kein TLS (Modus „ohne“); es ist kein Zertifikat hinterlegt."
         }
+        CertState::Missing if wildcard => {
+            "Es liegt kein Zertifikat. Wildcard-Domains prüft die Zertifizierungsstelle über DNS; \
+             der Knopf unten startet den Auftrag."
+        }
         CertState::Missing => {
             "Es liegt kein Zertifikat. Beim nächsten Speichern der Site stellt paneld eines aus."
+        }
+        CertState::Expired if report.dns01 => {
+            "Abgelaufen. Dieses Zertifikat wurde über DNS bestätigt: paneld erneuert es nicht, der \
+             Knopf unten startet einen neuen Auftrag."
         }
         CertState::Expired if report.managed => {
             "Abgelaufen, obwohl paneld erneuert: die automatische Erneuerung ist gescheitert. Der \
@@ -5073,6 +5724,10 @@ pub fn site_certificate(page: &Page<'_>, site: &Site, report: &CertificateReport
         CertState::Expired => {
             "Abgelaufen. Selbstsignierte Paare ersetzt nur das Speichern der Site; für Let's \
              Encrypt muss Port 80 der Domain öffentlich erreichbar sein."
+        }
+        CertState::Expiring if report.dns01 => {
+            "Weniger als 30 Tage Restlaufzeit. Dieses Zertifikat wurde über DNS bestätigt: paneld \
+             erneuert es nicht, der Knopf unten startet einen neuen Auftrag."
         }
         CertState::Expiring if report.managed => {
             "Weniger als 30 Tage Restlaufzeit: paneld erneuert im Hintergrund. Diese Seite zeigt \
@@ -5093,6 +5748,84 @@ pub fn site_certificate(page: &Page<'_>, site: &Site, report: &CertificateReport
     } else {
         format!("<p class=\"hint\">{note}</p>")
     };
+
+    // The failure of the last attempt first, then the form. Rendered only for
+    // a credential that may write; a viewer sees the same facts without a POST
+    // target, because there is none.
+    let mut extra = String::new();
+    if let Some(message) = message {
+        extra.push_str(&format!(
+            "<div class=\"alert\"><p>{}</p></div>",
+            esc(message)
+        ));
+    }
+    // Both DNS forms are POSTs: a viewer must not see them even though the
+    // page renders the facts.
+    let csrf_form = if writable { page.csrf } else { None };
+    if let Some(csrf) = csrf_form {
+        // An open dns-01 order comes first: while it exists, the site has no
+        // pair, and finishing it is the one action that helps.
+        if !report.pending_dns.is_empty() {
+            extra.push_str(&format!(
+                r#"<h2>DNS-Challenge offen</h2>
+<p class="muted">{note}</p>
+{records}
+<form method="post" action="/sites/{slug}/certificate/dns-finish">
+<input type="hidden" name="csrf" value="{csrf}">
+<button type="submit">Prüfen und ausstellen</button>
+</form>
+<p class="hint">Die Records können nach der Ausstellung wieder entfernt werden; sie gelten nur
+für diesen Auftrag. Schlägt die Prüfung fehl, weil die Zone noch nicht überall verteilt ist,
+einfach erneut drücken — dasselbe Zertifikat, dieselben Records.</p>"#,
+                note = cert_dns_pending_note(report),
+                records = cert_dns_records(report),
+                slug = slug,
+                csrf = esc(csrf),
+            ));
+        } else if wildcard && report.state != CertState::Valid {
+            // The renewal of a wildcard certificate is manual by nature. This
+            // button is what the notices point at.
+            extra.push_str(&format!(
+                r#"<h2>Zertifikat über DNS ausstellen</h2>
+<p class="muted">Wildcard-Domains kann keine Zertifizierungsstelle über HTTP prüfen. paneld
+erzeugt einen Auftrag und zeigt die TXT-Records, die in die DNS-Zone gehören; nach dem
+Eintragen schließt derselbe Knopf den Auftrag ab. Das Ergebnis wird <strong>nicht</strong>
+automatisch erneuert — dieser Vorgang ist bei Ablauf erneut nötig.</p>
+<form method="post" action="/sites/{slug}/certificate/dns-start">
+<input type="hidden" name="csrf" value="{csrf}">
+<button type="submit">Auftrag starten und Records anzeigen</button>
+</form>"#,
+                slug = slug,
+                csrf = esc(csrf),
+            ));
+        }
+    }
+    if writable {
+        if let Some(csrf) = page.csrf {
+            extra.push_str(&format!(
+                r#"<h2>Eigenes Zertifikat importieren</h2>
+<p class="muted">Zertifikatskette und privaten Schlüssel als PEM einfügen. Der Daemon prüft
+die Kette, den Schlüssel und die Restlaufzeit, bevor er das bisherige Paar ersetzt; die Site
+wechselt dabei auf „Eigenes Zertifikat“ und der Vhost wird neu geladen. paneld erneuert ein
+importiertes Paar nie von selbst.</p>
+<form method="post" action="/sites/{slug}/certificate/import">
+<input type="hidden" name="csrf" value="{csrf}">
+<p><label for="fullchain">Zertifikatskette (PEM)</label>
+<textarea id="fullchain" name="fullchain" rows="6" required spellcheck="false"
+          placeholder="-----BEGIN CERTIFICATE-----"></textarea></p>
+<p><label for="privkey">Privater Schlüssel (PEM)</label>
+<textarea id="privkey" name="privkey" rows="6" required spellcheck="false"
+          placeholder="-----BEGIN PRIVATE KEY-----"></textarea></p>
+<button type="submit">Importieren und Vhost neu laden</button>
+</form>
+<p class="hint">Akzeptiert werden <code>BEGIN PRIVATE KEY</code>, <code>BEGIN RSA PRIVATE KEY</code>
+und <code>BEGIN EC PRIVATE KEY</code>; verschlüsselte Schlüssel lehnt nginx ab und der Import
+ebenfalls. Höchstens 128 KiB je Feld. Gültige Paare ersetzt nur ein neuer Import.</p>"#,
+                slug = slug,
+                csrf = esc(csrf),
+            ));
+        }
+    }
 
     let body = format!(
         r#"<h2>Zertifikat — {name}</h2>
@@ -5116,6 +5849,7 @@ pub fn site_certificate(page: &Page<'_>, site: &Site, report: &CertificateReport
 </tbody>
 </table>
 {note}
+{extra}
 <p><a class="plain" href="/sites/{slug}/certificate">Neu laden</a> ·
  <a class="plain" href="/certificates">Alle Zertifikate</a> ·
  <a class="plain" href="/sites">Zurück zur Liste</a></p>
@@ -5135,6 +5869,7 @@ pub fn site_certificate(page: &Page<'_>, site: &Site, report: &CertificateReport
         fullchain = esc(&report.fullchain),
         dir = esc(&report.dir),
         note = note,
+        extra = extra,
     );
 
     shell(page, &body)
@@ -6537,10 +7272,13 @@ bleiben im Log sichtbar, damit Vorfälle auch später nachvollziehbar sind.
 }
 
 /// `/databases`: one MariaDB database per site, with credentials.
+/// Die Datenbankseite: MariaDB (verwaltet) und der PostgreSQL-Zustand.
+#[allow(clippy::too_many_arguments)]
 pub fn databases(
     page: &Page<'_>,
     csrf: &str,
     status: Option<&DatabaseStatusReport>,
+    postgres: Option<&PostgresReport>,
     databases: &[SiteDatabase],
     sites: &[Site],
     flash: Option<&Flash<'_>>,
@@ -6636,6 +7374,7 @@ auf <code>localhost</code>.</p></section>
 
 <section class="card"><h2>Angelegte Datenbanken</h2>
 {table}</section>
+{postgres}
 "#,
         flash = flash_block(flash),
         alert = alert,
@@ -6644,6 +7383,310 @@ auf <code>localhost</code>.</p></section>
         options = options,
         disabled = disabled,
         table = table,
+        postgres = postgres_card(postgres),
+    );
+
+    shell(page, &body)
+}
+
+/// Der PostgreSQL-Zustand, gelesen, nicht verwaltet.
+///
+/// Das Panel führt MariaDB; PostgreSQL steht hier, damit ein Betreiber nicht
+/// raten muss, ob der Cluster läuft und was darauf liegt. Deshalb gibt es hier
+/// auch keinen einzigen Schreibknopf: Alles, was diese Karte zeigt, kommt aus
+/// einem `SELECT`, und was fehlt, ist ein Zustand mit Begründung.
+fn postgres_card(report: Option<&PostgresReport>) -> String {
+    let body = match report {
+        None => "<p class=\"hint\">Der Daemon antwortet nicht — der PostgreSQL-Zustand ist \
+                 gerade unbekannt.</p>"
+            .to_string(),
+        Some(report) if !report.available => format!(
+            "<p class=\"hint\"><code>psql</code> ist auf diesem Server nicht installiert. Das \
+             Panel liest PostgreSQL über den Client; nach \
+             <code>apt install postgresql-client</code> erscheint der Zustand hier.</p>\
+             <p class=\"muted\">{note}</p>",
+            note = esc(report.note.as_deref().unwrap_or_default()),
+        ),
+        Some(report) if !report.reachable => format!(
+            "<p><strong>nicht erreichbar</strong> — der Client ist da, der Server antwortet \
+             nicht.</p><p class=\"muted\">{note}</p>",
+            note = esc(report.note.as_deref().unwrap_or_default()),
+        ),
+        Some(report) => {
+            let version = report.version.as_deref().unwrap_or("unbekannt");
+            let mut rows = String::new();
+            for database in &report.databases {
+                rows.push_str(&format!(
+                    "<tr><td><code>{name}</code></td><td><code>{owner}</code></td>\
+                     <td>{bytes}</td></tr>",
+                    name = esc(&database.name),
+                    owner = esc(&database.owner),
+                    bytes = human_bytes(database.bytes),
+                ));
+            }
+            let table = if rows.is_empty() {
+                "<p class=\"muted\">Keine Datenbank auf dem Cluster.</p>".to_string()
+            } else {
+                format!(
+                    "<table><thead><tr><th>Datenbank</th><th>Eigentümer</th><th>Größe</th>\
+                     </tr></thead><tbody>{rows}</tbody></table>"
+                )
+            };
+            format!(
+                "<p><strong>erreichbar</strong> — Version <code>{version}</code>, \
+                 {count} Datenbank(en).</p>{table}",
+                version = esc(version),
+                count = report.databases.len(),
+                table = table,
+            )
+        }
+    };
+
+    format!(
+        "<section class=\"card\"><h2>PostgreSQL</h2>\n\
+         <p class=\"hint\">Eigene Datenbanken legst du unter \
+         <a href=\"/databases/postgres\">PostgreSQL verwalten</a> an. Diese Karte zeigt den \
+         ganzen Cluster — auch, was nicht dem Panel gehört.</p>\n\
+         {body}</section>"
+    )
+}
+
+/// `/databases/postgres`: die PostgreSQL-Datenbanken, die **das Panel** angelegt
+/// hat.
+///
+/// Anders als [`postgres_card`] auf der Datenbankseite geht es hier nicht um
+/// den Cluster, sondern um die eigenen Datenbanken: anlegen, Passwort erneuern,
+/// Tabellen ansehen, sichern, löschen. Was nicht in `pg_databases` steht, ist
+/// auf dieser Seite unsichtbar — auch `postgres` selbst.
+pub fn postgres(
+    page: &Page<'_>,
+    csrf: &str,
+    status: Option<&PostgresReport>,
+    databases: &[PgDatabase],
+    activity: Option<&PostgresActivityReport>,
+    flash: Option<&Flash<'_>>,
+    error: Option<&str>,
+) -> String {
+    let alert = match error {
+        Some(message) => format!("<div class=\"alert\"><p>{}</p></div>", esc(message)),
+        None => String::new(),
+    };
+    let (availability, disabled) = match status {
+        Some(report) if report.available && report.reachable => (String::new(), ""),
+        Some(report) if !report.available => (
+            "<div class=\"alert\"><p><code>psql</code> ist auf diesem Server nicht \
+             installiert. Nach <code>apt install postgresql-client</code> und einem Neustart \
+             von <code>paneld</code> lassen sich Datenbanken anlegen.</p></div>"
+                .to_string(),
+            " disabled",
+        ),
+        Some(report) => (
+            format!(
+                "<div class=\"alert\"><p>Der PostgreSQL-Server antwortet nicht. {note}</p></div>",
+                note = esc(report.note.as_deref().unwrap_or_default()),
+            ),
+            " disabled",
+        ),
+        None => (
+            "<div class=\"alert\"><p>Der Daemon antwortet nicht — PostgreSQL lässt sich gerade \
+             nicht verwalten.</p></div>"
+                .to_string(),
+            " disabled",
+        ),
+    };
+    let version = status
+        .and_then(|report| report.version.as_deref())
+        .unwrap_or("unbekannt");
+
+    let mut rows = String::new();
+    for database in databases {
+        rows.push_str(&format!(
+            r#"<tr>
+<td><a class="plain" href="/databases/postgres/detail?database={name}"><code>{name}</code></a><div class="hint">Tabellen und Größen</div></td>
+<td><code>{role}</code></td>
+<td><code>{password}</code></td>
+<td>{created}</td>
+<td class="row-actions">
+<form class="inline" method="post" action="/databases/postgres/rotate">
+<input type="hidden" name="csrf" value="{csrf}">
+<input type="hidden" name="database" value="{name}">
+<button class="link" type="submit">Neues Passwort</button>
+</form>
+<a href="/databases/postgres/dump?database={name}">Dump</a>
+<a class="danger" href="/databases/postgres/delete?database={name}">Löschen</a>
+</td></tr>"#,
+            name = esc(&database.name),
+            role = esc(&database.db_role),
+            password = esc(&database.password),
+            created = stamp_or_dash(Some(database.created_at)),
+            csrf = esc(csrf),
+        ));
+    }
+    let table = if rows.is_empty() {
+        "<p class=\"muted\">Noch keine PostgreSQL-Datenbank angelegt.</p>".to_string()
+    } else {
+        format!(
+            "<table><thead><tr><th>Datenbank</th><th>Rolle</th><th>Passwort</th>\
+             <th>Angelegt</th><th></th></tr></thead><tbody>{rows}</tbody></table>"
+        )
+    };
+
+    let body = format!(
+        r#"<h2>PostgreSQL</h2>
+<p class="muted">Datenbanken, die das Panel auf dem lokalen Cluster anlegt: eigene Rolle,
+eigenes Passwort, eigener Eintrag. Name und Rolle werden aus dem Namen abgeleitet
+(<code>site_&lt;name&gt;</code> und <code>s_&lt;name&gt;</code>), damit das Panel seine
+Datenbanken von <code>postgres</code> und allem anderen unterscheiden kann.
+Verbindung: <code>psql -h localhost -U &lt;Rolle&gt; -d &lt;Datenbank&gt;</code>.</p>
+<p class="muted"><a class="plain" href="/databases">← Zurück zu den Datenbanken</a>
+ <span class="hint">Cluster-Version <code>{version}</code></span></p>
+{flash}{alert}{availability}
+<section class="card"><h2>Datenbank anlegen</h2>
+<form class="inline" method="post" action="/databases/postgres/create">
+  <input type="hidden" name="csrf" value="{csrf}">
+  <input type="text" name="name" required maxlength="40" placeholder="z. B. shop"
+         aria-label="Kurzname der Datenbank">
+  <button type="submit"{disabled}>Anlegen</button>
+</form>
+<p class="hint">Aus <code>shop</code> werden <code>site_shop</code> und die Rolle
+<code>s_shop</code>. Ein zweiter Aufruf repariert dieselbe Datenbank und setzt ein neues
+Passwort.</p></section>
+
+<section class="card"><h2>Angelegte Datenbanken</h2>
+{table}</section>
+{activity}"#,
+        flash = flash_block(flash),
+        alert = alert,
+        availability = availability,
+        csrf = esc(csrf),
+        disabled = disabled,
+        version = esc(version),
+        table = table,
+        activity = postgres_activity(activity),
+    );
+
+    shell(page, &body)
+}
+
+/// Die Verbindungen des Clusters — gelesen, ohne Knopf.
+///
+/// Sterben darf hier nichts: Ein `pg_terminate_backend` auf der falschen PID
+/// beendet die Sitzung eines Menschen. Wer das braucht, sieht die PID und
+/// benutzt `psql`.
+fn postgres_activity(activity: Option<&PostgresActivityReport>) -> String {
+    let Some(activity) = activity else {
+        return String::new();
+    };
+    let mut rows = String::new();
+    for process in &activity.processes {
+        rows.push_str(&format!(
+            "<tr><td><code>{pid}</code></td><td><code>{user}</code></td>\
+             <td><code>{database}</code></td><td>{state}</td><td>{client}</td>\
+             <td>{seconds}</td><td><code class=\"wrap\">{query}</code></td></tr>",
+            pid = process.pid,
+            user = esc(&process.user),
+            database = esc(&process.database),
+            state = esc(&process.state),
+            client = if process.client.is_empty() {
+                "lokal".to_string()
+            } else {
+                esc(&process.client)
+            },
+            seconds = process.seconds,
+            query = esc(&process.query),
+        ));
+    }
+    let table = if rows.is_empty() {
+        "<p class=\"muted\">Keine Verbindung.</p>".to_string()
+    } else {
+        format!(
+            "<table><thead><tr><th>PID</th><th>Rolle</th><th>Datenbank</th><th>Zustand</th>\
+             <th>Client</th><th>Sekunden</th><th>Abfrage</th></tr></thead>\
+             <tbody>{rows}</tbody></table>"
+        )
+    };
+    format!(
+        "<section class=\"card\"><h2>Verbindungen</h2>\
+         <p class=\"hint\">Alle Sitzungen des Clusters, auch die von Anwendungen außerhalb \
+         des Panels.</p>{table}</section>"
+    )
+}
+
+/// `/databases/postgres/detail`: Tabellen und Größen einer Panel-Datenbank.
+pub fn postgres_detail(
+    page: &Page<'_>,
+    database: &PgDatabase,
+    tables: Option<&PostgresTablesReport>,
+    error: Option<&str>,
+) -> String {
+    let alert = match error {
+        Some(message) => format!("<div class=\"alert\"><p>{}</p></div>", esc(message)),
+        None => String::new(),
+    };
+    let body = match tables {
+        Some(report) if report.tables.is_empty() => {
+            "<p class=\"muted\">Keine Tabelle — die Datenbank ist leer oder noch nicht \
+             migriert.</p>"
+                .to_string()
+        }
+        Some(report) => {
+            let mut rows = String::new();
+            for table in &report.tables {
+                rows.push_str(&format!(
+                    "<tr><td><code>{name}</code></td><td>{rows}</td><td>{bytes}</td></tr>",
+                    name = esc(&table.name),
+                    rows = table.rows,
+                    bytes = human_bytes(table.bytes),
+                ));
+            }
+            format!(
+                "<table><thead><tr><th>Tabelle</th><th>Zeilen (geschätzt)</th>\
+                 <th>Größe</th></tr></thead><tbody>{rows}</tbody></table>\
+                 <p class=\"hint\">Zeilen sind der Stand der letzten <code>ANALYZE</code>; ein \
+                 <code>count(*)</code> über alle Tabellen würde die Seite blockieren, die man \
+                 öffnet, um zu sehen, warum etwas langsam ist.</p>"
+            )
+        }
+        None => "<p class=\"muted\">Die Tabelle ließ sich nicht lesen — Details im Journal \
+                 (<code>journalctl -u paneld</code>).</p>"
+            .to_string(),
+    };
+
+    let body = format!(
+        r#"<h2>PostgreSQL · <code>{name}</code></h2>
+<p class="muted">Rolle <code>{role}</code>. Angelegt {created}.</p>
+<p class="muted"><a class="plain" href="/databases/postgres">← Zurück zur Übersicht</a></p>
+{alert}
+<section class="card"><h2>Tabellen</h2>{body}</section>"#,
+        name = esc(&database.name),
+        role = esc(&database.db_role),
+        created = stamp_or_dash(Some(database.created_at)),
+        alert = alert,
+        body = body,
+    );
+
+    shell(page, &body)
+}
+
+/// Bestätigung vor dem `DROP DATABASE`.
+pub fn postgres_delete(page: &Page<'_>, csrf: &str, database: &PgDatabase) -> String {
+    let body = format!(
+        r#"<h2>PostgreSQL-Datenbank löschen</h2>
+<section class="card"><h2>{name}</h2>
+<p>Gelöscht werden die Datenbank <code>{name}</code> und die Rolle <code>{role}</code> —
+mit allen Tabellen, Daten und Rechten. Offene Verbindungen werden dabei getrennt. Das
+lässt sich nicht rückgängig machen; ein Dump vorher ist der übliche Weg.</p>
+<p class="hint">Die Zeile im Panel verschwindet mit. Andere Datenbanken auf dem Cluster
+bleiben unberührt.</p>
+<form method="post" action="/databases/postgres/drop">
+  <input type="hidden" name="csrf" value="{csrf}">
+  <input type="hidden" name="database" value="{name}">
+  <button class="danger" type="submit">Endgültig löschen</button>
+  <a class="link" href="/databases/postgres">Abbrechen</a>
+</form></section>"#,
+        name = esc(&database.name),
+        role = esc(&database.db_role),
+        csrf = esc(csrf),
     );
 
     shell(page, &body)
@@ -7611,6 +8654,7 @@ den Profil-Vorgaben und lassen sich hier nicht speichern.</p></div>
   <dt>Adressfilter</dt><dd>{networks}</dd>
   <dt>Audit-Log</dt><dd>{audit}</dd>
   <dt>Zeitzone</dt><dd>{zone}</dd>
+  <dt>ACME</dt><dd>{acme}</dd>
 </dl>"#,
             listen = esc(&settings.listen),
             session = settings.session_hours,
@@ -7628,6 +8672,19 @@ den Profil-Vorgaben und lassen sich hier nicht speichern.</p></div>
                 "Host (/etc/localtime)".to_string()
             } else {
                 esc(&settings.timezone)
+            },
+            acme = if settings.acme_email.trim().is_empty() {
+                "aus (keine Kontaktadresse)".to_string()
+            } else {
+                format!(
+                    "{} über {}",
+                    esc(settings.acme_email.trim()),
+                    esc(if settings.acme_directory.trim().is_empty() {
+                        panel_system::acme::LETS_ENCRYPT_PRODUCTION
+                    } else {
+                        settings.acme_directory.trim()
+                    })
+                )
             },
         );
         return shell(page, &body);
@@ -7675,8 +8732,43 @@ Kommentare und alle Schlüssel, die diese Seite nicht kennt, bleiben beim Speich
     <input type="text" name="timezone" value="{zone}" placeholder="Europe/Berlin" spellcheck="false">
     <span class="hint">IANA-Name. Leer = Zone des Hosts. <strong>Nach Neustart</strong> wirksam.</span>
   </label>
+  <fieldset>
+    <legend>Let's Encrypt (ACME)</legend>
+    <label>Kontaktadresse
+      <input type="text" name="acme_email" value="{acme_email}" placeholder="admin@example.com"
+             maxlength="254" spellcheck="false">
+      <span class="hint">Leer schaltet ACME ab: eine Site mit <code>tls = "acme"</code> wird dann mit
+        <code>acme_not_configured</code> abgelehnt. Gilt für die nächste Ausstellung sofort —
+        ein bereits bei der CA registriertes Konto behält jedoch die Adresse, mit der es angelegt
+        wurde (<code>&lt;ssl&gt;/acme-account.json</code>) — bis der Knopf
+        „Konto aktualisieren“ unter dem Formular gedrückt wird.</span>
+    </label>
+    <label>CA-Directory (URL)
+      <input type="text" name="acme_directory" value="{acme_directory}"
+             placeholder="{acme_production}" spellcheck="false">
+      <span class="hint">Leer = Let's Encrypt Produktion. Zum Testen
+        <code>{acme_staging}</code> — staging-Zertifikate sind nicht vertrauenswürdig.
+        External Account Binding (EAB) bleibt in <code>panel.toml</code>: der HMAC-Schlüssel
+        ist ein Geheimnis und gehört nicht in ein Formular.</span>
+    </label>
+  </fieldset>
   <button type="submit">Speichern</button>
-</form>"#,
+</form>
+<h2>Konto bei der Zertifizierungsstelle</h2>
+<p class="hint">Ein Konto gilt für alle Sites und entsteht bei der ersten Ausstellung.
+Die Kontaktadresse oben wirkt sofort für <em>neue</em> Konten; ein bereits registriertes
+behält die alte, bis sie hier geschickt wird. Der Aufruf geht an die CA und ist deshalb
+nicht Teil des Speicherns: er lässt sich wiederholen, auch wenn die CA gerade nicht
+antwortet.</p>
+<form class="inline" method="post" action="/settings/acme-account">
+  <input type="hidden" name="csrf" value="{csrf}">
+  <button type="submit">Konto aktualisieren</button>
+</form>
+<p class="hint">Scheitert der Aufruf, steht die Begründung über dem Formular und beim Konto
+bleibt alles, wie es war. Gehört das gespeicherte Konto zu einer <em>anderen</em> CA (etwa
+staging statt Produktion), wird abgelehnt statt dort geändert: dafür muss
+<code>&lt;ssl&gt;/acme-account.json</code> weg, dann legt die nächste Ausstellung ein Konto
+bei der eingestellten CA an.</p>"#,
         path = esc(&path.display().to_string()),
         profile = esc(profile),
         flash = flash,
@@ -7692,6 +8784,10 @@ Kommentare und alle Schlüssel, die diese Seite nicht kennt, bleiben beim Speich
         networks = networks,
         audit = audit,
         zone = esc(&settings.timezone),
+        acme_email = esc(&settings.acme_email),
+        acme_directory = esc(&settings.acme_directory),
+        acme_production = panel_system::acme::LETS_ENCRYPT_PRODUCTION,
+        acme_staging = panel_system::acme::LETS_ENCRYPT_STAGING,
     );
 
     shell(page, &body)
@@ -11455,6 +12551,7 @@ mod tests {
             assets_cache: false,
             max_body_mb: String::new(),
             timeout_secs: String::new(),
+            bandwidth_kbps: "512".into(),
             redirect_to: String::new(),
             redirect_permanent: true,
             hotlink: false,
@@ -11465,6 +12562,12 @@ mod tests {
             protection_methods: true,
             protection_paths: false,
             protection_scanners: false,
+            csp_enabled: true,
+            csp_sources: "https://cdn.example.com".into(),
+            csp_inline_scripts: false,
+            csp_inline_styles: true,
+            csp_data_images: false,
+            csp_allow_frames: false,
         };
 
         let html = site_form(&page(), "tok", None, &draft, Some("Upstream fehlt"), None);
@@ -11483,6 +12586,32 @@ mod tests {
             !html.contains("name=\"protection_scanners\" value=\"on\" checked"),
             "{html}"
         );
+        // The CSP block keeps its switch, its origin list and its sub-switch
+        // across a failed POST.
+        assert!(
+            html.contains("name=\"csp_enabled\" value=\"on\" checked"),
+            "{html}"
+        );
+        assert!(
+            html.contains("name=\"csp_sources\" value=\"https://cdn.example.com\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("name=\"csp_inline_styles\" value=\"on\" checked"),
+            "{html}"
+        );
+        assert!(
+            !html.contains("name=\"csp_data_images\" value=\"on\" checked"),
+            "{html}"
+        );
+        // A bandwidth limit typed before the failed POST survives, with the
+        // bounds the number field offers.
+        assert!(
+            html.contains("name=\"bandwidth_kbps\" value=\"512\""),
+            "{html}"
+        );
+        assert!(html.contains("min=\"1\""), "{html}");
+        assert!(html.contains("max=\"1000000\""), "{html}");
     }
 
     #[test]
@@ -13798,8 +14927,8 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_lists_twenty_entries_with_a_security_link() {
-        assert_eq!(Nav::ENTRIES.len(), 20);
+    fn the_menu_lists_every_entry_with_a_security_link() {
+        assert_eq!(Nav::ENTRIES.len(), 22);
         assert_eq!(Nav::Security.group(), "Sicherheit");
         // The group has to stay adjacent: entries of one caption are rendered
         // in one pass, a stray entry would open a second "Sicherheit" header.

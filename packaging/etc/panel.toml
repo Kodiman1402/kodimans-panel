@@ -29,7 +29,9 @@ nginx_bin = "/usr/sbin/nginx"
 trust_proxy = true
 
 # Let's Encrypt (ACME http-01). Without acme_email ACME stays disabled and
-# `tls = "acme"` is refused with `acme_not_configured`.
+# `tls = "acme"` is refused with `acme_not_configured`. The address and the
+# directory can also be set in the panel (/settings, admins only): paneld
+# re-reads this file after such a save, so no restart is needed.
 # acme_email = "admin@example.com"
 # acme_directory = "https://acme-staging-v02.api.letsencrypt.org/directory"
 #

@@ -1,13 +1,17 @@
 # gitleaks configuration for this repository (read by scripts/check-secrets.sh
 # and by a bare `gitleaks git`/`gitleaks dir` in this directory).
 #
-# The default ruleset is used unchanged. The single exception below is a set of
-# published constants: the HMAC-SHA-256 digests from RFC 4231 that
-# crates/panel-web/src/hook.rs asserts against. They are 64 hex characters, the
+# The default ruleset is used unchanged. The exceptions below are published
+# constants: the HMAC-SHA-256 digests from RFC 4231 that
+# crates/panel-web/src/hook.rs asserts against (they are 64 hex characters, the
 # shape a generic "looks like a key" rule matches, but they are test vectors -
-# documents that create them from the key "Jefe" are public. Adding anything
-# else here needs a reason in the description, otherwise the exception quietly
-# becomes a place to hide a real secret.
+# documents that create them from the key "Jefe" are public), placeholders in
+# fixtures and build instructions, and a PEM marker that a test passes on
+# purpose. Adding anything else here needs a reason in the description,
+# otherwise the exception quietly becomes a place to hide a real secret. None of
+# the entries below carries `paths`: gitleaks 8.30.1 allows a finding when *any*
+# condition of an entry matches, so a path condition would blanket-allow a whole
+# file, not narrow a needle. The narrowing is the regex, matched on the line.
 [extend]
 useDefault = true
 
@@ -21,8 +25,7 @@ regexes = [
 ]
 
 [[allowlists]]
-description = '''Password placeholders in the panel-web test fixtures: `password: "…".into()` and `assert_eq!(rows[0].password, "…")` assert what a handler stores or redacts. The values are literal placeholders ("testpasswort-platzhalter"), not credentials. Only this test file is exempt.'''
-paths = ['''crates/panel-web/src/tests\.rs$''']
+description = '''Password placeholders in the panel fixtures: `password: "…".into()` and `assert_eq!(rows[0].password, "…")` assert what a handler stores, redacts or round-trips through the protocol. The values are literals ("testpasswort-platzhalter", "geheim", "s3cret-token"); the assignment shape also appears once in `crates/panel-ipc/src/protocol.rs` as a serde fixture. What narrows this exception is the needle, the Rust source form on the line - a real credential pasted into that form would be allowed too, but the alternative is worse: a `paths` condition allows every generic-api-key finding in that file (measured: path hit plus a regex that never fires = no finding). The path form used here before (`crates/panel-web/src/tests\\.rs$`) never matched anything - inside a TOML literal string both backslashes are literal, so it demanded a backslash in the file name.'''
 regexTarget = "line"
 regexes = [
   '''password: "[^"]+"\.into\(\)''',
@@ -30,7 +33,11 @@ regexes = [
 ]
 
 [[allowlists]]
-description = '''Placeholder in docs/WORKLOG.md: `APT_GPG_KEY=…` shows how the signing key is passed to the build. It is the variable name in an example command, not a key.'''
-paths = ['''docs/WORKLOG\.md$''']
+description = '''`APT_GPG_KEY=` in build instructions: the variable name as it is passed to `packaging/apt/build-repo.sh`, with `…` or `<fingerprint>` as the value (docs/WORKLOG.md, docs/RELEASE.md, packaging/README.md). One WORKLOG line carries a real fingerprint; a fingerprint is the public identifier of the archive key, printed by `gpg --fingerprint` and shipped with the package, not key material - the private half exists only on the build host. No `paths`, same reason, and the same backslash mistake.'''
 regexTarget = "line"
 regexes = ['''APT_GPG_KEY=''']
+
+[[allowlists]]
+description = '''PEM marker without a body: two tests in `crates/panel-system/src/certs.rs` prove that an import with an empty chain and one into a symlinked target are refused *before* openssl runs, so they pass the bare key marker of a PEM block and no body. The needle below needs the marker, the escaped newline and the closing quote of the Rust literal; a real key (marker, escaped newline, base64) never matches it. Deliberately no `paths`: gitleaks 8.30.1 allows a finding when *any* condition of an entry matches (measured), so a path condition would silence every private-key finding in that file.'''
+regexTarget = "line"
+regexes = ['''"-----BEGIN PRIVATE KEY-----\\n"''']

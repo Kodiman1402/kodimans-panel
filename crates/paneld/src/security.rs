@@ -106,7 +106,12 @@ fn collect(state: &DaemonState, now: i64) -> Vec<SecurityCheck> {
         tracing::warn!("`sshd -T` did not answer; SSH checks are reported as unknown");
     }
 
-    let firewall = match crate::firewall::status(state.firewall.as_ref(), state.config.ssh_port) {
+    let firewall = match crate::firewall::status(
+        state.firewall.as_ref(),
+        state.ufw_files.as_ref(),
+        &state.ufw_paths,
+        state.config.ssh_port,
+    ) {
         Response::Firewall(report) => Some(report),
         _ => None,
     };
@@ -239,7 +244,7 @@ fn site_tls(layout: &Layout) -> Vec<SiteTls> {
             continue;
         }
 
-        let (days_left, error) = match crate::certificates::status(layout, slug.as_str()) {
+        let (days_left, error) = match crate::certificates::status(layout, None, slug.as_str()) {
             Response::Certificate(report) => (report.days_left, report.error),
             _ => (None, Some("Zertifikat nicht lesbar".to_string())),
         };
@@ -1321,6 +1326,9 @@ mod tests {
             ssh_port: 22,
             rules,
             unmanaged: Vec::new(),
+            icmp_echo_request: true,
+            before_rules: true,
+            forwards: Vec::new(),
         }
     }
 

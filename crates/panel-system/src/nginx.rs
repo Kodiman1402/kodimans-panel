@@ -220,6 +220,15 @@ fn security_headers(spec: &SiteSpec) -> String {
     if spec.tls.is_enabled() {
         out.push_str("    add_header Strict-Transport-Security \"max-age=31536000\" always;\n");
     }
+    // The policy is built by `panel-core` from validated parts, never taken
+    // from a text field: it cannot contain the quote or the semicolon that
+    // would end this line early. `SiteSpec::validate` has just re-checked it.
+    if let Some(csp) = &spec.vhost.csp {
+        out.push_str(&format!(
+            "    add_header Content-Security-Policy \"{}\" always;\n",
+            csp.policy()
+        ));
+    }
     out.push('\n');
     out
 }
@@ -300,6 +309,14 @@ impl NginxInstaller {
         out.push_str(&security_headers(spec));
         if let Some(mb) = spec.vhost.max_body_mb {
             out.push_str(&format!("    client_max_body_size {mb}m;\n\n"));
+        }
+
+        // A throttle for one connection, not a brake on requests: it sits with
+        // the upload size rather than with the rate-limit zones, and it needs no
+        // `http`-context definition. Every location that does not set its own
+        // `limit_rate` inherits this one.
+        if let Some(rate) = spec.vhost.bandwidth_value() {
+            out.push_str(&format!("    limit_rate {rate};\n\n"));
         }
 
         if let Some(protection) = &spec.vhost.protection {
@@ -1147,6 +1164,36 @@ mod tests {
         .unwrap()
     }
 
+    /// nginx accepts a wildcard in `server_name`; the vhost must carry it
+    /// unchanged, and the parent name is a separate entry, not implied.
+    #[test]
+    fn renders_a_wildcard_server_name_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = SiteSpec::new(
+            "Shop",
+            "*.example.com",
+            vec!["example.com".to_string()],
+            SiteKind::Static,
+            RewritePreset::None,
+        )
+        .unwrap();
+
+        let out = installer_at(dir.path()).render(&spec).unwrap();
+        assert!(
+            out.contains("server_name *.example.com example.com;"),
+            "{out}"
+        );
+        // The directory is named after the slug, not after the wildcard: a `*`
+        // must never end up in a path.
+        assert!(
+            out.contains(&format!(
+                "root \"{}/www/shop/current\";",
+                dir.path().display()
+            )),
+            "{out}"
+        );
+    }
+
     #[test]
     fn renders_static_site_with_safety_rules() {
         let dir = tempfile::tempdir().unwrap();
@@ -1171,6 +1218,71 @@ mod tests {
         assert!(!out.contains("Strict-Transport-Security"));
         assert!(!out.contains("ssl_certificate"));
         assert!(!out.contains("proxy_pass"));
+    }
+
+    #[test]
+    fn a_site_without_csp_sends_no_policy_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = installer_at(dir.path()).render(&static_spec()).unwrap();
+
+        // The header is opt-in: a site that never asked for one must not get a
+        // policy that would suddenly block its inline scripts.
+        assert!(!out.contains("Content-Security-Policy"), "{out}");
+    }
+
+    #[test]
+    fn a_site_with_csp_sends_the_rendered_policy() {
+        use panel_core::Csp;
+
+        let dir = tempfile::tempdir().unwrap();
+        let installer = installer_at(dir.path());
+        let mut spec = static_spec();
+        spec.vhost.csp = Some(Csp {
+            sources: vec!["https://cdn.example.com".to_string()],
+            inline_styles: true,
+            data_images: true,
+            ..Csp::default()
+        });
+
+        let out = installer.render(&spec).unwrap();
+        assert!(
+            out.contains(
+                "add_header Content-Security-Policy \"default-src 'self'; \
+                 script-src 'self' https://cdn.example.com; \
+                 style-src 'self' https://cdn.example.com 'unsafe-inline'; \
+                 img-src 'self' https://cdn.example.com data:; \
+                 font-src 'self' https://cdn.example.com; \
+                 connect-src 'self' https://cdn.example.com; \
+                 object-src 'none'; base-uri 'self'; form-action 'self'; \
+                 frame-ancestors 'none'\" always;"
+            ),
+            "{out}"
+        );
+
+        // A policy that only allows `'self'` is still a policy.
+        let mut strict = static_spec();
+        strict.vhost.csp = Some(Csp::default());
+        let out = installer.render(&strict).unwrap();
+        assert!(
+            out.contains("add_header Content-Security-Policy \"default-src 'self';"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_crafted_csp_source_never_reaches_the_vhost() {
+        use panel_core::Csp;
+
+        let dir = tempfile::tempdir().unwrap();
+        let installer = installer_at(dir.path());
+        let mut spec = static_spec();
+        // Straight past the form, as an IPC client could send it.
+        spec.vhost.csp = Some(Csp {
+            sources: vec!["https://cdn.example.com\"; script-src *".to_string()],
+            ..Csp::default()
+        });
+
+        assert!(installer.render(&spec).is_err());
     }
 
     #[test]
@@ -1336,6 +1448,39 @@ mod tests {
 
         let err = installer_at(dir.path()).render(&spec).unwrap_err();
         assert!(err.to_string().contains("certificate"), "got: {err}");
+    }
+
+    /// An imported pair is an ordinary pair on disk: same paths, same
+    /// directives, no `acme` locator. Only the renewal stops — that lives in
+    /// the panel, not in the vhost.
+    #[test]
+    fn imported_tls_renders_like_a_pair_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = installer_at(dir.path());
+        let imported = static_spec().with_tls(TlsState::Imported);
+
+        let err = installer.render(&imported).unwrap_err();
+        assert!(err.to_string().contains("certificate"), "got: {err}");
+
+        let cert_dir = installer.layout().cert_dir(&imported.slug);
+        std::fs::create_dir_all(&cert_dir).unwrap();
+        std::fs::write(cert_dir.join("fullchain.pem"), "cert").unwrap();
+        std::fs::write(cert_dir.join("privkey.pem"), "key").unwrap();
+
+        let out = installer.render(&imported).unwrap();
+        assert!(out.contains("listen 18443 ssl;"));
+        assert!(out.contains(&format!(
+            "ssl_certificate \"{}/fullchain.pem\";",
+            cert_dir.display()
+        )));
+        assert!(out.contains(&format!(
+            "ssl_certificate_key \"{}/privkey.pem\";",
+            cert_dir.display()
+        )));
+        // The pair is used as-is; renewal state lives in the panel (`acme.json`
+        // next to the chain), so the vhost of an imported pair looks like a
+        // self-signed one.
+        assert!(out.contains("return 301 https://$host$request_uri;"));
     }
 
     #[test]
@@ -1746,6 +1891,24 @@ mod tests {
         let out = installer_at(dir.path()).render(&static_spec()).unwrap();
         assert!(!out.contains("limit_req"), "{out}");
         assert!(!out.contains("limit_conn"), "{out}");
+        assert!(!out.contains("limit_rate"), "{out}");
+    }
+
+    #[test]
+    fn a_bandwidth_limit_becomes_limit_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = static_spec().with_vhost(VhostOptions {
+            bandwidth_kbps: Some(512),
+            ..VhostOptions::default()
+        });
+
+        let out = installer_at(dir.path()).render(&spec).unwrap();
+        // A bare number would be bytes per second; `k` is the KiB the form
+        // promises.
+        assert!(out.contains("limit_rate 512k;"), "{out}");
+        // The throttle is one directive in the server block and needs no zone
+        // in the `http` context, so it must not drag `limit_req` along.
+        assert!(!out.contains("limit_req"), "{out}");
     }
 
     #[test]

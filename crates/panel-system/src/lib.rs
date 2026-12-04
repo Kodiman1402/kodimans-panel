@@ -26,10 +26,13 @@ pub mod integrity;
 pub mod layout;
 pub mod logs;
 pub mod monitor;
+pub mod netdiag;
 pub mod nginx;
 pub mod notify;
 pub mod ownership;
+pub mod pgsql;
 pub mod php;
+pub mod phpext;
 pub mod processes;
 pub mod project;
 pub mod protect;
@@ -46,11 +49,14 @@ pub mod ssh;
 pub mod stathistory;
 pub mod sysinfo;
 pub mod systemcron;
+pub mod ufwfiles;
 pub mod update;
 pub mod users;
 pub mod wordpress;
 
-pub use acme::{AcmeConfig, AcmeIssuer, EabKey};
+pub use acme::{
+    AccountContacts, AcmeConfig, AcmeIssuer, ChallengeKind, DnsRecord, EabKey, Renewal,
+};
 pub use backup::{BackupFile, BackupKind};
 pub use certs::{CertIssuer, CertPaths, OpenSslCertIssuer, EXPIRY_WARNING_SECS};
 pub use clock::local_stamp;

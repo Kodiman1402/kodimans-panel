@@ -22,7 +22,7 @@ pub use password::{
 };
 pub use path::{ensure_within, sanitize_zip_entry};
 pub use site::{
-    login_zone_definition, login_zone_name, PhpVersion, Protection, ProxyRoute, RateLimit,
+    login_zone_definition, login_zone_name, Csp, PhpVersion, Protection, ProxyRoute, RateLimit,
     Redirect, RewritePreset, SiteKind, SiteSpec, TlsState, Upstream, VhostOptions,
 };
 pub use slug::Slug;

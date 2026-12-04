@@ -31,6 +31,28 @@ pub struct FlashQuery {
     pub err: Option<String>,
 }
 
+/// A POST that carries nothing but the CSRF token.
+///
+/// The two dns-01 buttons act on the site's stored row, so there is no field to
+/// send besides the token — and therefore nothing that could disagree with the
+/// database.
+#[derive(Debug, Deserialize)]
+pub struct CsrfForm {
+    pub csrf: String,
+}
+
+/// The two PEM fields of the certificate import form.
+///
+/// Both are required: an import with only one half cannot be verified, and the
+/// daemon refuses it anyway. They are never echoed back into the HTML — a
+/// private key that appears in a response could end up in a log.
+#[derive(Debug, Deserialize)]
+pub struct CertificateImportForm {
+    pub csrf: String,
+    pub fullchain: String,
+    pub privkey: String,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SiteForm {
     pub csrf: String,
@@ -57,6 +79,9 @@ pub struct SiteForm {
     pub max_body_mb: String,
     #[serde(default)]
     pub timeout_secs: String,
+    /// Empty means no throttle; otherwise KiB per second per connection.
+    #[serde(default)]
+    pub bandwidth_kbps: String,
     /// Empty keeps the site served; otherwise every request is redirected.
     #[serde(default)]
     pub redirect_to: String,
@@ -82,6 +107,19 @@ pub struct SiteForm {
     pub protection_paths: Option<String>,
     #[serde(default)]
     pub protection_scanners: Option<String>,
+    /// `Content-Security-Policy`: one switch, one source list, three sub-switches.
+    #[serde(default)]
+    pub csp_enabled: Option<String>,
+    #[serde(default)]
+    pub csp_sources: String,
+    #[serde(default)]
+    pub csp_inline_scripts: Option<String>,
+    #[serde(default)]
+    pub csp_inline_styles: Option<String>,
+    #[serde(default)]
+    pub csp_data_images: Option<String>,
+    #[serde(default)]
+    pub csp_allow_frames: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -468,6 +506,7 @@ impl From<SiteForm> for SiteDraft {
             assets_cache: form.assets_cache.is_some(),
             max_body_mb: form.max_body_mb,
             timeout_secs: form.timeout_secs,
+            bandwidth_kbps: form.bandwidth_kbps,
             redirect_to: form.redirect_to,
             redirect_permanent: form.redirect_permanent.is_some(),
             hotlink: form.hotlink.is_some(),
@@ -478,6 +517,12 @@ impl From<SiteForm> for SiteDraft {
             protection_methods: form.protection_methods.is_some(),
             protection_paths: form.protection_paths.is_some(),
             protection_scanners: form.protection_scanners.is_some(),
+            csp_enabled: form.csp_enabled.is_some(),
+            csp_sources: form.csp_sources,
+            csp_inline_scripts: form.csp_inline_scripts.is_some(),
+            csp_inline_styles: form.csp_inline_styles.is_some(),
+            csp_data_images: form.csp_data_images.is_some(),
+            csp_allow_frames: form.csp_allow_frames.is_some(),
         }
     }
 }
@@ -493,7 +538,7 @@ pub async fn create(
         Err(response) => return *response,
     };
 
-    apply_site(&state, &session, &ip, form.into(), None).await
+    apply_site(&state, &session, &ip, form.into(), None, None).await
 }
 
 /// Shared apply path of "create" and "edit".
@@ -507,6 +552,7 @@ async fn apply_site(
     ip: &str,
     draft: SiteDraft,
     target: Option<(&Slug, &str)>,
+    success: Option<&str>,
 ) -> Response {
     let editing = target.is_some();
     let target_slug = target.map(|(slug, _)| slug);
@@ -574,17 +620,27 @@ async fn apply_site(
                 updated = editing,
                 "site applied"
             );
-            redirect(if editing {
+            redirect(success.unwrap_or(if editing {
                 "/sites?ok=updated"
             } else {
                 "/sites?ok=created"
-            })
+            }))
         }
         Ok(other) => {
             tracing::error!(?other, "unexpected SiteApply response");
             internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
         }
         Err(DaemonError::Remote(error)) => {
+            // A wildcard ACME site cannot be applied before its pair exists:
+            // the daemon refuses with this code instead of rendering a TLS
+            // vhost that points at files nobody created. The row is stored as
+            // `pending` and the order is started, so the certificate page can
+            // show the TXT records.
+            if error.code == "acme_dns01" {
+                return start_dns_order(state, session, ip, &draft, &spec, &domains, &docroot)
+                    .await;
+            }
+
             let detail = format!("{}: {}", error.code, error.message);
             let record = new_site(
                 &draft,
@@ -892,10 +948,12 @@ pub async fn certificate(
         slug: slug.as_str().to_string(),
     };
 
+    let writable = session.can_write();
+
     match state::call(&state, &request).await {
         Ok(IpcResponse::Certificate(report)) => html(
             StatusCode::OK,
-            view::site_certificate(&page, &site, &report),
+            view::site_certificate(&page, &site, &report, writable, None),
         ),
         Ok(other) => {
             tracing::error!(?other, "unexpected CertificateStatus response");
@@ -906,6 +964,389 @@ pub async fn certificate(
             view::site_certificate_failed(&page, &site, &error.message),
         ),
         Err(error) if error.is_unavailable() => super::daemon_down(&state, &session, &error),
+        Err(error) => internal_error(&anyhow::anyhow!(error.message())),
+    }
+}
+
+/// Installs an uploaded certificate pair and switches the site to it.
+///
+/// Two steps that must stay in this order: the daemon verifies and writes the
+/// pair first, only then the row is saved with `tls = imported` and the vhost
+/// re-rendered. A rejected pair therefore never shows up as "imported" in the
+/// list, and the site keeps serving what it had.
+pub async fn certificate_import(
+    State(state): State<SharedState>,
+    Path(slug): Path<String>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Form(form): Form<CertificateImportForm>,
+) -> Response {
+    let (session, ip) = match guard_write(&state, &headers, peer.as_ref(), &form.csrf).await {
+        Ok(guard) => (guard.session, guard.ip),
+        Err(response) => return *response,
+    };
+    let Ok(slug) = Slug::parse(&slug) else {
+        return not_found();
+    };
+
+    let site = match state.db.site_by_slug(slug.as_str()).await {
+        Ok(Some(site)) => site,
+        Ok(None) => return not_found(),
+        Err(err) => return internal_error(&err),
+    };
+
+    let csrf = session.csrf(&state);
+    let page = page_for(&state, &session, &csrf, "Zertifikat", Nav::Sites);
+    let writable = session.can_write();
+
+    if form.fullchain.trim().is_empty() || form.privkey.trim().is_empty() {
+        return html(
+            StatusCode::OK,
+            view::site_certificate_failed(
+                &page,
+                &site,
+                "Bitte Zertifikatskette und privaten Schlüssel einfügen.",
+            ),
+        );
+    }
+
+    let request = Request::CertificateImport {
+        slug: slug.as_str().to_string(),
+        fullchain: form.fullchain,
+        privkey: form.privkey,
+    };
+
+    match state::call(&state, &request).await {
+        Ok(IpcResponse::Certificate(_report)) => {
+            audit(
+                &state,
+                &session.user.username,
+                "certificate_import",
+                slug.as_str(),
+                Some("eigenes Zertifikat"),
+                &ip,
+            )
+            .await;
+
+            // The pair is on disk and verified; now let the daemon render the
+            // vhost with it and record the new TLS mode.
+            let mut draft = SiteDraft::from_site(&site);
+            draft.tls = "imported".to_string();
+            apply_site(
+                &state,
+                &session,
+                &ip,
+                draft,
+                Some((&slug, site.docroot.as_str())),
+                Some(&format!("/sites/{slug}/certificate")),
+            )
+            .await
+        }
+        Ok(other) => {
+            tracing::error!(?other, "unexpected CertificateImport response");
+            internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
+        }
+        Err(DaemonError::Remote(error)) => {
+            // Show the reason next to the fields, with the facts the site still
+            // has; a second read is cheap and only happens on failure.
+            let request = Request::CertificateStatus {
+                slug: slug.as_str().to_string(),
+            };
+            match state::call(&state, &request).await {
+                Ok(IpcResponse::Certificate(report)) => html(
+                    StatusCode::OK,
+                    view::site_certificate(&page, &site, &report, writable, Some(&error.message)),
+                ),
+                _ => html(
+                    StatusCode::OK,
+                    view::site_certificate_failed(&page, &site, &error.message),
+                ),
+            }
+        }
+        Err(error) if error.is_unavailable() => super::daemon_down(&state, &session, &error),
+        Err(error) => internal_error(&anyhow::anyhow!(error.message())),
+    }
+}
+
+/// Store the site as `pending` and open a dns-01 order for it.
+///
+/// The order comes before the vhost: without the pair nginx has nothing to
+/// serve over TLS, so the daemon refuses the apply and this path keeps the row
+/// (the certificate page needs it) and shows the TXT records instead.
+async fn start_dns_order(
+    state: &AppState,
+    session: &state::Session,
+    ip: &str,
+    draft: &SiteDraft,
+    spec: &SiteSpec,
+    domains: &[String],
+    docroot: &str,
+) -> Response {
+    let upstream = match &spec.kind {
+        SiteKind::ReverseProxy { upstream } => Some(upstream.to_string()),
+        SiteKind::Static => None,
+    };
+    let record = new_site(
+        draft,
+        spec,
+        domains,
+        docroot,
+        &upstream,
+        "pending",
+        Some("DNS-Challenge offen"),
+    );
+    if let Err(err) = state.db.save_site(&record, unix_now()).await {
+        return internal_error(&err);
+    }
+
+    let request = Request::AcmeDnsStart {
+        slug: spec.slug.to_string(),
+        domains: domains.to_vec(),
+    };
+    let detail = format!("domains: {}", domains.join(", "));
+
+    match state::call(state, &request).await {
+        Ok(IpcResponse::AcmeDnsChallenge { .. }) => {
+            audit(
+                state,
+                &session.user.username,
+                "certificate_dns_start",
+                spec.slug.as_str(),
+                Some(&detail),
+                ip,
+            )
+            .await;
+            redirect(&format!("/sites/{}/certificate", spec.slug))
+        }
+        Ok(other) => {
+            tracing::error!(?other, "unexpected AcmeDnsStart response");
+            internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
+        }
+        Err(DaemonError::Remote(error)) => {
+            // The row stays `pending`: the certificate page offers the start
+            // button again, and the message says why it did not work.
+            audit(
+                state,
+                &session.user.username,
+                "certificate_dns_start_failed",
+                spec.slug.as_str(),
+                Some(&error.message),
+                ip,
+            )
+            .await;
+            form_error(
+                state,
+                session,
+                Some(&spec.slug),
+                draft,
+                &format!("DNS-Auftrag fehlgeschlagen: {}", error.message),
+            )
+        }
+        Err(error) if error.is_unavailable() => super::daemon_down(state, session, &error),
+        Err(error) => internal_error(&anyhow::anyhow!(error.message())),
+    }
+}
+
+/// Start a dns-01 order for an existing site (the button on the certificate
+/// page, used for wildcards and for their manual renewal).
+pub async fn dns_start(
+    State(state): State<SharedState>,
+    Path(slug): Path<String>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    let (session, ip) = match guard_write(&state, &headers, peer.as_ref(), &form.csrf).await {
+        Ok(guard) => (guard.session, guard.ip),
+        Err(response) => return *response,
+    };
+    let Ok(slug) = Slug::parse(&slug) else {
+        return not_found();
+    };
+    let site = match state.db.site_by_slug(slug.as_str()).await {
+        Ok(Some(site)) => site,
+        Ok(None) => return not_found(),
+        Err(err) => return internal_error(&err),
+    };
+
+    let draft = SiteDraft::from_site(&site);
+    let spec = match draft.to_spec_for(&slug) {
+        Ok(spec) => spec,
+        // The row no longer builds a valid spec (an old version wrote it):
+        // say so instead of starting an order for half a site.
+        Err(message) => {
+            return certificate_page(&state, &session, &slug, Some(&message)).await;
+        }
+    };
+    let domains: Vec<String> = spec
+        .all_domains()
+        .map(|domain| domain.as_str().to_string())
+        .collect();
+
+    let request = Request::AcmeDnsStart {
+        slug: slug.to_string(),
+        domains,
+    };
+    match state::call(&state, &request).await {
+        Ok(IpcResponse::AcmeDnsChallenge { records, .. }) => {
+            audit(
+                &state,
+                &session.user.username,
+                "certificate_dns_start",
+                slug.as_str(),
+                Some(&format!("{} Record(s)", records.len())),
+                &ip,
+            )
+            .await;
+            redirect(&format!("/sites/{slug}/certificate"))
+        }
+        Ok(other) => {
+            tracing::error!(?other, "unexpected AcmeDnsStart response");
+            internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
+        }
+        Err(DaemonError::Remote(error)) => {
+            audit(
+                &state,
+                &session.user.username,
+                "certificate_dns_start_failed",
+                slug.as_str(),
+                Some(&error.message),
+                &ip,
+            )
+            .await;
+            certificate_page(
+                &state,
+                &session,
+                &slug,
+                Some(&format!("DNS-Auftrag fehlgeschlagen: {}", error.message)),
+            )
+            .await
+        }
+        Err(error) if error.is_unavailable() => super::daemon_down(&state, &session, &error),
+        Err(error) => internal_error(&anyhow::anyhow!(error.message())),
+    }
+}
+
+/// Finish the open dns-01 order and render the vhost with the new pair.
+///
+/// Same order as the import path: the daemon validates and installs first, only
+/// then the site is applied (which also flips the row back to `active`). A
+/// failed validation leaves the order open and the records on the page.
+pub async fn dns_finish(
+    State(state): State<SharedState>,
+    Path(slug): Path<String>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    let (session, ip) = match guard_write(&state, &headers, peer.as_ref(), &form.csrf).await {
+        Ok(guard) => (guard.session, guard.ip),
+        Err(response) => return *response,
+    };
+    let Ok(slug) = Slug::parse(&slug) else {
+        return not_found();
+    };
+    let site = match state.db.site_by_slug(slug.as_str()).await {
+        Ok(Some(site)) => site,
+        Ok(None) => return not_found(),
+        Err(err) => return internal_error(&err),
+    };
+
+    let request = Request::AcmeDnsFinish {
+        slug: slug.to_string(),
+    };
+    match state::call(&state, &request).await {
+        Ok(IpcResponse::Certificate(_report)) => {
+            audit(
+                &state,
+                &session.user.username,
+                "certificate_dns_finish",
+                slug.as_str(),
+                Some("DNS-Challenge bestätigt"),
+                &ip,
+            )
+            .await;
+
+            let draft = SiteDraft::from_site(&site);
+            apply_site(
+                &state,
+                &session,
+                &ip,
+                draft,
+                Some((&slug, site.docroot.as_str())),
+                Some(&format!("/sites/{slug}/certificate")),
+            )
+            .await
+        }
+        Ok(other) => {
+            tracing::error!(?other, "unexpected AcmeDnsFinish response");
+            internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
+        }
+        Err(DaemonError::Remote(error)) => {
+            // The order stays open on purpose: usually the zone has not
+            // propagated yet, and pressing the button again is the fix.
+            audit(
+                &state,
+                &session.user.username,
+                "certificate_dns_finish_failed",
+                slug.as_str(),
+                Some(&error.message),
+                &ip,
+            )
+            .await;
+            certificate_page(
+                &state,
+                &session,
+                &slug,
+                Some(&format!(
+                    "Die Zertifizierungsstelle hat den Auftrag nicht bestätigt: {}",
+                    error.message
+                )),
+            )
+            .await
+        }
+        Err(error) if error.is_unavailable() => super::daemon_down(&state, &session, &error),
+        Err(error) => internal_error(&anyhow::anyhow!(error.message())),
+    }
+}
+
+/// The certificate page, rendered from a fresh report.
+///
+/// Used after a failed start/finish: the operator stays on the page with the
+/// records and the reason, instead of being sent to a form that would lose it.
+async fn certificate_page(
+    state: &AppState,
+    session: &state::Session,
+    slug: &Slug,
+    message: Option<&str>,
+) -> Response {
+    let site = match state.db.site_by_slug(slug.as_str()).await {
+        Ok(Some(site)) => site,
+        Ok(None) => return not_found(),
+        Err(err) => return internal_error(&err),
+    };
+
+    let csrf = session.csrf(state);
+    let page = page_for(state, session, &csrf, "Zertifikat", Nav::Sites);
+    let writable = session.can_write();
+    let request = Request::CertificateStatus {
+        slug: slug.as_str().to_string(),
+    };
+
+    match state::call(state, &request).await {
+        Ok(IpcResponse::Certificate(report)) => html(
+            StatusCode::OK,
+            view::site_certificate(&page, &site, &report, writable, message),
+        ),
+        Ok(other) => {
+            tracing::error!(?other, "unexpected CertificateStatus response");
+            internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
+        }
+        Err(DaemonError::Remote(error)) => html(
+            StatusCode::OK,
+            view::site_certificate_failed(&page, &site, &error.message),
+        ),
+        Err(error) if error.is_unavailable() => super::daemon_down(state, session, &error),
         Err(error) => internal_error(&anyhow::anyhow!(error.message())),
     }
 }
@@ -938,6 +1379,7 @@ pub async fn update(
         &ip,
         form.into(),
         Some((&slug, site.docroot.as_str())),
+        None,
     )
     .await
 }

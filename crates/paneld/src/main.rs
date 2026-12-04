@@ -10,15 +10,15 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use panel_core::{SiteSpec, Slug, TlsState};
+use panel_core::{Domain, SiteSpec, Slug, TlsState};
 use panel_ipc::{
-    DiagnoseReport, NotifyReport, NotifyTopicReport, OwnershipReport, PathCheck, Request, Response,
-    RpcError, SecurityCheck, Server, SiteAppliedReport, SystemStatsReport,
+    DiagnoseReport, DnsTxtRecord, NotifyReport, NotifyTopicReport, OwnershipReport, PathCheck,
+    Request, Response, RpcError, SecurityCheck, Server, SiteAppliedReport, SystemStatsReport,
 };
 use panel_system::{
     acme, AcmeIssuer, CertIssuer, Config, Deployer, Layout, NginxInstaller, Notice, Notifier,
-    NotifyLevel, OpenSslCertIssuer, PhpInstaller, ProfileKind, ReleaseManager, SystemError,
-    Updater, WordPress,
+    NotifyLevel, OpenSslCertIssuer, PhpInstaller, ProfileKind, ReleaseManager, Renewal,
+    SystemError, Updater, WordPress,
 };
 
 mod alerts;
@@ -38,7 +38,9 @@ mod hostlogs;
 mod integrity;
 mod logs;
 mod monitor;
+mod net;
 mod php;
+mod postgres;
 mod project;
 mod protect;
 mod registry;
@@ -97,8 +99,11 @@ struct DaemonState {
     /// (`SiteFileUploadBegin` .. `SiteFileUploadCommit`).
     file_uploads: fileupload::FileUploads,
     certs: OpenSslCertIssuer,
-    /// `None` until `acme_email` is configured in `panel.toml`.
-    acme: Option<AcmeIssuer>,
+    /// `None` while no ACME contact address is configured.
+    ///
+    /// Behind a lock because `/settings` may write one at runtime: after the
+    /// write the daemon swaps the issuer instead of asking for a restart.
+    acme: std::sync::RwLock<Option<Arc<AcmeIssuer>>>,
     /// Serialises certificate orders: a UI apply and the background renewal
     /// must never run an order for the same site at the same time.
     acme_lock: std::sync::Mutex<()>,
@@ -109,6 +114,11 @@ struct DaemonState {
     cpu_sample: std::sync::Mutex<Option<panel_system::CpuSample>>,
     /// Host firewall; `ufw` is only ever called through this.
     pub(crate) firewall: Box<dyn panel_system::firewall::Runner>,
+    /// `/etc/ufw/before.rules`: the managed block for ICMP and forwarding.
+    /// `ufw` has no command for either, so the daemon edits the file and
+    /// reloads — see `panel_system::ufwfiles`.
+    pub(crate) ufw_files: Box<dyn panel_system::ufwfiles::Host>,
+    pub(crate) ufw_paths: panel_system::ufwfiles::Paths,
     /// `fail2ban-client`; the only place a jail is read, banned or toggled.
     pub(crate) jails: Box<dyn panel_system::fail2ban::Runner>,
     /// `systemctl`; the only place a unit is started, stopped or reloaded.
@@ -137,6 +147,9 @@ struct DaemonState {
     pub(crate) site_owner: Option<panel_system::Owner>,
     /// MariaDB client; the only place SQL is executed.
     pub(crate) database: Box<dyn panel_system::database::Runner>,
+    /// PostgreSQL client (`psql` via `runuser`); read-only for now — MariaDB
+    /// stays the engine the panel manages.
+    pub(crate) postgres: Box<dyn panel_system::pgsql::Runner>,
     /// The minute-by-minute host history (`<root>/metrics.log`).
     pub(crate) metrics: panel_system::MetricsHistory,
     /// Core count of the host, learned by the sampler; the load alarm is per
@@ -255,13 +268,17 @@ fn main() -> Result<()> {
         remote: panel_system::Remote::new(&config),
         docker: panel_system::Docker::new(&config),
         certs: OpenSslCertIssuer::new(),
-        acme: config.acme().map(AcmeIssuer::new),
+        acme: std::sync::RwLock::new(config.acme().map(|acme| Arc::new(AcmeIssuer::new(acme)))),
         acme_lock: std::sync::Mutex::new(()),
         renewal: std::sync::Mutex::new(backoff::RenewalBackoff::default()),
         cpu_sample: std::sync::Mutex::new(None),
         firewall: Box::new(panel_system::firewall::CommandRunner::new(
             config.firewall_bin.clone(),
         )),
+        ufw_files: Box::new(panel_system::ufwfiles::CommandHost::new(
+            config.firewall_bin.clone(),
+        )),
+        ufw_paths: panel_system::ufwfiles::Paths::default(),
         jails: Box::new(panel_system::fail2ban::CommandRunner::new(
             config.fail2ban_bin.clone(),
         )),
@@ -281,6 +298,7 @@ fn main() -> Result<()> {
             )
             .with_dump_bin(config.database_dump_bin.clone()),
         ),
+        postgres: Box::new(panel_system::pgsql::CommandRunner::new("psql")),
         metrics: panel_system::MetricsHistory::new(&layout.root),
         metrics_cores: std::sync::Mutex::new(None),
         security_cache: std::sync::Mutex::new(None),
@@ -460,8 +478,25 @@ fn handle(state: &DaemonState, request: Request) -> Response {
         Request::SiteLogs { slug, which, lines } => {
             logs::site_logs(&state.layout, &slug, which, lines)
         }
-        Request::CertificateStatus { slug } => certificates::status(&state.layout, &slug),
-        Request::CertificateList => certificates::list(&state.layout),
+        Request::CertificateStatus { slug } => {
+            certificates::status(&state.layout, acme_now(state).as_deref(), &slug)
+        }
+        Request::CertificateList => certificates::list(&state.layout, acme_now(state).as_deref()),
+        Request::CertificateImport {
+            slug,
+            fullchain,
+            privkey,
+        } => certificates::import(
+            &state.layout,
+            acme_now(state).as_deref(),
+            state.certs.bin(),
+            &slug,
+            &fullchain,
+            &privkey,
+        ),
+        Request::AcmeAccountUpdate => acme_account_update(state),
+        Request::AcmeDnsStart { slug, domains } => acme_dns_start(state, &slug, &domains),
+        Request::AcmeDnsFinish { slug } => acme_dns_finish(state, &slug),
         Request::BackupList => backups::list(),
         Request::BackupRun => backups::run(),
         Request::BackupRemove { file } => backups::remove(&file),
@@ -510,7 +545,12 @@ fn handle(state: &DaemonState, request: Request) -> Response {
         Request::SystemCronSave { job } => cron::system_save(&state.layout, &job),
         Request::SystemCronRemove { name } => cron::system_remove(&state.layout, &name),
         Request::CronRuns { slug, limit } => cron::runs(&state.layout, &slug, limit),
-        Request::FirewallStatus => firewall::status(state.firewall.as_ref(), state.config.ssh_port),
+        Request::FirewallStatus => firewall::status(
+            state.firewall.as_ref(),
+            state.ufw_files.as_ref(),
+            &state.ufw_paths,
+            state.config.ssh_port,
+        ),
         Request::FirewallAdd {
             action,
             port,
@@ -518,6 +558,8 @@ fn handle(state: &DaemonState, request: Request) -> Response {
             from,
         } => firewall::add(
             state.firewall.as_ref(),
+            state.ufw_files.as_ref(),
+            &state.ufw_paths,
             state.config.ssh_port,
             &action,
             port,
@@ -531,16 +573,74 @@ fn handle(state: &DaemonState, request: Request) -> Response {
             from,
         } => firewall::remove(
             state.firewall.as_ref(),
+            state.ufw_files.as_ref(),
+            &state.ufw_paths,
             state.config.ssh_port,
             &action,
             port,
             &proto,
             from.as_deref(),
         ),
-        Request::FirewallToggle { enabled } => {
-            firewall::toggle(state.firewall.as_ref(), state.config.ssh_port, enabled)
-        }
+        Request::FirewallToggle { enabled } => firewall::toggle(
+            state.firewall.as_ref(),
+            state.ufw_files.as_ref(),
+            &state.ufw_paths,
+            state.config.ssh_port,
+            enabled,
+        ),
+        Request::FirewallIcmp { echo_request } => firewall::icmp(
+            state.firewall.as_ref(),
+            state.ufw_files.as_ref(),
+            &state.ufw_paths,
+            state.config.ssh_port,
+            echo_request,
+        ),
+        Request::FirewallForwardAdd {
+            proto,
+            port,
+            to,
+            to_port,
+            masquerade,
+            iface,
+        } => firewall::forward_add(
+            state.firewall.as_ref(),
+            state.ufw_files.as_ref(),
+            &state.ufw_paths,
+            state.config.ssh_port,
+            &proto,
+            port,
+            &to,
+            to_port,
+            masquerade,
+            iface.as_deref(),
+        ),
+        Request::FirewallForwardRemove {
+            proto,
+            port,
+            to_port,
+        } => firewall::forward_remove(
+            state.firewall.as_ref(),
+            state.ufw_files.as_ref(),
+            &state.ufw_paths,
+            state.config.ssh_port,
+            &proto,
+            port,
+            to_port,
+        ),
         Request::JailStatus => fail2ban::status(state.jails.as_ref(), &state.config.fail2ban_etc),
+        Request::PostgresStatus => postgres::status(state.postgres.as_ref()),
+        Request::PostgresCreate { name } => postgres::create(state.postgres.as_ref(), &name),
+        Request::PostgresRotate { database, role } => {
+            postgres::rotate(state.postgres.as_ref(), &database, &role)
+        }
+        Request::PostgresDrop { database, role } => {
+            postgres::drop_database(state.postgres.as_ref(), &database, &role)
+        }
+        Request::PostgresTables { database } => {
+            postgres::tables(state.postgres.as_ref(), &database)
+        }
+        Request::PostgresActivity => postgres::activity(state.postgres.as_ref()),
+        Request::PostgresDump { database } => postgres::dump(state.postgres.as_ref(), &database),
         Request::JailBan { jail, ip } => {
             fail2ban::ban(state.jails.as_ref(), &state.config.fail2ban_etc, &jail, &ip)
         }
@@ -688,6 +788,18 @@ fn handle(state: &DaemonState, request: Request) -> Response {
             version,
             settings,
         } => php::save(&state.php, &state.layout, &slug, &version, settings),
+        Request::PhpExtensions => {
+            php::extensions(&state.php, &panel_system::phpext::CommandHost::new())
+        }
+        Request::PhpExtensionInstall { version, module } => php::install_extension(
+            &state.php,
+            &panel_system::phpext::CommandHost::new(),
+            &version,
+            &module,
+        ),
+        Request::NetDiagnose { kind, target } => {
+            net::probe(&panel_system::netdiag::CommandHost::new(), &kind, &target)
+        }
         // A fresh `Protector` per request: it borrows nothing but the config,
         // and the two files it owns are the shared state.
         Request::ProtectStatus { slug } => protect::status(&protector(state), &slug),
@@ -881,7 +993,190 @@ fn notify_status(state: &DaemonState) -> NotifyReport {
 /// this side writes, atomically and without accepting a document the panel
 /// could not load.
 fn config_write(state: &DaemonState, body: &str) -> panel_system::Result<u64> {
-    write_config_at(state.config_path.as_deref(), body)
+    let bytes = write_config_at(state.config_path.as_deref(), body)?;
+    // `/settings` writes `acme_email`/`acme_directory`; the issuer holds them,
+    // so it is rebuilt here instead of at the next start.
+    reload_acme(state);
+    Ok(bytes)
+}
+
+/// The ACME issuer as configured right now, `None` while `acme_email` is unset.
+///
+/// Clone out of the lock instead of holding the guard: an order runs for
+/// minutes, and `/settings` must still be able to swap the issuer meanwhile.
+fn acme_now(state: &DaemonState) -> Option<Arc<AcmeIssuer>> {
+    state
+        .acme
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Answer for [`Request::AcmeAccountUpdate`]: one `POST` to the CA.
+///
+/// Deliberately not part of `config_write`: a save has to work while the CA is
+/// unreachable or rate-limited, and the request must not be repeated by every
+/// save that keeps the same address.
+fn acme_account_update(state: &DaemonState) -> Response {
+    let Some(issuer) = acme_now(state) else {
+        return Response::Error(RpcError::new(
+            "acme_not_configured",
+            "ACME ist nicht konfiguriert: `acme_email` fehlt in panel.toml.",
+        ));
+    };
+
+    match issuer.update_account(&state.layout.ssl) {
+        Ok(Some(updated)) => Response::AcmeAccountUpdated {
+            registered: true,
+            contacts: updated.contacts,
+            directory: updated
+                .directory
+                .unwrap_or_else(|| issuer.directory().to_string()),
+        },
+        // No account yet: the next order registers one with the current address.
+        Ok(None) => Response::AcmeAccountUpdated {
+            registered: false,
+            contacts: Vec::new(),
+            directory: issuer.directory().to_string(),
+        },
+        Err(err) => Response::Error(RpcError::new("acme_account", err.to_string())),
+    }
+}
+
+/// Answer for [`Request::AcmeDnsStart`]: create the order, hand out the records.
+///
+/// The domain list arrives as strings and is parsed here — the daemon builds an
+/// order from it, so it does not trust the caller's validation.
+fn acme_dns_start(state: &DaemonState, raw_slug: &str, raw_domains: &[String]) -> Response {
+    let slug = match Slug::parse(raw_slug) {
+        Ok(slug) => slug,
+        Err(err) => return Response::Error(RpcError::from_validation(&err)),
+    };
+
+    let mut domains = Vec::with_capacity(raw_domains.len());
+    for raw in raw_domains {
+        match Domain::parse(raw) {
+            Ok(domain) => domains.push(domain),
+            Err(err) => return Response::Error(RpcError::from_validation(&err)),
+        }
+    }
+    if domains.is_empty() {
+        return Response::Error(RpcError::new(
+            "validation",
+            "Ohne Domain gibt es nichts zu bestätigen.",
+        ));
+    }
+
+    let Some(acme) = acme_now(state) else {
+        return Response::Error(RpcError::new(
+            "acme_not_configured",
+            "ACME ist nicht konfiguriert: `acme_email` fehlt in panel.toml.",
+        ));
+    };
+
+    // One order at a time: two parallel orders for the same site would show two
+    // different sets of TXT records and only one of them could be finished.
+    let _guard = state
+        .acme_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    match acme.start_dns_order(&domains, &state.layout.cert_dir(&slug)) {
+        Ok(records) => {
+            tracing::info!(
+                slug = %slug,
+                records = records.len(),
+                "dns-01 order started, waiting for the TXT records"
+            );
+            Response::AcmeDnsChallenge {
+                slug: slug.to_string(),
+                records: records
+                    .into_iter()
+                    .map(|record| DnsTxtRecord {
+                        name: record.name,
+                        value: record.value,
+                    })
+                    .collect(),
+            }
+        }
+        Err(err) => Response::Error(RpcError::new("acme", err.to_string())),
+    }
+}
+
+/// Answer for [`Request::AcmeDnsFinish`]: validate the published records and
+/// install the pair.
+///
+/// The vhost is *not* rendered here: `panel-web` re-applies the site right
+/// after this call, which also updates the row and keeps the apply path the
+/// single place that writes `nginx/sites/`.
+fn acme_dns_finish(state: &DaemonState, raw_slug: &str) -> Response {
+    let slug = match Slug::parse(raw_slug) {
+        Ok(slug) => slug,
+        Err(err) => return Response::Error(RpcError::from_validation(&err)),
+    };
+
+    let Some(acme) = acme_now(state) else {
+        return Response::Error(RpcError::new(
+            "acme_not_configured",
+            "ACME ist nicht konfiguriert: `acme_email` fehlt in panel.toml.",
+        ));
+    };
+
+    let _guard = state
+        .acme_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let cert_dir = state.layout.cert_dir(&slug);
+    match acme.finish_dns_order(&cert_dir) {
+        Ok(paths) => {
+            tracing::info!(
+                slug = %slug,
+                fullchain = %paths.fullchain.display(),
+                "dns-01 order finished"
+            );
+            certificates::status(&state.layout, Some(&acme), slug.as_str())
+        }
+        Err(err) => Response::Error(RpcError::new("acme", err.to_string())),
+    }
+}
+
+/// The issuer a configuration file describes; `None` keeps ACME off.
+///
+/// Split from [`reload_acme`] so the parsing half is testable without a whole
+/// daemon.
+fn acme_issuer(path: Option<&std::path::Path>) -> panel_system::Result<Option<Arc<AcmeIssuer>>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let config = Config::load(path)?;
+    Ok(config.acme().map(|acme| Arc::new(AcmeIssuer::new(acme))))
+}
+
+/// Rebuild the ACME issuer from `panel.toml` after the file was written.
+///
+/// A file that no longer loads is a warning, not a failed save: the write has
+/// already happened, `panel-web` validated every value it rendered, and the
+/// running daemon keeps the issuer it started with. `/settings` reports the
+/// save as successful because it *is* — only the swap did not happen.
+fn reload_acme(state: &DaemonState) {
+    let path = state.config_path.as_deref();
+    match acme_issuer(path) {
+        Ok(issuer) => {
+            let enabled = issuer.is_some();
+            *state
+                .acme
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = issuer;
+            if let Some(path) = path {
+                tracing::info!(path = %path.display(), enabled, "reloaded the ACME settings");
+            }
+        }
+        Err(err) => tracing::warn!(
+            error = %err,
+            "wrote the configuration but could not rebuild the ACME issuer"
+        ),
+    }
 }
 
 /// The half of [`config_write`] that does not need a whole daemon.
@@ -1089,16 +1384,28 @@ fn apply_site(state: &DaemonState, spec: SiteSpec) -> Response {
 
     match spec.tls {
         TlsState::Plain => {}
+        // An imported pair is already on disk: the operator uploaded it and
+        // `import_pair` verified it. Applying the site must not overwrite it —
+        // paneld never renews what it did not issue.
+        TlsState::Imported => {}
         TlsState::SelfSigned => {
             if let Err(err) = state.certs.issue_self_signed(&domains, &cert_dir) {
                 return Response::Error(RpcError::new("certificate", err.to_string()));
             }
         }
         TlsState::Acme => {
-            let Some(acme) = state.acme.as_ref() else {
+            // Clone the `Arc` out of the lock: the guard must not live across
+            // the `await`/blocking order below, and a swapped issuer must not
+            // be pulled out from under a running order.
+            let acme = state
+                .acme
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let Some(acme) = acme else {
                 return Response::Error(RpcError::new(
                     "acme_not_configured",
-                    "Let's Encrypt is disabled: set `acme_email` in panel.toml and restart paneld",
+                    "Let's Encrypt is disabled: set `acme_email` in panel.toml or on /settings",
                 ));
             };
             let _guard = state
@@ -1107,6 +1414,19 @@ fn apply_site(state: &DaemonState, spec: SiteSpec) -> Response {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
 
             if acme.needs_issue(&cert_dir, &domains) {
+                // A wildcard has no host to fetch `/.well-known/…` from, so
+                // http-01 cannot validate it. The browser starts a dns-01 order
+                // and finishes it on the certificate page; this path is an API
+                // caller (or an old form) that skipped that step.
+                if AcmeIssuer::dns_required(&domains) {
+                    return Response::Error(RpcError::new(
+                        "acme_dns01",
+                        "Wildcard-Domains werden über DNS bestätigt: im Panel unter \
+                         „Zertifikat“ die TXT-Records veröffentlichen und die Ausstellung \
+                         abschließen.",
+                    ));
+                }
+
                 let previous = std::fs::read_to_string(state.layout.site_config(&spec.slug)).ok();
 
                 // The CA validates over plain HTTP. Expose nothing but the
@@ -1170,10 +1490,8 @@ const RENEWAL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 *
 /// plenty. The first pass runs right after startup, which also recovers from a
 /// missed renewal during downtime.
 fn spawn_renewal(state: Arc<DaemonState>) {
-    if state.acme.is_none() {
-        return;
-    }
-
+    // Started even while ACME is off: `/settings` may set a contact address at
+    // runtime, and `renew_expiring` does nothing without an issuer.
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(RENEWAL_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1193,8 +1511,13 @@ fn spawn_renewal(state: Arc<DaemonState>) {
 
 /// One renewal pass over `<ssl>/*/acme.json`; returns the number of renewed
 /// certificates.
+///
+/// A dns-01 pair is reported instead of renewed: the panel has no DNS
+/// credentials, so only an operator can publish the TXT record. The notice is
+/// recorded under the same topic every pass, so a notification is sent once per
+/// condition, not every six hours.
 fn renew_expiring(state: &DaemonState) -> usize {
-    let Some(acme) = state.acme.as_ref() else {
+    let Some(acme) = acme_now(state) else {
         return 0;
     };
 
@@ -1205,7 +1528,31 @@ fn renew_expiring(state: &DaemonState) -> usize {
 
     let mut renewed = 0;
     let now = std::time::Instant::now();
-    for (slug, domains) in acme.pending_renewals(&state.layout.ssl) {
+    for Renewal {
+        slug,
+        domains,
+        needs_human,
+    } in acme.pending_renewals(&state.layout.ssl)
+    {
+        if needs_human {
+            alerts::record_event(
+                state,
+                Notice::new(
+                    NotifyLevel::Warning,
+                    format!("acme-manual:{slug}"),
+                    format!(
+                        "Das Zertifikat für `{slug}` wurde über DNS bestätigt und läuft bald ab. \
+                         Bitte im Panel unter „Zertifikat“ neu ausstellen (TXT-Records setzen)."
+                    ),
+                ),
+            );
+            tracing::warn!(
+                slug = %slug,
+                "dns-01 certificate needs a manual renewal"
+            );
+            continue;
+        }
+
         {
             let gate = state
                 .renewal
@@ -1351,7 +1698,12 @@ fn diagnose(state: &DaemonState) -> DiagnoseReport {
         .collect();
 
     let nginx_version = state.installer.nginx_version();
-    let acme = state.acme.as_ref().map(|acme| acme.directory().to_string());
+    let acme = state
+        .acme
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(|acme| acme.directory().to_string());
     let mut warnings = Vec::new();
 
     if nginx_version.contains("not available") {
@@ -1542,5 +1894,44 @@ mod tests {
         let bytes = write_config_at(Some(&path), body).unwrap();
         assert_eq!(bytes, body.len() as u64);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+    }
+
+    /// `/settings` writes the ACME contact address; the daemon rebuilds its
+    /// issuer from the file it just wrote. No path means "keep ACME off", and
+    /// an address is enough to switch it on.
+    #[test]
+    fn the_acme_issuer_follows_the_written_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("panel.toml");
+        std::fs::write(&path, "profile = \"production\"\n").unwrap();
+
+        assert!(acme_issuer(None).unwrap().is_none());
+        assert!(acme_issuer(Some(&path)).unwrap().is_none());
+
+        std::fs::write(
+            &path,
+            "profile = \"production\"\nacme_email = \"ops@example.com\"\n\
+             acme_directory = \"https://acme-staging-v02.api.letsencrypt.org/directory\"\n",
+        )
+        .unwrap();
+
+        let issuer = acme_issuer(Some(&path))
+            .unwrap()
+            .expect("a contact address enables ACME");
+        assert_eq!(issuer.directory(), panel_system::acme::LETS_ENCRYPT_STAGING);
+        assert_eq!(
+            issuer.config().email.as_deref(),
+            Some("ops@example.com"),
+            "the address the form stored is the one the CA sees"
+        );
+
+        // A file that no longer loads must not panic; the helper reports it and
+        // the running daemon keeps what it has.
+        std::fs::write(
+            &path,
+            "profile = \"production\"\nacme_email = \"kein-at\"\n",
+        )
+        .unwrap();
+        assert!(acme_issuer(Some(&path)).is_err());
     }
 }

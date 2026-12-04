@@ -308,6 +308,28 @@ nicht einbindet. Eine fremde Datei in `nginx.conf` wird nie angefasst.
   `mysql`-Client führt `\!` als Shell-Befehl aus, und `paneld` ist root),
   begrenzt auf 200 Zeilen, 128 KiB und zehn Sekunden und schreibt die gekürzte
   Abfrage ins Audit-Log. Wer schreiben will, schreibt in die Anwendung.
+* Die **PostgreSQL-Flächen** (`/databases/postgres*`) sind für `admin`,
+  `operator` (und API-Tokens mit Schreib-Scope) offen — die Liste zeigt
+  Passwörter, die das Panel erzeugt hat, und wer eine Datenbank anlegen darf,
+  darf auch eine löschen. `viewer` bekommt 403. Die Namensgrenze
+  steht in `pgsql::pair`: `site_<stamm>` gehört zu `s_<stamm>`, und die Rolle
+  kommt aus der Zeile in `pg_databases`, nie aus dem Formular — ein manipulierter
+  Request trifft damit keine fremde Datenbank. Basis ist `postgres` mit
+  Peer-Auth über `runuser -u postgres -- psql`, SQL geht über stdin (nie `-c`,
+  sonst stünde das Passwort in `ps`), jeder Schreibvorgang und der Dump stehen
+  als `postgres_create|rotate|drop|dump` im Audit-Log. Die Aktivitätsseite ist
+  **lesend**: `pg_terminate_backend` auf der falschen PID beendet die Sitzung
+  eines Menschen, deshalb gibt es dort keinen Knopf.
+* Die **Einstellungen** (`/settings`) sind `admin` vorbehalten: die Seite
+  entscheidet, wer die UI überhaupt erreicht (`listen`, Adressfilter), und sie
+  schreibt `acme_email`/`acme_directory` in `panel.toml`. Gerendert wird in
+  `panel-web`, geschrieben von `paneld` atomar. Die UI hat unter
+  `/etc/kodimans` nur Leserechte (Gruppe `kodimans`, `0640`) — genau dieses
+  Lesen zeigt dem Administrator, was gerade gilt; schreiben kann sie nicht.
+  Jeder Save steht als `settings_save` im Audit-Log (Adresse, Sitzungsdauer,
+  Filter; keine Passwörter). Der EAB-HMAC
+  (`acme_eab_hmac`) ist bewusst **nicht** Teil des Formulars: er ist ein
+  Geheimnis und bleibt eine Datei-Sache des Betreibers.
 * Die Log-Ansicht (`/sites/{slug}/logs`) ist bewusst **lesend für jede Rolle**
   offen, `viewer` eingeschlossen: die Site-Liste zeigt Docroot, Domains und
   Upstream ohnehin, und ein Betreiber, der einen Fehler sucht, soll nicht erst

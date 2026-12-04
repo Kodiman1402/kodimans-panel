@@ -1305,7 +1305,11 @@ fn non_empty_path(value: PathBuf) -> Option<PathBuf> {
 /// A single address without whitespace or control characters. Not RFC 5322 —
 /// just enough to catch `admin`, `admin@` and a header injection through a
 /// newline.
-fn valid_mail_address(value: &str) -> bool {
+///
+/// `pub(crate)` because `/settings` writes `acme_email` through
+/// [`crate::settings::Settings`] and must reject the same values the loader
+/// would refuse on the next start.
+pub(crate) fn valid_mail_address(value: &str) -> bool {
     value.contains('@')
         && !value.starts_with('@')
         && !value.ends_with('@')

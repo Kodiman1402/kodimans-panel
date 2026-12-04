@@ -60,7 +60,7 @@ Innerhalb des Crates:
 | `state.rs` | `AppState`, `Session` (inkl. `can_write`/`is_admin`), `client_ip` (Proxy-Adresse nur bei `trust_proxy` und Loopback-Peer, sonst der Peer), ein einziger IPC-Aufrufpfad (`call`/`diagnose`) mit `DaemonError` |
 | `http.rs` | Antwort-Helfer: Security-Header, Cookies, CSRF-Prüfung, Fehlerseiten, Anhang-Downloads (`/audit.csv`) |
 | `csv.rs` | RFC-4180-Ausgabe des Audit-Logs: Quoting, CRLF, Formel-Schutz (`'` vor `=`, `+`, `-`, `@`) |
-| `siteform.rs` | Formular → `SiteSpec` inkl. deutscher Feldmeldungen; `tls` kennt `plain`, `self_signed` und `acme` |
+| `siteform.rs` | Formular → `SiteSpec` inkl. deutscher Feldmeldungen; `tls` kennt `plain`, `self_signed`, `acme` und `imported` |
 | `db.rs` | SQLite-Zugriffe (Users, Sessions, Settings, Audit, Sites + Domains, Deploys, Rollen-/Sitzungsverwaltung) |
 | `view.rs` | HTML-Rendering, `esc()` für alle Fremdstrings, UTC-Zeitstempel ohne Datums-Crate |
 | `auth.rs` | Argon2id, Token, CSRF-Ableitung, Login-Throttle (Schlüssel pro Konto+Client und pro Client) |
@@ -305,7 +305,11 @@ Live-Aktualisierung bricht), `assets_cache` (`expires 7d` +
 `Cache-Control: immutable` für Fingerprint-Assets; aus, weil ein Deploy, das
 `app.css` an Ort und Stelle überschreibt, sonst die alte Datei aus dem
 Browser-Cache zeigt), `max_body_mb` (`client_max_body_size`, 1–4096),
-`timeout_secs` (`proxy_read_timeout`/`proxy_send_timeout`, 5–3600) und
+`timeout_secs` (`proxy_read_timeout`/`proxy_send_timeout`, 5–3600),
+`bandwidth_kbps` (`limit_rate`, 1–1 000 000 KiB/s **je Verbindung** — eine
+Drossel, keine Bremse: `RateLimit` zählt Anfragen, `limit_rate` begrenzt die
+Übertragung genau einer Verbindung, deshalb steht es neben der Upload-Grenze
+und braucht keine Zone im `http`-Block) und
 `rate_limit` (`RateLimit{rps,burst,conns}`). Eine NULL-Spalte oder kaputtes JSON
 fällt auf die Vorgaben zurück: eine Site muss auch nach einer misslungenen
 Migration bearbeitbar bleiben.
@@ -1143,9 +1147,107 @@ Quelle und „TCP+UDP“ Pflicht — `ufw deny` ohne beides sperrt den ganzen Ho
 `ufw allow` ohne beides öffnet ihn; beides ist kein Knopf, den eine Seite
 anbieten sollte. Port 0 bleibt ein Fehler. `ufw status` druckt solche Regeln mit
 `Anywhere` im Ziel; der Parser erkennt das, die Tabelle schreibt „alle Ports“,
-und `ufw delete deny from …` baut dieselbe Zeile wieder ab. ICMP und DNAT bleiben
-zurückgestellt (Punkt 52): das eine nimmt jedem `ping`-Debug den Boden weg, das
-andere ist eine zweite Regeltabelle, die `ufw status` nicht zeigt.
+und `ufw delete deny from …` baut dieselbe Zeile wieder ab.
+
+**Ping und Port-Weiterleitung (Punkt 52).** Beides kann `ufw` nicht: `ufw deny
+icmp` schreibt in `ufw-user-input`, und diese Kette läuft **nach**
+`ufw-before-input`, wo `ufw`'s eigenes ACCEPT für `echo-request` steht — das
+Paket verlässt die Kette vorher, die Regel greift nie. DNAT kennt `ufw` gar
+nicht. `panel_system::ufwfiles` pflegt deshalb zwei **verwaltete Blöcke** in
+`/etc/ufw/before.rules`, zwischen eigenen Markern:
+
+* Der Filter-Teil (ICMP-Politik, `FORWARD`-Erlaubnisse) wird **vor** dem
+  Kommentar `# ok icmp codes for INPUT` eingefügt — also vor dem ACCEPT, das er
+  überstimmen soll. Fehlt diese Marke, bricht `splice` ab; eine Regel an der
+  falschen Stelle wäre schlimmer als keine.
+* Der NAT-Teil (`PREROUTING`-DNAT, optional `POSTROUTING`-MASQUERADE) landet in
+  einem `*nat`-Abschnitt. Existiert schon einer (Docker, Handarbeit), werden die
+  Zeilen **dort** eingefügt; ein zweiter Abschnitt würde die Ketten neu
+  deklarieren und fremde Regeln wegwerfen.
+
+Ein leerer Zustand (`Ping erlaubt`, keine Weiterleitung) entfernt beide Blöcke
+restlos — die Datei ist dann wieder `ufw`'s Original, was ein Test Zeile für
+Zeile prüft. `splice` ist idempotent, `apply` sichert die alte Datei nach
+`before.rules.kodimans.bak`, schreibt, ruft `ufw reload` und stellt bei einem
+Fehler die alte Datei samt Reload wieder her. `ufw reload` ist der einzige Weg,
+der die Datei wirklich benutzt; `ufw allow` würde sie ignorieren.
+
+Bei gesperrtem Ping bleiben `destination-unreachable`, `time-exceeded`,
+`parameter-problem` und `echo-reply` erlaubt (der Block wiederholt sie
+ausdrücklich) — ohne sie bricht die Pfad-MTU-Erkennung. Weiterleitungen sind
+nur `tcp`/`udp`, das Ziel ist eine IPv4-Adresse; Loopback, `0.0.0.0`,
+Broadcast, Multicast und Link-Local werden abgelehnt. Letzteres ist kein
+Purismus: `169.254.169.254` ist auf jedem Cloud-Server die
+Metadaten-Schnittstelle mit Instanz-Rolle und Tokens, und „Port nach innen
+weiterleiten“ ist genau der Weg, auf dem sie ins Internet gerät. Für die
+Weiterleitung setzt das Panel `net/ipv4/ip_forward=1` in
+`/etc/ufw/sysctl.conf` und nimmt es nie zurück (VPN und Docker brauchen es
+ebenso; ohne DNAT-Regel leitet es nichts weiter, `DEFAULT_FORWARD_POLICY` bleibt
+`DROP`).
+
+## PostgreSQL (zweite Engine, panel-eigen)
+
+`panel_system::pgsql` liest den lokalen PostgreSQL-Cluster **und** legt eigene
+Datenbanken an. Die Karte auf `/databases` zeigt Version, Datenbanken,
+Eigentümer und Größe des ganzen Clusters — auch, was nicht dem Panel gehört.
+Verwaltet wird auf `/databases/postgres`: anlegen (Datenbank, Rolle, `GRANT` in
+einem Skript), Passwort wechseln, löschen, Tabellen mit Größen, die Verbindungen
+des Clusters und `pg_dump` als Download.
+
+**Panel-eigen heißt: nicht Site-Ressource.** `site_databases` hängt an einem
+Slug, `pg_databases` (Migration 0012) nicht. Eine PostgreSQL-Datenbank gehört
+dem Panel, wenn es sie angelegt hat; die Zeile merkt sich Name (`site_<stamm>`),
+Rolle (`s_<stamm>`) und das erzeugte Passwort, damit der Operator es wieder
+nachlesen kann. Gelöscht wird die Zeile erst, wenn der Daemon den Drop bestätigt
+hat — ein fehlgeschlagener Drop versteckt die Datenbank nicht. Eine
+Engine-Wahl in `SiteSpec` gibt es bewusst nicht (siehe Roadmap, Welle 13).
+
+Die Namensgrenze steht an **einer** Stelle: `pgsql::pair(database, rolle)`
+prüft beide Namen zusammen, `site_<stamm>` gehört zu `s_<stamm>`, sonst nichts.
+`tables` und `dump` tragen nur den Datenbanknamen und leiten die Rolle daraus ab,
+prüfen das Paar aber genauso. Ein manipulierter Request trifft damit höchstens
+die eigene Datenbank — und nur, wenn eine Zeile existiert.
+
+Vier Dinge unterscheiden den Zugriff von dem auf MariaDB:
+
+* **Peer-Authentifizierung.** `psql` verbindet sich über den Unix-Socket, und
+  Peer-Auth prüft den **Systembenutzer**: als `root` bekäme das Panel „Peer
+  authentication failed“, egal welches Passwort es mitgäbe. Jeder Aufruf läuft
+  deshalb über `runuser -u postgres -- psql …` — ohne Shell und ohne Passwort,
+  anders als `su`, das hier hängen würde.
+* **Namen sind 63 Byte.** PostgreSQL **schneidet** längere Bezeichner ab, statt
+  sie abzulehnen; ein `CREATE DATABASE` mit 70 Zeichen legt also eine andere
+  Datenbank an, als das Formular anzeigt. `PgId` prüft die Länge, den Zeichensatz
+  (`[a-z0-9_]`, Anfang ein Buchstabe) und eine Sperrliste (`postgres`,
+  `template0/1`, `public`) — und quotet trotzdem jedes Vorkommen, weil ein
+  gültiger Name ein Schlüsselwort sein kann (`user`, `order`). Überlange Eingaben
+  werden abgelehnt (`pgsql::ids_for`), nicht stillschweigend gekürzt.
+* **Kein `-c`.** SQL geht über **stdin** (`-f -`); ein Skript mit einem
+  erzeugten Passwort in `argv` stünde für jeden lokalen Benutzer in `ps`.
+  `-X` schaltet `~/.psqlrc` ab (die Datei gehört `postgres` und könnte die
+  Ausgabe verändern), `-v ON_ERROR_STOP=1` macht aus dem ersten SQL-Fehler einen
+  Exit-Code statt einer halb ausgeführten Datei.
+* **`DROP DATABASE` braucht Ruhe.** Eine offene Verbindung lässt den Drop
+  scheitern, deshalb beendet `drop_script` vorher die Backends **dieser**
+  Datenbank (`pg_terminate_backend` über `pg_stat_activity`, `WITH (FORCE)` gibt
+  es erst ab PostgreSQL 13). Danach: `DROP DATABASE`, `DROP OWNED BY` (wirkt nur
+  in der Datenbank, in der es läuft), `DROP ROLE` — in dieser Reihenfolge, weil
+  eine Rolle, die noch Objekte besitzt, nicht verschwindet.
+
+Der Bericht hat **drei** Zustände, nicht zwei: `available` beschreibt den
+Client (`psql`), `reachable` den Server. Ein Host ohne `psql` und ein Host,
+dessen Cluster nicht antwortet, brauchen unterschiedliche Ratschläge, und beides
+ist ein Zustand mit Begründung in `note` — kein Fehler, der die MariaDB-Seite
+mitnehmen dürfte.
+
+Die Aktivitätsseite ist **lesend**: `pg_terminate_backend` auf der falschen PID
+beendet die Sitzung eines Menschen, deshalb gibt es dort keinen Knopf. Der
+einzige Terminate im Code ist der im Drop-Skript, begrenzt auf die eigene
+Datenbank. Tabellenzeilen sind die Schätzung aus `reltuples` (Stand der letzten
+`ANALYZE`), kein `count(*)`: das würde die Seite blockieren, die man öffnet, um
+zu sehen, warum etwas langsam ist. Der Dump läuft mit `--no-owner --no-acl`,
+damit er in eine frische Datenbank ohne die Rollen von damals passt, und steht
+als `postgres_dump` im Audit-Log („wer hat eine Kopie der Daten gezogen“).
 
 ## Fail2ban
 
@@ -1260,7 +1362,21 @@ selbstsignierten Weg ab, ACME liegt in `panel_system::acme`.
 
 * Ein Konto pro CA und Panel: `<ssl>/acme-account.json` (`0600`) mit den
   `AccountCredentials` von `instant-acme`; Kontakt ist `mailto:<acme_email>`,
-  die ToS werden akzeptiert.
+  die ToS werden akzeptiert. Ein bereits registriertes Konto behält die
+  Adresse, mit der es angelegt wurde — `issue` ändert sie nicht.
+* `AcmeIssuer::update_account` (Knopf **Konto aktualisieren** auf `/settings`,
+  `Request::AcmeAccountUpdate`) schickt denselben Kontakt als
+  RFC-8555-`POST` (§7.3.2) an die Konto-URL. Die Datei wird dafür zweimal
+  gelesen: einmal als `StoredAccount` (nur `id` und `directory`), weil
+  `AccountCredentials` diese Felder nicht herausgibt, und einmal als
+  `AccountCredentials` für den Aufruf selbst. Weicht das gespeicherte
+  `directory` von `acme_directory` ab, endet der Aufruf vor jeder
+  Netzwerk-Anfrage: der `POST` würde sonst das Konto der **anderen** CA
+  bearbeiten (staging statt Produktion). Fehlt die Datei, ist das Ergebnis
+  `Ok(None)` → `registered = false`; die nächste Order registriert das Konto mit
+  der aktuellen Adresse. Ein Konto-File ohne `directory` (ältere
+  `instant-acme`-Versionen) wird nicht abgelehnt, sondern ohne Vergleich
+  aktualisiert.
 * CAs mit External Account Binding bekommen `acme_eab_kid` und
   `acme_eab_hmac` (beide oder keine) aus `panel.toml`. Der HMAC wird als
   Base64url dekodiert (auch mit Padding oder umbrochen), Länge 16–64 Byte; die
@@ -1271,7 +1387,9 @@ selbstsignierten Weg ab, ACME liegt in `panel_system::acme`.
 * `paneld` startet beim Hochfahren und danach alle 6 Stunden einen
   `spawn_blocking`-Lauf. Erneuerung braucht **keinen** Bootstrap: jeder
   gerenderte TLS-Vhost beantwortet den Challenge-Pfad auf Port 80. Nach Erfolg
-  ein `reload`, damit nginx die neuen Dateien liest.
+  ein `reload`, damit nginx die neuen Dateien liest. Der Lauf startet auch bei
+  abgeschaltetem ACME und kehrt dann sofort zurück — die Adresse kann zur
+  Laufzeit aus der UI kommen.
 * Nach einem Fehlversuch gilt pro Site ein Backoff (`paneld::backoff`):
   12 h, 24 h, 48 h, danach 72 h, in-memory und nur für diesen Prozess. Ein
   Neustart probiert sofort wieder; ein DNS- oder Port-80-Fehler wird so nicht
@@ -1281,17 +1399,48 @@ selbstsignierten Weg ab, ACME liegt in `panel_system::acme`.
   dieselbe Site parallel laufen. Rollen und Rechte spielen hier keine Rolle:
   das passiert im privilegierten Daemon, ohne Web-Request.
 
+### Kontaktadresse und CA aus der UI
+
+`/settings` (nur `admin`) schreibt `acme_email` und `acme_directory` über
+denselben Weg wie die übrigen Panelschlüssel: `panel-web` rendert die Datei
+(`Settings::render`, `toml_edit`, Kommentare bleiben), `paneld` schreibt sie
+atomar (`Request::ConfigWrite`). Direkt nach dem Schreiben lädt der Daemon die
+Datei neu und tauscht seinen Issuer in einem
+`RwLock<Option<Arc<AcmeIssuer>>>`; eine laufende Order hält ihre
+`Arc`-Referenz, eine Änderung greift ab der nächsten Bestellung. Scheitert das
+Neuladen, bleibt der alte Issuer aktiv und das Log bekommt eine Warnung — die
+Datei ist dann geschrieben, aber nicht übernommen.
+
+Der HMAC eines External Account Bindings (`acme_eab_hmac`) ist ein Geheimnis
+und bleibt in `panel.toml`: er wird weder gerendert noch entgegengenommen, ein
+Save über die Seite lässt ihn unangetastet (`open_document` liest die
+vorhandene Datei).
+
+Angezeigt wird die Datei, nicht der Startzustand aus `AppState::config`: Jede
+Seite liest `panel.toml` (`Config::load`) und fällt nur dann auf die Startwerte
+zurück, wenn die Datei fehlt oder nicht mehr lädt. Sonst sähe ein eben
+gespeicherter Wert bis zum nächsten Neustart aus, als sei er nicht gespeichert —
+falsch für eine Adresse, die der Daemon sofort benutzt.
+
 ### Grenzen
 
-* Nur http-01: keine Wildcard-Zertifikate, kein DNS-01; der Host muss auf
-  Port 80 erreichbar sein.
+* http-01 braucht einen Host, der auf Port 80 erreichbar ist. Für Wildcards
+  (`*.example.com`) gibt es dns-01: `start_dns_order` legt den Auftrag an und
+  gibt die TXT-Records heraus, `finish_dns_order` setzt ihn fort und
+  vergleicht die Werte mit den gezeigten (`<ssl>/<slug>/acme-pending.json`).
+  Das Panel hat **keine** DNS-Zugangsdaten; der Record kommt von Hand, und
+  `acme.json` merkt sich `"challenge": "dns-01"`, damit die Erneuerungsschleife
+  solche Paare überspringt statt einen Auftrag zu starten, den niemand
+  abschließen kann. Dateien ohne das Feld (alle vor 0.3.4) gelten als http-01.
 * Fehlt `acme_email`, ist ACME aus: Dashboard-Warnung, `acme` bleibt `null` im
-  Diagnose-Report, `tls = acme` wird abgelehnt.
+  Diagnose-Report, `tls = acme` wird abgelehnt. Die Adresse lässt sich auf
+  `/settings` nachtragen; sie gilt dann für neue Bestellungen.
 
 ### Manueller Durchlauf (Staging)
 
 1. `acme_directory = "https://acme-staging-v02.api.letsencrypt.org/directory"`
-   und `acme_email` in `panel.toml` setzen, `paneld` neu starten.
+   und `acme_email` setzen — auf `/settings` oder in `panel.toml`; bei der UI
+   ist kein Neustart nötig, die Datei gilt ab dem Speichern.
 2. Eine Site mit einer echten, auf Port 80 erreichbaren Domain anlegen
    (Browser oder `panelctl site apply … --tls acme`).
 3. Das Log zeigt `requesting certificate` und `certificate issued`;
@@ -1798,6 +1947,50 @@ Rotation überlebt — und der einzige Zähler, den das Panel selbst führt.
    den geschriebenen Zahlen und der Angabe, ob `php-fpm` neu geladen wurde. Das
    Passwort-Äquivalent gibt es hier nicht: die Werte sind Betriebsdaten.
 
+### PHP-Erweiterungen (`PhpExtensions`, `PhpExtensionInstall`)
+
+1. `GET /php` fragt alle installierten Versionen ab (`PhpInstaller` liest
+   `<php_etc>`); der Daemon antwortet mit einer Tabelle je Version
+   (`PhpExtensionsReport`). Der Stand kommt aus `dpkg-query -W 'php8.3-*'`, nicht
+   aus `php -m`: gefragt ist, was der Paketmanager hat, denn genau das würde
+   `apt-get` installieren.
+2. Die angebotenen Module stehen als `pub const MODULES` in
+   `panel-system::phpext` (23 Namen). Ein Name aus dem Formular wird dagegen
+   geprüft, bevor irgendein Prozess startet — es gibt keine Zeile, in der ein
+   fremder Paketname in `apt-get` landet. PECL-Pakete (`php-redis`) fehlen
+   bewusst: sie folgen einem zweiten Namensschema.
+3. Installieren ist admin-only (`guard_admin`) und auditiert
+   (`php_module_install` mit Modul und Version). `apt-get install -y
+   --no-install-recommends php<version>-<modul>` läuft mit 300 s Timeout,
+   `DEBIAN_FRONTEND=noninteractive` und `NEEDRESTART_MODE=a`; danach
+   `systemctl reload php<version>-fpm`. Der Reload ist Teil der Antwort
+   (`reloaded`): ohne ihn laden die laufenden Worker das Modul nicht, und die
+   Seite sagt das, statt Erfolg zu behaupten.
+4. Ein bereits installiertes Modul geht nicht erneut an apt. Ein laufender
+   Paketvorgang („Could not get lock“) wird als solcher erklärt, nicht als
+   kaputter Host. Beide Aufrufe laufen über [`exec`](#prozesse-mit-timeout),
+   also mit Pipe-Drain und Gruppen-Kill: `apt-get` startet `dpkg` und `http`, und
+   ein Helfer, der einen Timeout überlebt, hielte die Pipe offen.
+
+### Netz-Diagnose (`NetDiagnose`)
+
+1. `GET /net` zeigt zwei Formulare, `POST /net/probe` schickt `kind` und
+   `target`. Beide Werte prüft der Daemon erneut: `kind` gegen zwei Namen,
+   `target` gegen die DNS-Grammatik (Adresse oder Hostname, kein führendes `-`).
+   Ohne diese Prüfung wäre das Feld eine Optionsliste für `ping` — `-f` ist ein
+   Flood, `-I` eine andere Quelle.
+2. Die Argumentliste ist fest: `ping -c 4 -W 2 -n` (plus `-6` bei einem
+   IPv6-Literal), `traceroute -n -w 2 -q 2 -m 12`. Kein `sh -c`, kein Panel-eigener
+   Socket — die Werkzeuge der Distribution machen die Arbeit.
+3. Timeout und fehlendes Werkzeug sind **Ergebnisse**: `timed_out: true` heißt
+   „das Ziel antwortet nicht“ (genau die Frage des Operators), `available: false`
+   heißt „nicht installiert“. Beides rendert die Seite als Karte, nicht als
+   Fehlerseite. Die Ausgabe (stdout+stderr) ist auf 8 KiB gekappt und geflaggt
+   (`truncated`), damit ein wirrer Pfad die Seite nicht flutet.
+4. IPv6 nur mit `ping`: `traceroute` bräuchte ein eigenes Werkzeug, und ein
+   geratenes Kommando wäre eine Fehlermeldung, mit der niemand etwas anfängt.
+   Starten braucht Schreibrecht (es ist ausgehender Verkehr), Lesen nicht.
+
 ### Verzeichnisschutz (`ProtectStatus`, `ProtectEnable`, `ProtectDisable`, `ProtectUser`, `ProtectRemoveUser`)
 
 1. `GET /sites/<slug>/protect` zeigt Realm, Schalter und Benutzernamen.
@@ -1851,6 +2044,58 @@ Rotation überlebt — und der einzige Zähler, den das Panel selbst führt.
    über Howard Hinnants `days_from_civil` in Unix-Sekunden umgerechnet; Tests
    prüfen die Anker (1970-01-01, 2000-03-01, 2024-02-29) und dass kaputte
    Angaben `None` ergeben statt eines falschen Datums.
+
+### Eigenes Zertifikat importieren (`CertificateImport`)
+
+1. `POST /sites/<slug>/certificate/import` (CSRF, `admin` oder `operator`)
+   trägt genau zwei Felder, `fullchain` und `privkey`; `DefaultBodyLimit` liegt
+   bei 512 KiB, damit zwei PEM-Felder bequem hineinpassen. Der Slug wird erst
+   geparst und dann in `panel.db` gesucht — eine Site, die das Panel nicht kennt,
+   bekommt kein Verzeichnis. Der Request heißt `CertificateImport`.
+2. Die Reihenfolge ist die Sicherung: **erst** prüft und schreibt der Daemon
+   (`certificates::import` → `certs::import_pair`), **dann** speichert
+   `panel-web` die Zeile mit `tls = imported` und ruft `SiteApply`, das den
+   Vhost neu rendert (`nginx -t`, Rollback wie bei jedem Speichern). Ein
+   abgelehntes Paar erzeugt deshalb weder eine Zeile noch einen Vhost-Wechsel;
+   die Seite wird mit `200` und der Meldung über dem Formular neu gerendert,
+   `audit` schreibt nur im Erfolgsfall (`certificate_import`).
+3. Geprüft wird in `<ssl>/<slug>/.import`, nicht am Zielort: leer, größer als
+   `MAX_IMPORTED_PEM_BYTES` (128 KiB), NUL-Byte, fehlender
+   `BEGIN CERTIFICATE`/`PRIVATE KEY`-Block, symlinktes Zertifikatsverzeichnis,
+   `openssl x509`/`openssl pkey` (jeweils mit `stdin` auf `/dev/null`, damit ein
+   verschlüsselter Schlüssel nicht auf eine Passphrase wartet), Vergleich der
+   SPKI (`x509 -pubkey` gegen `pkey -pubout`) und `notAfter > now`. Erst danach
+   ersetzt `write_pair` die Dateien, das Verzeichnis wird `0700`, die Dateien
+   `0644`/`0600`; das Staging-Verzeichnis verschwindet in beiden Fällen.
+4. `apply_site` in `paneld` tut für `TlsState::Imported` nichts — das Paar liegt
+   schon da, und was der Daemon nicht ausgestellt hat, erneuert er auch nicht.
+   Damit die Erneuerungsschleife die Site **wirklich** in Ruhe lässt, löscht
+   `certificates::import` nach einem erfolgreichen Import
+   `<ssl>/<slug>/acme.json` (`drop_acme_state`): `pending_renewals` erkennt
+   ACME-Sites genau an dieser Datei, und ohne das Löschen hätte der nächste Lauf
+   das gekaufte Paar still durch ein Let's-Encrypt-Zertifikat ersetzt, sobald es
+   in die 30-Tage-Frist rutscht. Ein abgelehnter Import fasst die Datei nicht an
+   (`an_import_with_a_foreign_key_is_refused_and_writes_nothing`), ein
+   erfolgreicher entfernt sie (`an_import_drops_the_acme_state_of_the_site`) —
+   erst dadurch meldet der Report `managed: false` und die Seite schreibt
+   „manuell — paneld erneuert dieses Zertifikat nicht“.
+5. `sites.tls` kannte drei Zustände (`CHECK (tls IN …)`), und SQLite kann eine
+   CHECK-Bedingung nicht ändern. Migration **0013** baut die Tabelle deshalb neu
+   (`sites_new` anlegen, mit **expliziter Spaltenliste** kopieren, `DROP TABLE
+   sites`, umbenennen, Teilindex `idx_sites_hook_token` neu anlegen). Sie ist der
+   einzige `DROP TABLE` im Schema: mit eingeschalteten Fremdschlüsseln würde
+   `ON DELETE CASCADE` jede Zeile aus `site_domains`, `deploys` und
+   `site_databases` mitnehmen. Weil sqlx jede Migration in eine Transaktion
+   packt und `PRAGMA foreign_keys` darin ein No-op ist, trägt die Datei
+   `-- no-transaction` und setzt `BEGIN`/`COMMIT` selbst; der Test
+   `migration_0013_keeps_domains_deploys_and_databases` in `db.rs` spielt 0012
+   ein, füllt alle Kindtabellen, wendet 0013 an und vergleicht danach Zeilen,
+   Ids (`AUTOINCREMENT` läuft weiter), die `REFERENCES`-Klauseln der Kindtabellen
+   und `PRAGMA foreign_key_check`.
+6. Der private Schlüssel wird nie zurückgeschrieben: die Seite zeigt Fakten und
+   das leere Formular, kein `<textarea>` mit Inhalt. Ein zweiter Import
+   überschreibt das Paar; ihn zu verweigern wäre keine Sicherheit, denn der
+   Operator hat den Schlüssel ja gerade hochgeladen.
 
 ### Backups ansehen, starten und löschen (`BackupList`, `BackupRun`, `BackupRemove`)
 
@@ -2089,9 +2334,11 @@ Sandbox-Profile bleiben unverändert.
 ## Offene Entscheidungen (Phase 1+)
 
 * **ACME**: http-01 über `instant-acme` (Feature `ring`, damit kein CMake nötig
-  ist) ist umgesetzt, ebenso EAB (`acme_eab_kid`/`acme_eab_hmac`) und ein
-  Rate-Limit-Backoff nach Fehlversuchen. Offen sind DNS-01 und Wildcards, die
-  einen DNS-API-Zugang (siehe IONOS-Rotation im Betriebstagebuch) brauchen.
+  ist) ist umgesetzt, ebenso EAB (`acme_eab_kid`/`acme_eab_hmac`), ein
+  Rate-Limit-Backoff nach Fehlversuchen und seit 0.3.4 dns-01 für Wildcards —
+  zweistufig und von Hand, weil das Panel keine DNS-Zugangsdaten hat. Offen ist
+  eine Provider-Anbindung (`DnsProvider`, Cloudflare & Co.), mit der auch ein
+  Wildcard-Paar wieder automatisch erneuert werden kann.
 * **Dateibesitz**: Jedes neue Release geht nach dem Deploy an `web_user`
   (`chown_tree`, siehe „Besitzrechte“), Symlinks inklusive und ohne einem Link
   zu folgen. Dateien, die außerhalb eines Releases liegen, bleiben Handarbeit

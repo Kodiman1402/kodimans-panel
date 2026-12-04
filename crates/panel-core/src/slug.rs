@@ -17,6 +17,8 @@ const RESERVED_SLUGS: &[&str] = &[
     // that wins against `/databases/{slug}`. Without the entry a site called
     // "slow" silently loses its database overview page.
     "slow",
+    // Same reason: `/databases/postgres` is the panel's own PostgreSQL page.
+    "postgres",
 ];
 
 /// A validated site identifier used for filesystem paths and config names.
@@ -180,6 +182,11 @@ mod tests {
         assert_eq!(
             Slug::parse("slow"),
             Err(ValidationError::SlugReserved("slow".into()))
+        );
+        // `/databases/postgres` is the panel's PostgreSQL page.
+        assert_eq!(
+            Slug::parse("postgres"),
+            Err(ValidationError::SlugReserved("postgres".into()))
         );
     }
 

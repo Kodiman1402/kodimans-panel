@@ -10,8 +10,11 @@
 //! for this site" — the same lookup `PhpInstaller::remove` does.
 
 use panel_core::{PhpVersion, Slug};
-use panel_ipc::{PhpReport, PhpSettingsReport, Response, RpcError};
-use panel_system::{Layout, PhpInstaller, PhpSettings};
+use panel_ipc::{
+    PhpExtensionsReport, PhpModuleReport, PhpReport, PhpSettingsReport, PhpVersionModulesReport,
+    Response, RpcError,
+};
+use panel_system::{phpext, Layout, PhpInstaller, PhpSettings};
 
 fn parse_slug(raw: &str) -> Result<Slug, RpcError> {
     Slug::parse(raw).map_err(|err| RpcError::from_validation(&err))
@@ -95,6 +98,73 @@ pub fn read(installer: &PhpInstaller, raw_slug: &str, raw_version: &str) -> Resp
             active: settings.is_some(),
             reloaded: false,
         }),
+        Err(err) => failed(err),
+    }
+}
+
+/// The wire form of a module report.
+fn wire_extensions(report: phpext::Report) -> PhpExtensionsReport {
+    PhpExtensionsReport {
+        available: report.available,
+        versions: report
+            .versions
+            .into_iter()
+            .map(|version| PhpVersionModulesReport {
+                version: version.version.to_string(),
+                modules: version
+                    .modules
+                    .into_iter()
+                    .map(|module| PhpModuleReport {
+                        name: module.name,
+                        package: module.package,
+                        installed: module.installed,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        installed_now: report.installed_now,
+        reloaded: report.reloaded,
+    }
+}
+
+/// Read the modules of every installed version.
+///
+/// The version list comes from the host (`<php_etc>`), not from the sites: a
+/// version nobody uses yet still has modules to install, and the page must not
+/// hide what is there.
+pub fn extensions(installer: &PhpInstaller, host: &dyn phpext::Host) -> Response {
+    match phpext::report(host, &installer.installed_versions()) {
+        Ok(report) => Response::PhpExtensions(wire_extensions(report)),
+        Err(err) => failed(err),
+    }
+}
+
+/// Install one module and answer with the state of every version.
+///
+/// The module name is validated against the allowlist inside
+/// [`phpext::install`], so a crafted IPC client cannot turn this into
+/// `apt-get install <anything>`.
+pub fn install_extension(
+    installer: &PhpInstaller,
+    host: &dyn phpext::Host,
+    raw_version: &str,
+    module: &str,
+) -> Response {
+    let version = match parse_version(raw_version) {
+        Ok(version) => version,
+        Err(err) => return Response::Error(err),
+    };
+
+    match phpext::install(host, &installer.installed_versions(), &version, module) {
+        Ok(report) => {
+            tracing::info!(
+                version = version.as_str(),
+                module,
+                reloaded = report.reloaded,
+                "php module installed"
+            );
+            Response::PhpExtensions(wire_extensions(report))
+        }
         Err(err) => failed(err),
     }
 }

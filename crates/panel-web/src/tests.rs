@@ -16,22 +16,26 @@ use axum::Router;
 use panel_ipc::{
     encode_bytes, BackupEntry, BackupKind, BackupListReport, CertState, CertificateListReport,
     CertificateReport, CronJobReport, CronListReport, CronRunReport, DatabaseAccessReport,
-    DatabaseStatusReport, DeployReport, DiagnoseReport, DockerContainerReport, DockerDaemonReport,
-    DockerDiskReport, DockerImageReport, DockerNetworkReport, DockerRegistryEntryReport,
-    DockerRegistryReport, DockerReport, DockerStackReport, DockerTemplateReport,
-    DockerVolumeReport, FileChunkReport, FileEntryReport, FileListingReport, FilePreviewReport,
-    FirewallReport, FirewallRuleReport, FirewallUnmanagedReport, GitReport, Handler, HostLogReport,
-    HostLogSource, IntegrityReport, JailReport, JailStatusReport, LogKind, MetricsBucket,
-    MetricsPoint, MetricsReport, MetricsThresholds, NotifyReport, NotifyTopicReport,
-    OwnershipReport, PathCheck, PhpReport, PhpSettingsReport, ProjectReport, ProtectReport,
-    RemoteBackupFileReport, RemoteBackupReport, Request, Response as IpcResponse, RpcError,
-    ScannedSite, SecurityAdmin, SecurityCheck, SecurityLevel, SecurityReport, Server,
-    ServiceAction, ServiceListReport, ServiceUnitReport, SftpAccountReport, SftpReport,
-    SiteAgentStat, SiteAppliedReport, SiteDayStat, SiteDayVisitors, SiteHistoryDay, SiteLogsReport,
-    SitePathStat, SiteRestoredReport, SiteSourceStat, SiteStatsHistoryReport, SiteStatsReport,
-    SiteUptime, SshKeyReport, SshReport, SshSettingsReport, SystemCronJobReport, SystemCronReport,
-    SystemStatsReport, TemplateSource, UnitHealth, UpdateJobReport, UpdatePackageReport,
-    UpdateReport, UptimeReport, WordPressReport, WordPressUpdateReport, DIRECT_REFERRER,
+    DatabaseStatusReport, DeployReport, DiagnoseReport, DnsTxtRecord, DockerContainerReport,
+    DockerDaemonReport, DockerDiskReport, DockerImageReport, DockerNetworkReport,
+    DockerRegistryEntryReport, DockerRegistryReport, DockerReport, DockerStackReport,
+    DockerTemplateReport, DockerVolumeReport, FileChunkReport, FileEntryReport, FileListingReport,
+    FilePreviewReport, FirewallForwardReport, FirewallReport, FirewallRuleReport,
+    FirewallUnmanagedReport, GitReport, Handler, HostLogReport, HostLogSource, IntegrityReport,
+    JailReport, JailStatusReport, LogKind, MetricsBucket, MetricsPoint, MetricsReport,
+    MetricsThresholds, NetProbeReport, NotifyReport, NotifyTopicReport, OwnershipReport, PathCheck,
+    PhpExtensionsReport, PhpModuleReport, PhpReport, PhpSettingsReport, PhpVersionModulesReport,
+    PostgresAccessReport, PostgresActivityReport, PostgresDatabaseReport, PostgresDumpReport,
+    PostgresProcessReport, PostgresReport, PostgresTableReport, PostgresTablesReport,
+    ProjectReport, ProtectReport, RemoteBackupFileReport, RemoteBackupReport, Request,
+    Response as IpcResponse, RpcError, ScannedSite, SecurityAdmin, SecurityCheck, SecurityLevel,
+    SecurityReport, Server, ServiceAction, ServiceListReport, ServiceUnitReport, SftpAccountReport,
+    SftpReport, SiteAgentStat, SiteAppliedReport, SiteDayStat, SiteDayVisitors, SiteHistoryDay,
+    SiteLogsReport, SitePathStat, SiteRestoredReport, SiteSourceStat, SiteStatsHistoryReport,
+    SiteStatsReport, SiteUptime, SshKeyReport, SshReport, SshSettingsReport, SystemCronJobReport,
+    SystemCronReport, SystemStatsReport, TemplateSource, UnitHealth, UpdateJobReport,
+    UpdatePackageReport, UpdateReport, UptimeReport, WordPressReport, WordPressUpdateReport,
+    DIRECT_REFERRER,
 };
 use panel_system::{Config, ProfileKind};
 use tower::ServiceExt;
@@ -140,6 +144,21 @@ enum FakeMode {
     NoLogs,
     /// `CertificateStatus` fails like a file the daemon cannot open.
     RejectCertificate,
+    /// `CertificateImport` refuses the pair, like a key that does not match.
+    RejectCertificateImport,
+    /// `AcmeAccountUpdate` is refused: the stored account belongs to another CA.
+    RejectAcmeAccount,
+    /// `AcmeAccountUpdate` finds no `acme-account.json`: nothing to update.
+    NoAcmeAccount,
+    /// `SiteApply` refuses a wildcard ACME site with `acme_dns01`, like the
+    /// daemon does while the pair does not exist.
+    WildcardNeedsDns,
+    /// `AcmeDnsStart`/`AcmeDnsFinish` fail like a CA that cannot be reached.
+    RejectAcmeDns,
+    /// An open dns-01 order: the certificate page shows the TXT records.
+    DnsChallenge,
+    /// A dns-01 pair that is close to expiry and is not renewed automatically.
+    DnsManualCertificate,
     /// `CronList` fails like an unreadable `/etc/cron.d` file.
     RejectCronList,
     /// `CronList` works, `CronSave` rejects the schedule.
@@ -240,6 +259,17 @@ enum FakeMode {
     NoJails,
     /// `JailBan` refuses the address.
     RejectJailBan,
+    /// Two PHP versions (8.3 with `gd`, 8.2 without); an install answers the
+    /// fresh state with the new module.
+    PhpModules,
+    /// No apt on this host: `available: false`.
+    NoPhpModules,
+    /// `PhpExtensionInstall` refuses the module.
+    RejectPhpModule,
+    /// One `ping` answers; `traceroute` is missing on this host.
+    NetProbe,
+    /// `NetDiagnose` refuses the target.
+    RejectNetProbe,
     /// One host-wide job and two recorded runs; mutations answer the report.
     SystemCron,
     /// `SystemCronSave` refuses the schedule.
@@ -406,9 +436,40 @@ fn certificate_report(slug: &str, mode: FakeMode) -> CertificateReport {
         self_signed: true,
         managed: false,
         error: None,
+        dns01: false,
+        pending_dns: Vec::new(),
     };
 
     match mode {
+        FakeMode::DnsChallenge => {
+            // A wildcard site whose order is open: the page has to show the
+            // records and the "finish" form.
+            report.state = CertState::Missing;
+            report.days_left = None;
+            report.not_after = None;
+            report.not_before = None;
+            report.names = Vec::new();
+            report.subject = None;
+            report.issuer = None;
+            report.self_signed = false;
+            report.pending_dns = vec![
+                DnsTxtRecord {
+                    name: "_acme-challenge.example.com".into(),
+                    value: "9Xr1-abc_DEF".into(),
+                },
+                DnsTxtRecord {
+                    name: "_acme-challenge.example.com".into(),
+                    value: "Q2w3-eRt_Y6".into(),
+                },
+            ];
+        }
+        FakeMode::DnsManualCertificate => {
+            report.dns01 = true;
+            report.managed = true;
+            report.self_signed = false;
+            report.state = CertState::Expiring;
+            report.days_left = Some(12);
+        }
         FakeMode::ExpiringCertificate => {
             report.state = CertState::Expiring;
             report.days_left = Some(12);
@@ -870,6 +931,50 @@ fn jail_report(mode: FakeMode) -> JailReport {
     }
 }
 
+/// Two versions: 8.3 with `gd`, 8.2 with nothing. An install marks the module.
+fn php_modules_report(mode: FakeMode, installed_now: Option<String>) -> PhpExtensionsReport {
+    if mode == FakeMode::NoPhpModules {
+        return PhpExtensionsReport::default();
+    }
+
+    let version = |version: &str, installed: &[&str]| PhpVersionModulesReport {
+        version: version.to_string(),
+        modules: ["gd", "intl", "zip"]
+            .iter()
+            .map(|name| PhpModuleReport {
+                name: (*name).to_string(),
+                package: format!("php{version}-{name}"),
+                installed: installed.contains(name) || installed_now.as_deref() == Some(*name),
+            })
+            .collect(),
+    };
+
+    PhpExtensionsReport {
+        available: true,
+        versions: vec![version("8.3", &["gd"]), version("8.2", &[])],
+        installed_now,
+        reloaded: true,
+    }
+}
+
+/// One probe answer: `ping` replies, `traceroute` is not installed here.
+fn net_probe_report(kind: &str, target: &str) -> NetProbeReport {
+    let ping = kind == "ping";
+    NetProbeReport {
+        kind: kind.to_string(),
+        target: target.to_string(),
+        available: ping,
+        output: if ping {
+            format!("PING {target}\n64 bytes from 203.0.113.7: icmp_seq=1 ttl=57 time=12.3 ms\n")
+        } else {
+            String::new()
+        },
+        exit: if ping { Some(0) } else { None },
+        timed_out: false,
+        truncated: false,
+    }
+}
+
 fn firewall_report(mode: FakeMode) -> FirewallReport {
     if mode == FakeMode::NoFirewall {
         return FirewallReport {
@@ -880,6 +985,9 @@ fn firewall_report(mode: FakeMode) -> FirewallReport {
             ssh_port: 22,
             rules: Vec::new(),
             unmanaged: Vec::new(),
+            icmp_echo_request: true,
+            before_rules: false,
+            forwards: Vec::new(),
         };
     }
 
@@ -889,6 +997,16 @@ fn firewall_report(mode: FakeMode) -> FirewallReport {
         default_incoming: "deny".into(),
         default_outgoing: "allow".into(),
         ssh_port: 22,
+        icmp_echo_request: true,
+        before_rules: true,
+        forwards: vec![FirewallForwardReport {
+            proto: "tcp".into(),
+            port: 8080,
+            to: "10.0.0.5".into(),
+            to_port: 80,
+            masquerade: true,
+            iface: Some("eth0".into()),
+        }],
         rules: vec![
             FirewallRuleReport {
                 action: "allow".into(),
@@ -1657,6 +1775,13 @@ fn fake_handler(recorded: Recorded, mode: FakeMode) -> Handler {
             Request::SiteApply { .. } if mode == FakeMode::RejectApply => IpcResponse::Error(
                 RpcError::new("nginx_test", "nginx: [emerg] unknown directive"),
             ),
+            Request::SiteApply { .. } if mode == FakeMode::WildcardNeedsDns => {
+                IpcResponse::Error(RpcError::new(
+                    "acme_dns01",
+                    "Wildcard-Domains werden über DNS bestätigt: im Panel unter „Zertifikat“ die \
+                     TXT-Records veröffentlichen und die Ausstellung abschließen.",
+                ))
+            }
             Request::SiteApply { spec } => IpcResponse::SiteApplied(SiteAppliedReport {
                 slug: spec.slug.as_str().to_string(),
                 config_path: "/tmp/rp/nginx/sites/demo.conf".into(),
@@ -1741,9 +1866,66 @@ fn fake_handler(recorded: Recorded, mode: FakeMode) -> Handler {
             Request::CertificateStatus { slug } => {
                 IpcResponse::Certificate(certificate_report(&slug, mode))
             }
+            Request::CertificateImport { .. } if mode == FakeMode::RejectCertificateImport => {
+                IpcResponse::Error(RpcError::new(
+                    "certificate_import",
+                    "the private key does not belong to the certificate",
+                ))
+            }
+            Request::CertificateImport { slug, .. } => {
+                IpcResponse::Certificate(certificate_report(&slug, mode))
+            }
             Request::CertificateList => IpcResponse::Certificates(CertificateListReport {
                 certs: vec![certificate_report("demo", mode)],
             }),
+            Request::AcmeDnsStart { .. } if mode == FakeMode::RejectAcmeDns => {
+                IpcResponse::Error(RpcError::new(
+                    "acme",
+                    "client error (Connect): dns error: failed to lookup address information",
+                ))
+            }
+            Request::AcmeDnsStart { slug, .. } => IpcResponse::AcmeDnsChallenge {
+                slug,
+                records: vec![
+                    DnsTxtRecord {
+                        name: "_acme-challenge.example.com".into(),
+                        value: "9Xr1-abc_DEF".into(),
+                    },
+                    DnsTxtRecord {
+                        name: "_acme-challenge.example.com".into(),
+                        value: "Q2w3-eRt_Y6".into(),
+                    },
+                ],
+            },
+            Request::AcmeDnsFinish { .. } if mode == FakeMode::RejectAcmeDns => {
+                IpcResponse::Error(RpcError::new(
+                    "acme",
+                    "authorization for *.example.com is Invalid: DNS problem: NXDOMAIN",
+                ))
+            }
+            Request::AcmeDnsFinish { slug } => {
+                IpcResponse::Certificate(certificate_report(&slug, mode))
+            }
+            Request::AcmeAccountUpdate if mode == FakeMode::RejectAcmeAccount => {
+                IpcResponse::Error(RpcError::new(
+                    "internal",
+                    "the stored ACME account belongs to \
+                     https://acme-staging-v02.api.letsencrypt.org/directory, not \
+                     https://acme-v02.api.letsencrypt.org/directory: the contact was not changed",
+                ))
+            }
+            Request::AcmeAccountUpdate if mode == FakeMode::NoAcmeAccount => {
+                IpcResponse::AcmeAccountUpdated {
+                    registered: false,
+                    contacts: Vec::new(),
+                    directory: "https://acme-v02.api.letsencrypt.org/directory".into(),
+                }
+            }
+            Request::AcmeAccountUpdate => IpcResponse::AcmeAccountUpdated {
+                registered: true,
+                contacts: vec!["mailto:ops@example.com".into()],
+                directory: "https://acme-v02.api.letsencrypt.org/directory".into(),
+            },
             Request::CronList { .. } if mode == FakeMode::RejectCronList => IpcResponse::Error(
                 RpcError::new("io", "i/o error on /etc/cron.d/kodimans-demo"),
             ),
@@ -1797,7 +1979,10 @@ fn fake_handler(recorded: Recorded, mode: FakeMode) -> Handler {
             }
             Request::FirewallAdd { .. }
             | Request::FirewallRemove { .. }
-            | Request::FirewallToggle { .. } => IpcResponse::Firewall(firewall_report(mode)),
+            | Request::FirewallToggle { .. }
+            | Request::FirewallIcmp { .. }
+            | Request::FirewallForwardAdd { .. }
+            | Request::FirewallForwardRemove { .. } => IpcResponse::Firewall(firewall_report(mode)),
             Request::ServiceList if mode == FakeMode::RejectServiceList => {
                 IpcResponse::Error(RpcError::new(
                     "command",
@@ -1827,6 +2012,27 @@ fn fake_handler(recorded: Recorded, mode: FakeMode) -> Handler {
             }
             Request::JailBan { .. } | Request::JailUnban { .. } | Request::JailToggle { .. } => {
                 IpcResponse::Jails(jail_report(mode))
+            }
+            Request::PhpExtensions => IpcResponse::PhpExtensions(php_modules_report(mode, None)),
+            Request::PhpExtensionInstall { .. } if mode == FakeMode::RejectPhpModule => {
+                IpcResponse::Error(RpcError::new(
+                    "validation",
+                    "Unbekannte PHP-Erweiterung `redis` — das Panel installiert nur: bcmath, ….",
+                ))
+            }
+            Request::PhpExtensionInstall { ref module, .. } => {
+                let installed = (mode != FakeMode::NoPhpModules).then(|| module.clone());
+                IpcResponse::PhpExtensions(php_modules_report(mode, installed))
+            }
+            Request::NetDiagnose { .. } if mode == FakeMode::RejectNetProbe => {
+                IpcResponse::Error(RpcError::new(
+                    "validation",
+                    "Ein Ziel darf nicht mit `-` beginnen — das wäre eine Option für \
+                     ping/traceroute.",
+                ))
+            }
+            Request::NetDiagnose { ref kind, ref target } => {
+                IpcResponse::NetDiagnose(net_probe_report(kind, target))
             }
             Request::SystemCronList => IpcResponse::SystemCron(system_cron_report()),
             Request::SystemCronSave { .. } if mode == FakeMode::RejectSystemCron => {
@@ -2066,6 +2272,74 @@ fn fake_handler(recorded: Recorded, mode: FakeMode) -> Handler {
             Request::DatabaseStatus => IpcResponse::Database(DatabaseStatusReport {
                 available: true,
                 client: "/usr/bin/mysql".into(),
+            }),
+            Request::PostgresCreate { name } => {
+                let base = name.replace('-', "_");
+                IpcResponse::PostgresCreated(PostgresAccessReport {
+                    database: format!("site_{base}"),
+                    role: format!("s_{base}"),
+                    password: "pg-passwort-platzhalter".into(),
+                })
+            }
+            Request::PostgresRotate { database, role } => {
+                IpcResponse::PostgresRotated(PostgresAccessReport {
+                    database,
+                    role,
+                    password: "pg-neues-passwort".into(),
+                })
+            }
+            Request::PostgresDrop { database, .. } => {
+                IpcResponse::PostgresDropped { database }
+            }
+            Request::PostgresTables { database } => IpcResponse::PostgresTables(
+                PostgresTablesReport {
+                    database,
+                    tables: vec![
+                        PostgresTableReport {
+                            name: "orders".into(),
+                            rows: 1_204,
+                            bytes: 262_144,
+                        },
+                        PostgresTableReport {
+                            name: "public.users".into(),
+                            rows: 8,
+                            bytes: 16_384,
+                        },
+                    ],
+                },
+            ),
+            Request::PostgresActivity => IpcResponse::PostgresActivity(PostgresActivityReport {
+                processes: vec![PostgresProcessReport {
+                    pid: 4242,
+                    user: "s_demo".into(),
+                    database: "site_demo".into(),
+                    state: "active".into(),
+                    client: "127.0.0.1".into(),
+                    seconds: 3,
+                    query: "SELECT * FROM orders".into(),
+                }],
+            }),
+            Request::PostgresDump { database } => IpcResponse::PostgresDump(PostgresDumpReport {
+                database,
+                script: "-- pg_dump\nCREATE TABLE orders (id bigint);\n".into(),
+            }),
+            Request::PostgresStatus => IpcResponse::Postgres(PostgresReport {
+                available: true,
+                reachable: true,
+                version: Some("16.4".into()),
+                databases: vec![
+                    PostgresDatabaseReport {
+                        name: "postgres".into(),
+                        owner: "postgres".into(),
+                        bytes: 8_123_456,
+                    },
+                    PostgresDatabaseReport {
+                        name: "site_demo".into(),
+                        owner: "s_demo".into(),
+                        bytes: 163_840,
+                    },
+                ],
+                note: None,
             }),
             Request::DatabaseCreate { site } => {
                 let base = site.replace('-', "_");
@@ -5063,6 +5337,650 @@ async fn the_certificate_page_needs_a_session_and_a_known_site() {
 
     let response = send(&app, get_with("/sites/gibtsnicht/certificate", &viewer)).await;
     assert_eq!(response.status(), 404);
+
+    daemon.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Eigene Zertifikate importieren
+// ---------------------------------------------------------------------------
+
+/// A made-up pair with `+`, `/` and `=` in the base64 body on purpose: if the
+/// body were not form-encoded, a `+` would arrive as a space and the daemon
+/// would see a different (broken) certificate than the operator pasted.
+const IMPORT_PEM_CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIB+/8=\n-----END CERTIFICATE-----\n";
+const IMPORT_PEM_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIIE/w==\n-----END PRIVATE KEY-----\n";
+
+/// `x-www-form-urlencoded` for a value out of a textarea.
+fn encoded_field(value: &str) -> String {
+    value
+        .replace('%', "%25")
+        .replace('+', "%2B")
+        .replace('&', "%26")
+        .replace('=', "%3D")
+        .replace('\n', "%0A")
+}
+
+/// The two textareas as a browser would post them.
+fn import_body(csrf: &str, fullchain: &str, privkey: &str) -> String {
+    format!(
+        "csrf={csrf}&fullchain={}&privkey={}",
+        encoded_field(fullchain),
+        encoded_field(privkey)
+    )
+}
+
+#[tokio::test]
+async fn importing_a_pair_switches_the_site_to_imported() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let domains = vec!["example.com".to_string()];
+    state
+        .db
+        .save_site(&stored_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    let body = import_body(&csrf, IMPORT_PEM_CERT, IMPORT_PEM_KEY);
+    let response = send(
+        &app,
+        post_form("/sites/demo/certificate/import", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites/demo/certificate");
+
+    // First step: the pair reaches the daemon byte for byte.
+    let request = recorded
+        .requests()
+        .into_iter()
+        .find(|request| matches!(request, Request::CertificateImport { .. }))
+        .expect("the pair has to reach the daemon");
+    match request {
+        Request::CertificateImport {
+            slug,
+            fullchain,
+            privkey,
+        } => {
+            assert_eq!(slug, "demo");
+            assert_eq!(fullchain, IMPORT_PEM_CERT);
+            assert_eq!(privkey, IMPORT_PEM_KEY);
+        }
+        other => panic!("unexpected request: {other:?}"),
+    }
+
+    // Second step: the vhost is rendered again, with the imported pair.
+    let spec = recorded
+        .requests()
+        .into_iter()
+        .find_map(|request| match request {
+            Request::SiteApply { spec } => Some(spec),
+            _ => None,
+        })
+        .expect("the vhost has to be rendered again");
+    assert_eq!(spec.slug.as_str(), "demo");
+    assert_eq!(spec.tls.as_str(), "imported");
+
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    assert_eq!(site.tls, "imported");
+
+    let filter = AuditFilter {
+        action: Some("certificate_import"),
+        ..Default::default()
+    };
+    let rows = state.db.audit_page(&filter, 10, 0).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].target.as_deref(), Some("demo"));
+    assert_eq!(rows[0].actor, USER);
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn a_rejected_pair_keeps_the_site_and_explains_why() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::RejectCertificateImport).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let domains = vec!["example.com".to_string()];
+    state
+        .db
+        .save_site(&stored_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    let body = import_body(&csrf, IMPORT_PEM_CERT, IMPORT_PEM_KEY);
+    let response = send(
+        &app,
+        post_form("/sites/demo/certificate/import", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("does not belong"), "{html}");
+    // The form stays on the page so the operator can paste the right key.
+    assert!(html.contains("Eigenes Zertifikat importieren"), "{html}");
+    assert!(html.contains("name=\"privkey\""), "{html}");
+    // A private key never travels back into the response.
+    assert!(!html.contains("MIIE/w=="), "the key was echoed back");
+
+    // Nothing was re-rendered and nothing was stored: the old pair still
+    // serves, the list keeps showing the old mode.
+    assert!(recorded.applied().is_empty(), "{:?}", recorded.applied());
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    assert_eq!(site.tls, "plain");
+
+    let filter = AuditFilter {
+        action: Some("certificate_import"),
+        ..Default::default()
+    };
+    assert!(state
+        .db
+        .audit_page(&filter, 10, 0)
+        .await
+        .unwrap()
+        .is_empty());
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn an_empty_import_never_reaches_the_daemon() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let domains = vec!["example.com".to_string()];
+    state
+        .db
+        .save_site(&stored_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    // Half a pair is not a pair — the same rule the daemon applies, but here it
+    // is answered before any IPC call.
+    let body = import_body(&csrf, "   \n ", IMPORT_PEM_KEY);
+    let response = send(
+        &app,
+        post_form("/sites/demo/certificate/import", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(
+        html.contains("Bitte Zertifikatskette und privaten Schlüssel einfügen."),
+        "{html}"
+    );
+
+    assert!(
+        !recorded
+            .requests()
+            .iter()
+            .any(|request| matches!(request, Request::CertificateImport { .. })),
+        "an empty field must not reach the daemon"
+    );
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn only_a_writer_may_import_a_certificate() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let domains = vec!["example.com".to_string()];
+    state
+        .db
+        .save_site(&stored_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    // Without a session there is no hint whether the slug exists.
+    let body = import_body("egal", IMPORT_PEM_CERT, IMPORT_PEM_KEY);
+    let response = send(
+        &app,
+        post_form("/sites/demo/certificate/import", &body, None),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/login");
+
+    // A reader may look at the facts, not replace them.
+    let viewer = session_for(&state, "leser", "viewer").await;
+    let viewer_csrf = session_csrf(&app, &viewer).await;
+    let body = import_body(&viewer_csrf, IMPORT_PEM_CERT, IMPORT_PEM_KEY);
+    let response = send(
+        &app,
+        post_form("/sites/demo/certificate/import", &body, Some(&viewer)),
+    )
+    .await;
+    assert_eq!(response.status(), 403);
+
+    // A request without the session's token is a `400`, not a write.
+    let body = import_body("falsch", IMPORT_PEM_CERT, IMPORT_PEM_KEY);
+    let response = send(
+        &app,
+        post_form("/sites/demo/certificate/import", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+
+    // The authorised request still works afterwards, so the refusals above are
+    // not an artefact of the fixture.
+    let body = import_body(&csrf, IMPORT_PEM_CERT, IMPORT_PEM_KEY);
+    let response = send(
+        &app,
+        post_form("/sites/demo/certificate/import", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+
+    let imports = recorded
+        .requests()
+        .into_iter()
+        .filter(|request| matches!(request, Request::CertificateImport { .. }))
+        .count();
+    assert_eq!(
+        imports, 1,
+        "only the authorised request may reach the daemon"
+    );
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn the_import_form_is_offered_to_writers_only() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let domains = vec!["example.com".to_string()];
+    state
+        .db
+        .save_site(&stored_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    let response = send(&app, get_with("/sites/demo/certificate", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("Eigenes Zertifikat importieren"), "{html}");
+    assert!(
+        html.contains("action=\"/sites/demo/certificate/import\""),
+        "{html}"
+    );
+    assert!(html.contains("name=\"fullchain\""), "{html}");
+    assert!(html.contains("name=\"privkey\""), "{html}");
+    // The promise the code actually keeps.
+    assert!(html.contains("importiertes Paar nie"), "{html}");
+
+    let viewer = session_for(&state, "leser", "viewer").await;
+    let response = send(&app, get_with("/sites/demo/certificate", &viewer)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    // The facts stay readable, the POST target does not appear.
+    assert!(html.contains("Zertifikat — Demo"), "{html}");
+    assert!(!html.contains("Eigenes Zertifikat importieren"), "{html}");
+    assert!(!html.contains("name=\"privkey\""), "{html}");
+
+    daemon.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Wildcards über DNS bestätigen (dns-01)
+// ---------------------------------------------------------------------------
+
+/// A wildcard site row: `*.example.com` with ACME as the TLS mode.
+fn wildcard_site<'a>(slug: &'a str, domains: &'a [String]) -> NewSite<'a> {
+    NewSite {
+        tls: "acme",
+        ..stored_site(slug, domains)
+    }
+}
+
+#[tokio::test]
+async fn saving_a_wildcard_site_starts_a_dns_order_instead_of_a_vhost() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::WildcardNeedsDns).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = site_body(&csrf, "Shop", "*.example.com", "static", "acme");
+    let response = send(&app, post_form("/sites", &body, Some(&cookie))).await;
+
+    // The operator lands on the page that shows the TXT records.
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites/shop/certificate");
+
+    // The vhost was refused with the dns-01 code, and that is what started the
+    // order — a second, independent call.
+    let start = recorded
+        .requests()
+        .into_iter()
+        .find(|request| matches!(request, Request::AcmeDnsStart { .. }))
+        .expect("a wildcard site has to start a dns-01 order");
+    match start {
+        Request::AcmeDnsStart { slug, domains } => {
+            assert_eq!(slug, "shop");
+            assert_eq!(domains, vec!["*.example.com".to_string()]);
+        }
+        other => panic!("unexpected request: {other:?}"),
+    }
+
+    // The row exists and says what is going on; the list can show "ausstehend".
+    let site = state.db.site_by_slug("shop").await.unwrap().unwrap();
+    assert_eq!(site.status, "pending");
+    assert_eq!(site.tls, "acme");
+    assert_eq!(site.domains, vec!["*.example.com".to_string()]);
+
+    let rows = state
+        .db
+        .audit_page(
+            &AuditFilter {
+                action: Some("certificate_dns_start"),
+                ..Default::default()
+            },
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].target.as_deref(), Some("shop"));
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn the_certificate_page_shows_the_open_txt_records() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::DnsChallenge).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let domains = vec!["*.example.com".to_string()];
+    state
+        .db
+        .save_site(&wildcard_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    let response = send(&app, get_with("/sites/demo/certificate", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+
+    assert!(html.contains("DNS-Challenge offen"), "{html}");
+    // Both values, under the name an operator has to publish. A wildcard and
+    // its parent share the name, so the page must not collapse them.
+    assert!(html.contains("_acme-challenge.example.com"), "{html}");
+    assert!(html.contains("9Xr1-abc_DEF"), "{html}");
+    assert!(html.contains("Q2w3-eRt_Y6"), "{html}");
+    assert!(
+        html.contains("action=\"/sites/demo/certificate/dns-finish\""),
+        "{html}"
+    );
+    assert!(html.contains("Prüfen und ausstellen"), "{html}");
+
+    // The start button belongs to the empty state, not next to an open order.
+    assert!(
+        !html.contains("/sites/demo/certificate/dns-start"),
+        "{html}"
+    );
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn finishing_the_dns_order_renders_the_vhost_with_the_new_pair() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let domains = vec!["*.example.com".to_string()];
+    state
+        .db
+        .save_site(&wildcard_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    let body = format!("csrf={csrf}");
+    let response = send(
+        &app,
+        post_form("/sites/demo/certificate/dns-finish", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites/demo/certificate");
+
+    // The pair is installed first, then the site is applied — same order as an
+    // import, and the same single place that writes the vhost.
+    let methods: Vec<&'static str> = recorded
+        .requests()
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::AcmeDnsFinish { .. } => Some("finish"),
+            Request::SiteApply { .. } => Some("apply"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(methods, vec!["finish", "apply"]);
+
+    let spec = recorded
+        .requests()
+        .into_iter()
+        .find_map(|request| match request {
+            Request::SiteApply { spec } => Some(spec),
+            _ => None,
+        })
+        .expect("the vhost has to be rendered");
+    assert_eq!(spec.tls.as_str(), "acme");
+    assert_eq!(spec.primary_domain.as_str(), "*.example.com");
+
+    // The row is no longer pending: the site is live.
+    let site = state.db.site_by_slug("demo").await.unwrap().unwrap();
+    assert_eq!(site.status, "active");
+
+    let rows = state
+        .db
+        .audit_page(
+            &AuditFilter {
+                action: Some("certificate_dns_finish"),
+                ..Default::default()
+            },
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn a_rejected_dns_challenge_explains_itself_and_applies_nothing() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::RejectAcmeDns).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let domains = vec!["*.example.com".to_string()];
+    state
+        .db
+        .save_site(&wildcard_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    let body = format!("csrf={csrf}");
+    let response = send(
+        &app,
+        post_form("/sites/demo/certificate/dns-finish", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("hat den Auftrag nicht bestätigt"), "{html}");
+    // The reason from the CA is shown; "NXDOMAIN" is what an operator has to
+    // act on (the record is not published yet).
+    assert!(html.contains("NXDOMAIN"), "{html}");
+
+    // No vhost was rendered: without the pair nginx would have nothing to
+    // serve, and the site keeps whatever it had.
+    assert!(recorded.applied().is_empty(), "{:?}", recorded.applied());
+
+    let rows = state
+        .db
+        .audit_page(
+            &AuditFilter {
+                action: Some("certificate_dns_finish_failed"),
+                ..Default::default()
+            },
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0]
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("NXDOMAIN"),
+        "{rows:?}"
+    );
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn only_a_writer_may_start_or_finish_a_dns_order() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let domains = vec!["*.example.com".to_string()];
+    state
+        .db
+        .save_site(&wildcard_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    let viewer = session_for(&state, "leser", "viewer").await;
+    let viewer_csrf = session_csrf(&app, &viewer).await;
+    let viewer_body = format!("csrf={viewer_csrf}");
+
+    for route in [
+        "/sites/demo/certificate/dns-start",
+        "/sites/demo/certificate/dns-finish",
+    ] {
+        // Without a session there is no hint whether the slug exists.
+        let response = send(&app, post_form(route, "csrf=egal", None)).await;
+        assert_eq!(response.status(), 303, "{route}");
+        assert_eq!(location(&response), "/login", "{route}");
+
+        let response = send(&app, post_form(route, &viewer_body, Some(&viewer))).await;
+        assert_eq!(response.status(), 403, "{route}");
+
+        // A request without the session's token is a `400`, not a write.
+        let response = send(&app, post_form(route, "csrf=falsch", Some(&cookie))).await;
+        assert_eq!(response.status(), 400, "{route}");
+    }
+
+    // Nothing reached the daemon, although three of the four calls were made
+    // with a valid session.
+    let dns = recorded
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            matches!(
+                request,
+                Request::AcmeDnsStart { .. } | Request::AcmeDnsFinish { .. }
+            )
+        })
+        .count();
+    assert_eq!(dns, 0, "only a writer may touch an order");
+
+    // The authorised request still works afterwards, so the refusals above are
+    // not an artefact of the fixture.
+    let body = format!("csrf={csrf}");
+    let response = send(
+        &app,
+        post_form("/sites/demo/certificate/dns-start", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites/demo/certificate");
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn a_dns_01_certificate_says_it_is_not_renewed_automatically() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::DnsManualCertificate).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let domains = vec!["*.example.com".to_string()];
+    state
+        .db
+        .save_site(&wildcard_site("demo", &domains), unix_now())
+        .await
+        .unwrap();
+
+    let response = send(&app, get_with("/sites/demo/certificate", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+
+    // The page must not promise a background renewal it cannot do.
+    assert!(
+        html.contains("über DNS bestätigt, paneld erneuert es nicht"),
+        "{html}"
+    );
+    assert!(!html.contains("automatisch durch paneld"), "{html}");
+    // And it has to offer the one action that helps before the pair expires.
+    assert!(
+        html.contains("action=\"/sites/demo/certificate/dns-start\""),
+        "{html}"
+    );
 
     daemon.abort();
 }
@@ -8306,6 +9224,19 @@ async fn the_firewall_page_shows_rules_and_unmanaged_entries() {
     assert!(html.contains("action=\"/firewall/remove\""), "{html}");
     assert!(html.contains("action=\"/firewall/toggle\""), "{html}");
     assert!(html.contains("name=\"target\" value=\"disable\""), "{html}");
+    // Ping und Weiterleitung leben in `before.rules`, nicht in `ufw status` —
+    // die Seite zeigt sie trotzdem, samt Warnung über den verwalteten Block.
+    assert!(html.contains("action=\"/firewall/icmp\""), "{html}");
+    assert!(html.contains("Ping abschalten"), "{html}");
+    assert!(html.contains("verwalteten Block"), "{html}");
+    assert!(html.contains("<code>8080/tcp</code>"), "{html}");
+    assert!(html.contains("<code>10.0.0.5:80</code>"), "{html}");
+    assert!(html.contains("action=\"/firewall/forward/add\""), "{html}");
+    assert!(
+        html.contains("action=\"/firewall/forward/remove\""),
+        "{html}"
+    );
+    assert!(html.contains("net/ipv4/ip_forward=1"), "{html}");
 
     let request = recorded
         .requests()
@@ -8872,6 +9803,199 @@ async fn the_firewall_is_switched_with_an_explicit_target() {
     daemon.abort();
 }
 
+/// Der Ping-Schalter ist ebenfalls ein POST mit ausdrücklichem Ziel.
+#[tokio::test]
+async fn the_ping_switch_is_a_post_with_an_explicit_target() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = format!("csrf={csrf}&target=off");
+    let response = send(&app, post_form("/firewall/icmp", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/firewall?ok=ping-off");
+
+    let request = recorded
+        .requests()
+        .into_iter()
+        .find(|request| matches!(request, Request::FirewallIcmp { .. }))
+        .expect("the ping switch reaches the daemon");
+    assert_eq!(
+        request,
+        Request::FirewallIcmp {
+            echo_request: false
+        }
+    );
+
+    let body = format!("csrf={csrf}&target=on");
+    let response = send(&app, post_form("/firewall/icmp", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/firewall?ok=ping-on");
+
+    // Alles andere wird abgelehnt: eine veraltete Seite darf nicht raten.
+    let body = format!("csrf={csrf}&target=toggle");
+    let response = send(&app, post_form("/firewall/icmp", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 422);
+
+    let audit = state
+        .db
+        .audit_page(
+            &crate::db::AuditFilter {
+                action: Some("firewall_icmp"),
+                ..Default::default()
+            },
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit.len(), 2, "beide Schaltvorgänge gehören ins Audit-Log");
+    assert_eq!(audit[0].target.as_deref(), Some("firewall"));
+
+    daemon.abort();
+}
+
+/// Eine Weiterleitung wird gespeichert, geprüft und auditiert.
+#[tokio::test]
+async fn a_port_forwarding_is_added_and_audited() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body =
+        format!("csrf={csrf}&proto=tcp&port=8080&to=10.0.0.5&to_port=80&iface=eth0&masquerade=1");
+    let response = send(
+        &app,
+        post_form("/firewall/forward/add", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/firewall?ok=forward-added");
+
+    let request = recorded
+        .requests()
+        .into_iter()
+        .find(|request| matches!(request, Request::FirewallForwardAdd { .. }))
+        .expect("das Formular erreicht den Daemon");
+    assert_eq!(
+        request,
+        Request::FirewallForwardAdd {
+            proto: "tcp".into(),
+            port: 8080,
+            to: "10.0.0.5".into(),
+            to_port: 80,
+            masquerade: true,
+            iface: Some("eth0".into()),
+        }
+    );
+
+    let audit = state
+        .db
+        .audit_page(
+            &crate::db::AuditFilter {
+                action: Some("firewall_forward_add"),
+                ..Default::default()
+            },
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit.len(), 1, "die Weiterleitung gehört ins Audit-Log");
+    let detail = audit[0].detail.as_deref().unwrap_or_default();
+    assert!(detail.contains("10.0.0.5:80"), "{detail}");
+
+    daemon.abort();
+}
+
+/// Ein unbrauchbarer Port bleibt im Formular stehen und erreicht den Daemon nicht.
+#[tokio::test]
+async fn a_rejected_forwarding_keeps_the_submitted_values() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = format!("csrf={csrf}&proto=tcp&port=0&to=10.0.0.9&to_port=80");
+    let response = send(
+        &app,
+        post_form("/firewall/forward/add", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+    assert!(html.contains("Port 0 gibt es nicht"), "{html}");
+    assert!(html.contains("value=\"10.0.0.9\""), "{html}");
+
+    let body = format!("csrf={csrf}&proto=tcp&port=8080&to=10.0.0.9&to_port=");
+    let response = send(
+        &app,
+        post_form("/firewall/forward/add", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+    assert!(html.contains("Ziel-Port"), "{html}");
+
+    assert!(
+        !recorded
+            .requests()
+            .iter()
+            .any(|request| matches!(request, Request::FirewallForwardAdd { .. })),
+        "ohne gültige Ports wird der Daemon nicht gefragt"
+    );
+
+    daemon.abort();
+}
+
+/// Eine Weiterleitung wird über ihre Kennung entfernt.
+#[tokio::test]
+async fn a_port_forwarding_is_removed() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = format!("csrf={csrf}&proto=tcp&port=8080&to_port=80");
+    let response = send(
+        &app,
+        post_form("/firewall/forward/remove", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/firewall?ok=forward-removed");
+
+    let request = recorded
+        .requests()
+        .into_iter()
+        .find(|request| matches!(request, Request::FirewallForwardRemove { .. }))
+        .expect("das Entfernen erreicht den Daemon");
+    assert_eq!(
+        request,
+        Request::FirewallForwardRemove {
+            proto: "tcp".into(),
+            port: 8080,
+            to_port: 80,
+        }
+    );
+
+    daemon.abort();
+}
+
 /// A host without `ufw` gets an explanation, not a form that cannot work.
 #[tokio::test]
 async fn a_host_without_ufw_is_explained() {
@@ -8889,6 +10013,9 @@ async fn a_host_without_ufw_is_explained() {
     assert!(html.contains("nicht installiert"), "{html}");
     assert!(!html.contains("action=\"/firewall/add\""), "{html}");
     assert!(!html.contains("action=\"/firewall/toggle\""), "{html}");
+    // Ohne `ufw` gibt es auch `before.rules` nicht — die Karten verschwinden.
+    assert!(!html.contains("action=\"/firewall/icmp\""), "{html}");
+    assert!(!html.contains("action=\"/firewall/forward/add\""), "{html}");
 
     daemon.abort();
 }
@@ -8929,6 +10056,13 @@ async fn the_firewall_page_is_read_only_for_viewers() {
     assert!(!html.contains("action=\"/firewall/add\""), "{html}");
     assert!(!html.contains("action=\"/firewall/remove\""), "{html}");
     assert!(!html.contains("action=\"/firewall/toggle\""), "{html}");
+    // Ping und Weiterleitung sind ebenfalls Schreibzugriffe.
+    assert!(!html.contains("action=\"/firewall/icmp\""), "{html}");
+    assert!(!html.contains("action=\"/firewall/forward/add\""), "{html}");
+    assert!(
+        !html.contains("action=\"/firewall/forward/remove\""),
+        "{html}"
+    );
     assert!(html.contains("nur Admins"), "{html}");
 
     // A hand-crafted POST is refused before the daemon hears of it.
@@ -9585,6 +10719,12 @@ async fn a_database_is_created_stored_and_audited() {
     assert!(html.contains("site_demo"), "{html}");
     assert!(html.contains("testpasswort-platzhalter"), "{html}");
     assert!(html.contains("action=\"/databases/rotate\""), "{html}");
+    // Die zweite Engine steht daneben: Karte für den ganzen Cluster, der
+    // Schreibweg führt auf die eigene Seite.
+    assert!(html.contains("<h2>PostgreSQL</h2>"), "{html}");
+    assert!(html.contains("Version <code>16.4</code>"), "{html}");
+    assert!(html.contains("<code>s_demo</code>"), "{html}");
+    assert!(html.contains("href=\"/databases/postgres\""), "{html}");
 
     // Rotating replaces the stored password.
     let response = send(
@@ -11905,6 +13045,285 @@ async fn viewers_see_the_protection_page_without_controls() {
     daemon.abort();
 }
 
+/// The `/net` page offers both probes and explains what they run.
+#[tokio::test]
+async fn the_net_page_offers_ping_and_traceroute() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::NetProbe).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let response = send(&app, get_with("/net", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+
+    assert!(html.contains("action=\"/net/probe\""), "{html}");
+    assert!(html.contains("name=\"kind\" value=\"ping\""), "{html}");
+    assert!(
+        html.contains("name=\"kind\" value=\"traceroute\""),
+        "{html}"
+    );
+    assert!(html.contains("keine rohen Sockets"), "{html}");
+
+    daemon.abort();
+}
+
+/// A probe answers at 200 with the escaped output.
+#[tokio::test]
+async fn a_ping_result_is_rendered_with_its_output() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::NetProbe).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = format!("csrf={csrf}&kind=ping&target=203.0.113.7");
+    let response = send(&app, post_form("/net/probe", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+
+    assert!(html.contains("Antwort erhalten"), "{html}");
+    assert!(html.contains("<pre class=\"log\">"), "{html}");
+    assert!(html.contains("icmp_seq=1"), "{html}");
+    // The target is echoed into both forms, so a second probe is one click.
+    assert!(html.contains("value=\"203.0.113.7\""), "{html}");
+
+    assert!(recorded.requests().iter().any(|request| matches!(
+        request,
+        Request::NetDiagnose { kind, target } if kind == "ping" && target == "203.0.113.7"
+    )));
+
+    daemon.abort();
+}
+
+/// A tool that is not installed is a state the page explains.
+#[tokio::test]
+async fn a_missing_probe_tool_is_explained() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::NetProbe).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = format!("csrf={csrf}&kind=traceroute&target=example.com");
+    let response = send(&app, post_form("/net/probe", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+
+    assert!(html.contains("nicht installiert"), "{html}");
+    assert!(!html.contains("Antwort erhalten"), "{html}");
+
+    daemon.abort();
+}
+
+/// A refused target re-renders at 422 and keeps what was typed.
+#[tokio::test]
+async fn a_refused_target_is_rendered_with_the_reason() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::RejectNetProbe).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = format!("csrf={csrf}&kind=ping&target=-f");
+    let response = send(&app, post_form("/net/probe", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+
+    assert!(html.contains("nicht mit `-` beginnen"), "{html}");
+    assert!(html.contains("value=\"-f\""), "{html}");
+
+    daemon.abort();
+}
+
+/// A viewer sees the page but cannot start a probe.
+#[tokio::test]
+async fn starting_a_probe_needs_write_access() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::NetProbe).await;
+    let app = routes::router(Arc::clone(&state));
+    bootstrap(&app).await;
+    let cookie = session_for(&state, "leser", "viewer").await;
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let response = send(&app, get_with("/net", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(!html.contains("action=\"/net/probe\""), "{html}");
+    assert!(html.contains("Schreibrecht"), "{html}");
+
+    let body = format!("csrf={csrf}&kind=ping&target=example.com");
+    let response = send(&app, post_form("/net/probe", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 403);
+    assert!(
+        recorded
+            .requests()
+            .iter()
+            .all(|request| !matches!(request, Request::NetDiagnose { .. })),
+        "a viewer must never start a probe"
+    );
+
+    daemon.abort();
+}
+
+/// The `/php` page lists every installed version with its module table.
+#[tokio::test]
+async fn the_php_page_lists_the_modules_of_every_version() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::PhpModules).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let response = send(&app, get_with("/php", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+
+    // Both versions, with the package the panel would install.
+    assert!(html.contains("PHP 8.3"), "{html}");
+    assert!(html.contains("PHP 8.2"), "{html}");
+    assert!(html.contains("<code>php8.3-gd</code>"), "{html}");
+    assert!(html.contains("1 von 3 Erweiterungen"), "{html}");
+    assert!(html.contains("0 von 3 Erweiterungen"), "{html}");
+
+    // The form offers only what is missing, and names the version.
+    assert!(html.contains("action=\"/php/extensions\""), "{html}");
+    assert!(html.contains("name=\"version\" value=\"8.3\""), "{html}");
+    // In the 8.3 card `gd` is installed and therefore not offered; in the 8.2
+    // card it is, because that version does not have it.
+    let card = &html[html.find("PHP 8.3").unwrap()..html.find("PHP 8.2").unwrap()];
+    assert!(!card.contains("<option value=\"gd\">gd</option>"), "{card}");
+    assert!(
+        card.contains("<option value=\"zip\">zip</option>"),
+        "{card}"
+    );
+
+    daemon.abort();
+}
+
+/// A host without apt explains itself instead of showing an empty table.
+#[tokio::test]
+async fn a_host_without_apt_explains_why_there_are_no_modules() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::NoPhpModules).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    let response = send(&app, get_with("/php", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+
+    assert!(html.contains("apt-get"), "{html}");
+    assert!(!html.contains("action=\"/php/extensions\""), "{html}");
+
+    daemon.abort();
+}
+
+/// Installing is admin-only: a viewer must not reach `apt-get`.
+#[tokio::test]
+async fn installing_a_php_module_is_admin_only() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::PhpModules).await;
+    let app = routes::router(Arc::clone(&state));
+    bootstrap(&app).await;
+    let cookie = session_for(&state, "leser", "viewer").await;
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let response = send(&app, get_with("/php", &cookie)).await;
+    let html = body_text(response).await;
+    assert!(html.contains("<code>php8.3-gd</code>"), "{html}");
+    assert!(!html.contains("action=\"/php/extensions\""), "{html}");
+    assert!(html.contains("nur Admins"), "{html}");
+
+    let body = format!("csrf={csrf}&version=8.3&module=zip");
+    let response = send(&app, post_form("/php/extensions", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 403);
+    assert!(
+        recorded
+            .requests()
+            .iter()
+            .all(|request| !matches!(request, Request::PhpExtensionInstall { .. })),
+        "a viewer must never reach the daemon's apt path"
+    );
+
+    daemon.abort();
+}
+
+/// An install reaches the daemon, redirects with a fixed flash and is audited.
+#[tokio::test]
+async fn installing_a_php_module_redirects_and_is_audited() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::PhpModules).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = format!("csrf={csrf}&version=8.3&module=zip");
+    let response = send(&app, post_form("/php/extensions", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/php?ok=installed");
+
+    assert!(recorded.requests().iter().any(|request| matches!(
+        request,
+        Request::PhpExtensionInstall { version, module } if version == "8.3" && module == "zip"
+    )));
+
+    let audit = state
+        .db
+        .audit_page(
+            &crate::db::AuditFilter {
+                action: Some("php_module_install"),
+                ..Default::default()
+            },
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].target.as_deref(), Some("zip"));
+    assert_eq!(audit[0].detail.as_deref(), Some("8.3"));
+
+    // The confirmation names what happened, and the page shows it.
+    let response = send(&app, get_with("/php?ok=installed", &cookie)).await;
+    let html = body_text(response).await;
+    assert!(html.contains("php-fpm hat sie neu geladen"), "{html}");
+
+    daemon.abort();
+}
+
+/// A rejected module re-renders the page at 422 with the daemon's reason.
+#[tokio::test]
+async fn a_rejected_php_module_is_rendered_with_the_reason() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::RejectPhpModule).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let body = format!("csrf={csrf}&version=8.3&module=redis");
+    let response = send(&app, post_form("/php/extensions", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+
+    assert!(html.contains("Unbekannte PHP-Erweiterung"), "{html}");
+    // The fresh state is still there, so the operator can pick another module.
+    assert!(html.contains("<code>php8.3-gd</code>"), "{html}");
+
+    daemon.abort();
+}
+
 /// The page shows the jails, their counters and the banned addresses.
 #[tokio::test]
 async fn the_fail2ban_page_shows_jails_counters_and_addresses() {
@@ -12377,7 +13796,8 @@ fn post_form_actions(html: &str) -> Vec<String> {
 
 #[tokio::test]
 async fn settings_are_admin_only() {
-    let (_dir, state, app) = test_app().await;
+    let (dir, state, app) = test_app().await;
+    use_config_file(&state, &dir.path().join("panel.toml"));
 
     let response = send(&app, get("/settings")).await;
     assert_eq!(response.status(), 303, "no session: to the login");
@@ -12394,6 +13814,44 @@ async fn settings_are_admin_only() {
     let body = body_text(response).await;
     assert!(body.contains("Einstellungen"), "{body}");
     assert!(body.contains("Sitzungsdauer"), "{body}");
+    // The ACME contact address is entered here, not only in `panel.toml`.
+    assert!(body.contains("name=\"acme_email\""), "{body}");
+    assert!(body.contains("name=\"acme_directory\""), "{body}");
+}
+
+/// The form has to show what is in the file, not the snapshot from start-up:
+/// otherwise a saved value looks unsaved until the next restart — and
+/// `acme_email` is applied by the daemon right away.
+#[tokio::test]
+async fn settings_show_the_file_not_the_start_snapshot() {
+    let (dir, state, app) = test_app().await;
+    let token = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={token}");
+    let path = dir.path().join("panel.toml");
+    use_config_file(&state, &path);
+    std::fs::write(
+        &path,
+        "profile = \"local-nginx\"\nsession_hours = 9\n\
+         acme_email = \"datei@example.com\"\n\
+         acme_directory = \"https://acme-staging-v02.api.letsencrypt.org/directory\"\n",
+    )
+    .unwrap();
+
+    let response = send(&app, get_with("/settings", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let body = body_text(response).await;
+    assert!(
+        body.contains("value=\"9\""),
+        "session hours from the file: {body}"
+    );
+    assert!(
+        body.contains("value=\"datei@example.com\""),
+        "ACME address from the file: {body}"
+    );
+    assert!(
+        body.contains("value=\"https://acme-staging-v02.api.letsencrypt.org/directory\""),
+        "directory from the file: {body}"
+    );
 }
 
 #[tokio::test]
@@ -12411,7 +13869,9 @@ async fn saving_settings_sends_the_rendered_file_to_the_daemon_and_swaps_the_pol
 
     let body = format!(
         "csrf={csrf}&listen=127.0.0.1%3A9444&session_hours=8&password_min_len=14\
-         &allowed_networks=203.0.113.0%2F24%0A&audit_keep_days=30&timezone=Europe%2FBerlin"
+         &allowed_networks=203.0.113.0%2F24%0A&audit_keep_days=30&timezone=Europe%2FBerlin\
+         &acme_email=ops%40example.com\
+         &acme_directory=https%3A%2F%2Facme-staging-v02.api.letsencrypt.org%2Fdirectory"
     );
     let response = send(&app, post_form("/settings/save", &body, Some(&cookie))).await;
     if response.status() != 303 {
@@ -12435,6 +13895,11 @@ async fn saving_settings_sends_the_rendered_file_to_the_daemon_and_swaps_the_pol
     assert!(raw.contains("session_hours = 8"), "{raw}");
     assert!(raw.contains("listen = \"127.0.0.1:9444\""), "{raw}");
     assert!(raw.contains("203.0.113.0/24"), "{raw}");
+    assert!(raw.contains("acme_email = \"ops@example.com\""), "{raw}");
+    assert!(
+        raw.contains("acme_directory = \"https://acme-staging-v02.api.letsencrypt.org/directory\""),
+        "{raw}"
+    );
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         before,
@@ -12480,11 +13945,15 @@ async fn the_settings_form_posts_to_the_route_that_saves() {
     assert_eq!(response.status(), 200);
     let body = body_text(response).await;
     let actions = post_form_actions(&body);
-    // The shell's logout button posts too; the settings form is the page's own.
-    let action = actions.last().cloned().unwrap_or_default();
-    assert_eq!(
-        action, "/settings/save",
+    // The shell's logout button posts too, and the ACME account button has its
+    // own route — the save form is the one this test submits.
+    assert!(
+        actions.contains(&"/settings/save".to_string()),
         "the form has to post where the POST route is: {actions:?}"
+    );
+    assert!(
+        actions.contains(&"/settings/acme-account".to_string()),
+        "the account button needs its own POST route: {actions:?}"
     );
     assert!(
         !actions.contains(&"/settings".to_string()),
@@ -12492,8 +13961,9 @@ async fn the_settings_form_posts_to_the_route_that_saves() {
     );
 
     // Exactly the browser's request: the action from the markup.
+    let action = "/settings/save";
     let form = format!("csrf={csrf}&listen=127.0.0.1%3A9444&session_hours=8&password_min_len=14");
-    let response = send(&app, post_form(&action, &form, Some(&cookie))).await;
+    let response = send(&app, post_form(action, &form, Some(&cookie))).await;
     assert_eq!(response.status(), 303, "{}", location(&response));
     assert_eq!(location(&response), "/settings?ok=saved");
     let raw = recorded
@@ -12505,6 +13975,285 @@ async fn the_settings_form_posts_to_the_route_that_saves() {
         })
         .expect("no ConfigWrite reached the daemon");
     assert!(raw.contains("session_hours = 8"), "{raw}");
+    daemon.abort();
+}
+
+/// Clearing the two fields is how ACME is switched off again — the keys have to
+/// disappear from the file, not turn into empty strings the loader rejects.
+#[tokio::test]
+async fn emptying_the_acme_fields_removes_the_keys() {
+    let (dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let token = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={token}");
+    let csrf = csrf_for_session(&state, &token);
+    let path = dir.path().join("panel.toml");
+    use_config_file(&state, &path);
+    std::fs::write(
+        &path,
+        "profile = \"local-nginx\"\nacme_email = \"alt@example.com\"\n\
+         acme_directory = \"https://acme-staging-v02.api.letsencrypt.org/directory\"\n",
+    )
+    .unwrap();
+
+    let body = format!("csrf={csrf}&listen=127.0.0.1%3A8444&session_hours=8&password_min_len=14");
+    let response = send(&app, post_form("/settings/save", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 303, "{}", location(&response));
+
+    let raw = recorded
+        .requests()
+        .into_iter()
+        .find_map(|request| match request {
+            panel_ipc::Request::ConfigWrite { body } => Some(body),
+            _ => None,
+        })
+        .expect("no ConfigWrite reached the daemon");
+    assert!(!raw.contains("acme_email"), "the key is gone: {raw}");
+    assert!(!raw.contains("acme_directory"), "the key is gone: {raw}");
+    daemon.abort();
+}
+
+/// A broken address would only fail at the first order, so the page refuses it
+/// before anything is rendered or written.
+#[tokio::test]
+async fn a_broken_acme_address_never_reaches_the_daemon() {
+    let (dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let token = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={token}");
+    let csrf = csrf_for_session(&state, &token);
+    let path = dir.path().join("panel.toml");
+    use_config_file(&state, &path);
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    let body = format!(
+        "csrf={csrf}&listen=127.0.0.1%3A8444&session_hours=8&password_min_len=14\
+         &acme_email=kein-at"
+    );
+    let response = send(&app, post_form("/settings/save", &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 422);
+    let text = body_text(response).await;
+    assert!(text.contains("E-Mail-Adresse"), "{text}");
+    assert!(
+        !recorded
+            .requests()
+            .iter()
+            .any(|request| matches!(request, panel_ipc::Request::ConfigWrite { .. })),
+        "nothing may be written for a rejected form"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    daemon.abort();
+}
+
+/// The account button is a separate network call: it sends the address it finds
+/// in `panel.toml` to the CA account that exists, leaves the file alone and says
+/// so on the page it returns to.
+#[tokio::test]
+async fn the_account_button_updates_the_ca_account_and_is_audited() {
+    let (dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let token = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={token}");
+    let csrf = csrf_for_session(&state, &token);
+    use_config_file(&state, &dir.path().join("panel.toml"));
+
+    let form = format!("csrf={csrf}");
+    let response = send(
+        &app,
+        post_form("/settings/acme-account", &form, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303, "{}", location(&response));
+    assert_eq!(location(&response), "/settings?ok=acme");
+
+    let requests = recorded.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|request| matches!(request, panel_ipc::Request::AcmeAccountUpdate)),
+        "the update has to reach the daemon: {requests:?}"
+    );
+    // The address is already in the file; a save would rewrite it for nothing and
+    // make the button look like a second save.
+    assert!(
+        !requests
+            .iter()
+            .any(|request| matches!(request, panel_ipc::Request::ConfigWrite { .. })),
+        "the button must not rewrite panel.toml: {requests:?}"
+    );
+
+    let filter = AuditFilter {
+        action: Some("acme_account_update"),
+        ..Default::default()
+    };
+    let rows = state.db.audit_page(&filter, 10, 0).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0].target.as_deref(),
+        Some("https://acme-v02.api.letsencrypt.org/directory")
+    );
+    assert!(
+        rows[0]
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("mailto:ops@example.com"),
+        "the audit entry names the address: {rows:?}"
+    );
+    assert_eq!(rows[0].actor, USER);
+
+    // Fixed feedback, not a reflection of the query string.
+    let response = send(&app, get_with("/settings?ok=acme", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let body = body_text(response).await;
+    assert!(
+        body.contains("Konto bei der Zertifizierungsstelle aktualisiert"),
+        "{body}"
+    );
+    daemon.abort();
+}
+
+/// A refusal is the daemon's text, it changes nothing and it is not audited:
+/// only a request that reached the CA is worth an entry.
+#[tokio::test]
+async fn a_refused_account_update_explains_why_and_changes_nothing() {
+    let (dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::RejectAcmeAccount).await;
+    let app = routes::router(Arc::clone(&state));
+    let token = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={token}");
+    let csrf = csrf_for_session(&state, &token);
+    use_config_file(&state, &dir.path().join("panel.toml"));
+
+    let form = format!("csrf={csrf}");
+    let response = send(
+        &app,
+        post_form("/settings/acme-account", &form, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+    let text = body_text(response).await;
+    assert!(
+        text.contains("Die Kontaktadresse wurde nicht geändert"),
+        "{text}"
+    );
+    assert!(
+        text.contains("acme-staging-v02.api.letsencrypt.org"),
+        "the daemon names the CA the account belongs to: {text}"
+    );
+
+    let filter = AuditFilter {
+        action: Some("acme_account_update"),
+        ..Default::default()
+    };
+    assert!(
+        state
+            .db
+            .audit_page(&filter, 10, 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a refused request must not look like a change"
+    );
+    daemon.abort();
+}
+
+/// A fresh install has no account file. That is not an error, and the page has
+/// to say what happens instead of pretending something was updated.
+#[tokio::test]
+async fn without_an_account_the_button_says_what_happens_instead() {
+    let (dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::NoAcmeAccount).await;
+    let app = routes::router(Arc::clone(&state));
+    let token = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={token}");
+    let csrf = csrf_for_session(&state, &token);
+    use_config_file(&state, &dir.path().join("panel.toml"));
+
+    let form = format!("csrf={csrf}");
+    let response = send(
+        &app,
+        post_form("/settings/acme-account", &form, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let text = body_text(response).await;
+    assert!(text.contains("gibt es noch kein Konto"), "{text}");
+    assert!(text.contains("ersten Ausstellung"), "{text}");
+
+    let filter = AuditFilter {
+        action: Some("acme_account_update"),
+        ..Default::default()
+    };
+    assert!(
+        state
+            .db
+            .audit_page(&filter, 10, 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing happened, so nothing is recorded"
+    );
+    daemon.abort();
+}
+
+/// The button triggers a call at a third party, so it is admin-only and needs
+/// the token like every other write.
+#[tokio::test]
+async fn the_account_button_is_admin_only_and_needs_the_token() {
+    let (dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let token = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={token}");
+    let csrf = csrf_for_session(&state, &token);
+    use_config_file(&state, &dir.path().join("panel.toml"));
+
+    let form = format!("csrf={csrf}");
+    let response = send(&app, post_form("/settings/acme-account", &form, None)).await;
+    assert_eq!(response.status(), 303, "no session: to the login");
+    assert_eq!(location(&response), "/login");
+
+    let viewer = session_for(&state, "leser", "viewer").await;
+    // The viewer's own token, so the refusal is the role and not the CSRF gate.
+    let viewer_token = viewer
+        .strip_prefix(&format!("{SESSION_COOKIE}="))
+        .unwrap_or(&viewer);
+    let viewer_csrf = csrf_for_session(&state, viewer_token);
+    let response = send(
+        &app,
+        post_form(
+            "/settings/acme-account",
+            &format!("csrf={viewer_csrf}"),
+            Some(&viewer),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 403, "a viewer may not call the CA");
+
+    let response = send(
+        &app,
+        post_form("/settings/acme-account", "csrf=falsch", Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 400, "a wrong token is a refusal");
+
+    let requests = recorded.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|request| matches!(request, panel_ipc::Request::AcmeAccountUpdate)),
+        "none of the three requests may reach the daemon: {requests:?}"
+    );
     daemon.abort();
 }
 
@@ -12539,6 +14288,9 @@ async fn every_rendered_post_form_targets_a_post_route() {
         "/sites/demo/php",
         "/sites/demo/protect",
         "/sites/demo/sftp",
+        // Offers the certificate import form; a wrong CSRF token is a 400, a
+        // wrong path would be the finding this test looks for.
+        "/sites/demo/certificate",
         "/databases",
     ];
     let mut checked = 0;
@@ -14184,6 +15936,271 @@ async fn a_viewer_may_read_the_security_page() {
     assert_eq!(response.status(), 200);
     let html = body_text(response).await;
     assert!(html.contains("tls-every-site"), "{html}");
+
+    daemon.abort();
+}
+
+/// Der Weg, den ein Operator geht: anlegen, Passwort steht in der Tabelle,
+/// rotieren ersetzt es.
+#[tokio::test]
+async fn a_postgres_database_is_created_stored_and_rotated() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let response = send(
+        &app,
+        post_form(
+            "/databases/postgres/create",
+            &format!("csrf={csrf}&name=demo"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/databases/postgres?ok=created");
+    assert!(recorded.requests().contains(&Request::PostgresCreate {
+        name: "demo".into()
+    }));
+
+    let rows = state.db.pg_databases().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "site_demo");
+    assert_eq!(rows[0].db_role, "s_demo");
+    assert_eq!(rows[0].password, "pg-passwort-platzhalter");
+
+    // Die Übersicht zeigt Passwort, Verbindungen und die Knöpfe.
+    let page = send(&app, get_with("/databases/postgres", &cookie)).await;
+    assert_eq!(page.status(), 200);
+    let html = body_text(page).await;
+    assert!(html.contains("pg-passwort-platzhalter"), "{html}");
+    assert!(
+        html.contains("action=\"/databases/postgres/rotate\""),
+        "{html}"
+    );
+    assert!(
+        html.contains("href=\"/databases/postgres/dump?database=site_demo\""),
+        "{html}"
+    );
+    assert!(html.contains("<h2>Verbindungen</h2>"), "{html}");
+    assert!(html.contains("SELECT * FROM orders"), "{html}");
+    assert!(html.contains("<code>4242</code>"), "{html}");
+    // Der Zustand, in dem die Seite wirklich arbeitet: kein Warnkasten.
+    assert!(!html.contains("nicht installiert"), "{html}");
+
+    let response = send(
+        &app,
+        post_form(
+            "/databases/postgres/rotate",
+            &format!("csrf={csrf}&database=site_demo"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/databases/postgres?ok=rotated");
+    let rows = state.db.pg_databases().await.unwrap();
+    assert_eq!(rows[0].password, "pg-neues-passwort");
+
+    daemon.abort();
+}
+
+/// Ein leerer Name darf nicht bis zum Daemon durchrutschen.
+#[tokio::test]
+async fn an_empty_postgres_name_is_rejected_by_the_page() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    let response = send(
+        &app,
+        post_form(
+            "/databases/postgres/create",
+            &format!("csrf={csrf}&name=%20%20"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+    assert!(html.contains("Bitte einen Namen"), "{html}");
+    assert!(
+        recorded
+            .requests()
+            .iter()
+            .all(|request| !matches!(request, Request::PostgresCreate { .. })),
+        "ein leerer Name ist keine Anfrage an die Datenbank"
+    );
+
+    daemon.abort();
+}
+
+/// Detailseite: Tabellen einer Panel-Datenbank; fremde Namen sind 404,
+/// weil sie keine Zeile im Panel haben.
+#[tokio::test]
+async fn a_postgres_detail_page_shows_tables_and_hides_foreign_databases() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    state
+        .db
+        .save_pg_database("site_demo", "s_demo", "geheim", unix_now())
+        .await
+        .unwrap();
+
+    let page = send(
+        &app,
+        get_with("/databases/postgres/detail?database=site_demo", &cookie),
+    )
+    .await;
+    assert_eq!(page.status(), 200);
+    let html = body_text(page).await;
+    assert!(
+        html.contains("PostgreSQL · <code>site_demo</code>"),
+        "{html}"
+    );
+    assert!(html.contains("<code>orders</code>"), "{html}");
+    assert!(html.contains(">1204<"), "{html}");
+    assert!(html.contains("<code>public.users</code>"), "{html}");
+
+    // `postgres` gibt es im Cluster, aber nicht im Panel.
+    let page = send(
+        &app,
+        get_with("/databases/postgres/detail?database=postgres", &cookie),
+    )
+    .await;
+    assert_eq!(page.status(), 404);
+    let page = send(&app, get_with("/databases/postgres/detail", &cookie)).await;
+    assert_eq!(page.status(), 404);
+
+    daemon.abort();
+}
+
+/// Der Dump ist ein Download und ein Sicherheitsereignis im Audit-Log.
+#[tokio::test]
+async fn a_postgres_dump_is_a_download_and_lands_in_the_audit_log() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+
+    state
+        .db
+        .save_pg_database("site_demo", "s_demo", "geheim", unix_now())
+        .await
+        .unwrap();
+
+    let response = send(
+        &app,
+        get_with("/databases/postgres/dump?database=site_demo", &cookie),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let disposition = response
+        .headers()
+        .get("content-disposition")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(disposition.contains("site_demo.sql"), "{disposition}");
+    let body = body_text(response).await;
+    assert!(body.contains("CREATE TABLE orders"), "{body}");
+
+    let audit = state
+        .db
+        .audit_page(
+            &crate::db::AuditFilter {
+                action: Some("postgres_dump"),
+                ..Default::default()
+            },
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit.len(), 1, "a copy of the data is a security event");
+
+    daemon.abort();
+}
+
+/// Löschen geht über eine Bestätigungsseite, und erst der POST räumt auf.
+#[tokio::test]
+async fn dropping_a_postgres_database_needs_a_confirmation_page() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+
+    state
+        .db
+        .save_pg_database("site_demo", "s_demo", "geheim", unix_now())
+        .await
+        .unwrap();
+
+    let page = send(
+        &app,
+        get_with("/databases/postgres/delete?database=site_demo", &cookie),
+    )
+    .await;
+    assert_eq!(page.status(), 200);
+    let html = body_text(page).await;
+    assert!(html.contains("Endgültig löschen"), "{html}");
+    // Noch steht die Zeile.
+    assert_eq!(state.db.pg_databases().await.unwrap().len(), 1);
+
+    let response = send(
+        &app,
+        post_form(
+            "/databases/postgres/drop",
+            &format!("csrf={csrf}&database=site_demo"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/databases/postgres?ok=dropped");
+    assert!(state.db.pg_databases().await.unwrap().is_empty());
+
+    daemon.abort();
+}
+
+/// Passwörter stehen auf der Übersicht: ein Leser kommt hier nicht weiter.
+#[tokio::test]
+async fn only_a_writer_sees_the_postgres_pages() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    bootstrap(&app).await;
+    state
+        .db
+        .save_pg_database("site_demo", "s_demo", "geheim", unix_now())
+        .await
+        .unwrap();
+
+    let viewer = session_for(&state, "leser", "viewer").await;
+    for path in [
+        "/databases/postgres",
+        "/databases/postgres/detail?database=site_demo",
+        "/databases/postgres/delete?database=site_demo",
+        "/databases/postgres/dump?database=site_demo",
+    ] {
+        let response = send(&app, get_with(path, &viewer)).await;
+        assert_eq!(response.status(), 403, "{path}");
+    }
 
     daemon.abort();
 }

@@ -132,6 +132,13 @@ pub struct Settings {
     pub audit_keep_days: Option<u32>,
     /// IANA name such as `Europe/Berlin`; empty keeps the host's zone.
     pub timezone: String,
+    /// Contact address of the ACME account; empty disables Let's Encrypt.
+    ///
+    /// The daemon registers the CA account with this address, so it is the
+    /// one value an operator has to fill in before `tls = "acme"` works.
+    pub acme_email: String,
+    /// CA directory URL; empty means Let's Encrypt production.
+    pub acme_directory: String,
 }
 
 impl Settings {
@@ -144,6 +151,8 @@ impl Settings {
             allowed_networks: config.allowed_networks.clone(),
             audit_keep_days: config.audit_keep_days,
             timezone: config.timezone.clone(),
+            acme_email: config.acme_email.clone().unwrap_or_default(),
+            acme_directory: config.acme_directory.clone().unwrap_or_default(),
         }
     }
 
@@ -180,6 +189,35 @@ impl Settings {
         }
         for raw in &self.allowed_networks {
             Net::parse(raw)?;
+        }
+
+        // ACME: the address ends up in a `mailto:` the CA stores, so it is
+        // checked with the same rule the loader uses. A directory without an
+        // address is allowed but pointless — the page says so instead of
+        // refusing a half-configured file the operator may still be editing.
+        let email = self.acme_email.trim();
+        if !email.is_empty() && (email.len() > 254 || !crate::config::valid_mail_address(email)) {
+            return Err(SystemError::Invalid(format!(
+                "`{email}` ist keine gültige E-Mail-Adresse. Erwartet wird etwas wie admin@example.com."
+            )));
+        }
+        let directory = self.acme_directory.trim();
+        if !directory.is_empty() {
+            if !directory.starts_with("https://") {
+                return Err(SystemError::Invalid(
+                    "Die ACME-Directory-URL muss mit https:// beginnen; Let's Encrypt stellt \
+                     https://acme-v02.api.letsencrypt.org/directory bereit."
+                        .into(),
+                ));
+            }
+            if directory
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(SystemError::Invalid(
+                    "Die ACME-Directory-URL darf keine Leerzeichen enthalten.".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -252,6 +290,23 @@ impl Settings {
             doc.remove("allowed_networks");
         } else {
             doc["allowed_networks"] = toml_edit::value(ranges);
+        }
+
+        // An empty field removes the key: `acme()` treats a missing address as
+        // "Let's Encrypt is off", and a blank string would be refused on the
+        // next start. The EAB pair stays untouched — its HMAC is a secret and
+        // never travels through this form.
+        let email = self.acme_email.trim();
+        if email.is_empty() {
+            doc.remove("acme_email");
+        } else {
+            doc["acme_email"] = toml_edit::value(email);
+        }
+        let directory = self.acme_directory.trim();
+        if directory.is_empty() {
+            doc.remove("acme_directory");
+        } else {
+            doc["acme_directory"] = toml_edit::value(directory);
         }
 
         Ok(doc.to_string())
@@ -459,6 +514,8 @@ mod tests {
             allowed_networks: vec!["203.0.113.0/24".into(), "10.1.2.3".into()],
             audit_keep_days: Some(90),
             timezone: "Europe/Berlin".into(),
+            acme_email: String::new(),
+            acme_directory: String::new(),
         }
     }
 
@@ -579,6 +636,99 @@ mod tests {
         let mut bad = settings();
         bad.allowed_networks = vec!["keine-ip".into()];
         assert!(bad.validate().is_err());
+    }
+
+    /// The ACME fields go through the form, so the page has to refuse what the
+    /// loader would refuse on the next start — a broken address would otherwise
+    /// only surface when the first certificate order fails.
+    #[test]
+    fn refuses_broken_acme_values() {
+        let mut bad = settings();
+        bad.acme_email = "admin".into();
+        assert!(bad.validate().is_err());
+
+        let mut bad = settings();
+        bad.acme_email = "admin@".into();
+        assert!(bad.validate().is_err());
+
+        let mut bad = settings();
+        bad.acme_email = "a@b.example\nroot".into();
+        assert!(bad.validate().is_err());
+
+        let mut bad = settings();
+        bad.acme_email = "admin@example.com".into();
+        bad.acme_directory = "http://acme.example/directory".into();
+        assert!(bad.validate().is_err(), "plain http is not an ACME CA");
+
+        let mut bad = settings();
+        bad.acme_directory = "https://acme.example/dir ectory".into();
+        assert!(bad.validate().is_err());
+
+        // An empty address is the documented way to switch Let's Encrypt off.
+        let mut off = settings();
+        off.acme_email = String::new();
+        assert!(off.validate().is_ok());
+    }
+
+    /// The values the operator types on `/settings` have to end up in the file
+    /// in the shape `Config::load` + `Config::acme()` expect: trimmed, and gone
+    /// again when the field is cleared.
+    #[test]
+    fn acme_settings_survive_the_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("panel.toml");
+
+        let mut wanted = settings();
+        wanted.acme_email = " ops@example.com ".into();
+        wanted.acme_directory = format!(" {} ", crate::acme::LETS_ENCRYPT_STAGING);
+        wanted.write(&path, Some("production")).unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("acme_email = \"ops@example.com\""), "{raw}");
+
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.acme_email.as_deref(), Some("ops@example.com"));
+        let acme = loaded.acme().expect("an address enables ACME");
+        assert_eq!(acme.email.as_deref(), Some("ops@example.com"));
+        assert_eq!(acme.directory, crate::acme::LETS_ENCRYPT_STAGING);
+
+        let mut cleared = wanted.clone();
+        cleared.acme_email = String::new();
+        cleared.acme_directory = String::new();
+        cleared.write(&path, Some("production")).unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("acme_email"), "{raw}");
+        assert!(!raw.contains("acme_directory"), "{raw}");
+        let loaded = Config::load(&path).unwrap();
+        assert!(loaded.acme().is_none(), "no address, no ACME");
+    }
+
+    /// The EAB HMAC key is a secret and never part of the form; a save must not
+    /// drop it just because the page only knows about the address.
+    #[test]
+    fn a_save_keeps_the_external_account_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("panel.toml");
+        std::fs::write(
+            &path,
+            "profile = \"production\"\nacme_eab_kid = \"kid-42\"\n\
+             acme_eab_hmac = \"c2VjcmV0LXNlY3JldC1zZWNyZXQ\"\n",
+        )
+        .unwrap();
+
+        let mut wanted = settings();
+        wanted.acme_email = "ops@example.com".into();
+        wanted.write(&path, Some("production")).unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("acme_eab_kid = \"kid-42\""), "{raw}");
+        assert!(
+            raw.contains("acme_eab_hmac = \"c2VjcmV0LXNlY3JldC1zZWNyZXQ\""),
+            "{raw}"
+        );
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.acme_eab_kid.as_deref(), Some("kid-42"));
     }
 
     #[test]

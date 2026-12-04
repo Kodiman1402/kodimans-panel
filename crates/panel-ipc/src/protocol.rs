@@ -213,6 +213,61 @@ pub enum Request {
     /// directories that hold a `fullchain.pem` are reported, because those are
     /// the ones nginx serves.
     CertificateList,
+    /// Install a certificate pair the operator uploaded.
+    ///
+    /// Write. The daemon checks the chain, the key/certificate match and the
+    /// expiry in a staging directory first and only then replaces
+    /// `<ssl>/<slug>/{fullchain,privkey}.pem`; until that point the pair nginx
+    /// serves today stays untouched. The site row switches to
+    /// `tls = "imported"` in the web layer, which also re-renders the vhost.
+    ///
+    /// The pair is capped at `MAX_IMPORTED_PEM_BYTES` per field.
+    CertificateImport {
+        slug: String,
+        fullchain: String,
+        privkey: String,
+    },
+    /// Re-send the panel's contact address to the ACME account that exists.
+    ///
+    /// Write (network). `/settings` writes `acme_email` into `panel.toml` and the
+    /// daemon swaps its issuer, but an account the CA has already seen keeps the
+    /// address it was registered with: RFC 8555 §7.3.2 replaces `contact` with a
+    /// `POST` to the account URL. That call stays out of the save path — a save
+    /// must not depend on the CA being reachable — and behind its own button.
+    ///
+    /// An account file whose recorded directory differs from the configured
+    /// `acme_directory` is refused: the stored credentials address the CA that
+    /// issued them, so the update would edit the other endpoint's record.
+    AcmeAccountUpdate,
+    /// Start a dns-01 order and hand out the TXT records it needs.
+    ///
+    /// Write (network). Used for wildcard domains, which no CA can validate
+    /// over HTTP. The daemon creates the order, stores it below
+    /// `<ssl>/<slug>/acme-pending.json` and answers with the names and values
+    /// an operator has to publish; nothing is confirmed to the CA yet, because
+    /// a failed validation costs a rate-limited attempt.
+    ///
+    /// The order stays open across page loads: [`Request::CertificateStatus`]
+    /// reports the records until [`Request::AcmeDnsFinish`] completes or a new
+    /// start replaces it.
+    AcmeDnsStart {
+        slug: String,
+        /// Domains to certify; the daemon re-validates every one of them.
+        domains: Vec<String>,
+    },
+    /// The TXT records are published: validate and install the pair.
+    ///
+    /// Write (network). The order is resumed by its stored URL, the TXT values
+    /// are recomputed and compared with the ones that were handed out (they
+    /// depend on the account key and the order's tokens), then the daemon asks
+    /// the CA to validate, finalises and writes
+    /// `<ssl>/<slug>/{fullchain,privkey}.pem`.
+    ///
+    /// Rendering the vhost stays with the caller: `panel-web` re-applies the
+    /// site afterwards, which also records the new TLS state in the row.
+    AcmeDnsFinish {
+        slug: String,
+    },
     /// List the files in the backup directory.
     ///
     /// Read-only. `/var/backups/kodimans-panel` is `0700 root`, so the
@@ -362,6 +417,88 @@ pub enum Request {
     /// request itself runs over that connection. Deactivating always works.
     FirewallToggle {
         enabled: bool,
+    },
+    /// PostgreSQL: is the server there, which version, which databases?
+    ///
+    /// Read-only and never an error: a missing `psql` is `available: false`, a
+    /// server that does not answer is `reachable: false` with the reason in
+    /// `note`. The page keeps working either way — MariaDB is the engine the
+    /// panel manages, PostgreSQL is shown so an operator does not have to
+    /// guess whether it is running.
+    PostgresStatus,
+    /// Create a PostgreSQL database and its role.
+    ///
+    /// `name` is the **short** name the operator typed (`shop`); the daemon
+    /// derives `site_shop` and `s_shop` with the same convention as MariaDB, so
+    /// the panel can tell its own databases from `postgres` and anything else
+    /// on the cluster. The generated password comes back once — the page stores
+    /// it in `pg_databases`.
+    PostgresCreate {
+        name: String,
+    },
+    /// A new password for a panel-owned PostgreSQL role.
+    ///
+    /// Both names are sent and checked against each other: the database must be
+    /// `site_<stem>` and the role `s_<stem>`. A request therefore cannot give a
+    /// foreign role a new password.
+    PostgresRotate {
+        database: String,
+        role: String,
+    },
+    /// Drop a panel-owned database **and** its role.
+    ///
+    /// `DROP DATABASE` leaves the role behind; dropping the role first fails
+    /// while it still owns objects. The daemon runs the order that works.
+    PostgresDrop {
+        database: String,
+        role: String,
+    },
+    /// Tables and sizes of one panel-owned database.
+    PostgresTables {
+        database: String,
+    },
+    /// Connections of the whole PostgreSQL cluster (read-only).
+    PostgresActivity,
+    /// `pg_dump` of one panel-owned database, for the download button.
+    PostgresDump {
+        database: String,
+    },
+    /// Answer ping requests from outside, or stop answering them.
+    ///
+    /// `ufw deny icmp` cannot do this: the rule would land in `ufw-user-input`,
+    /// which runs *after* `ufw-before-input`, where ufw's own ACCEPT for
+    /// `echo-request` sits. The daemon therefore maintains a managed block in
+    /// `/etc/ufw/before.rules` (`panel_system::ufwfiles`) and reloads ufw.
+    ///
+    /// `available: false` in the report means the host has no
+    /// `/etc/ufw/before.rules`; the page then explains it and offers nothing.
+    FirewallIcmp {
+        echo_request: bool,
+    },
+    /// Forward one public port to an address in the internal network (DNAT).
+    ///
+    /// `proto` is `tcp` or `udp` — a port needs a protocol. `to` is an IPv4
+    /// address; the daemon refuses loopback, multicast and link-local targets.
+    /// `masquerade` rewrites the source address for the target, which is
+    /// needed when the target cannot reach the client itself.
+    FirewallForwardAdd {
+        proto: String,
+        port: u16,
+        to: String,
+        to_port: u16,
+        #[serde(default)]
+        masquerade: bool,
+        #[serde(default)]
+        iface: Option<String>,
+    },
+    /// Delete one forwarding rule previously added.
+    ///
+    /// Identified by public port, protocol and target port; an unknown rule is
+    /// an error, so a stale page cannot claim it removed something.
+    FirewallForwardRemove {
+        proto: String,
+        port: u16,
+        to_port: u16,
     },
     /// Jails, their counters and the banned addresses (`fail2ban-client`).
     ///
@@ -766,6 +903,30 @@ pub enum Request {
         version: String,
         settings: PhpSettingsReport,
     },
+    /// The modules of every installed PHP version (`/php`).
+    ///
+    /// Read from `dpkg-query`, so the page shows what the package manager has.
+    /// A host without apt answers `available: false` with no versions.
+    PhpExtensions,
+    /// Install one module from the panel's allowlist and reload `php<v>-fpm`.
+    ///
+    /// `module` is validated against [`panel_system::phpext::MODULES`]; a name
+    /// outside that list is a validation error, never a package to install.
+    PhpExtensionInstall {
+        version: String,
+        module: String,
+    },
+    /// Run `ping` or `traceroute` against one target (`/net`).
+    ///
+    /// `kind` is `ping` or `traceroute`; `target` is an address or a host name.
+    /// The daemon validates both and never passes a form value as a flag. A
+    /// probe that hits its timeout answers with `timed_out: true` — that is a
+    /// result, not an error. Distinguished from [`Request::NetProbe`], which
+    /// resolves a name or opens one TCP connection.
+    NetDiagnose {
+        kind: String,
+        target: String,
+    },
     /// Directory protection of one site (realm and user names, never hashes).
     ProtectStatus {
         slug: String,
@@ -1148,6 +1309,24 @@ pub enum Response {
     Logs(SiteLogsReport),
     Certificate(CertificateReport),
     Certificates(CertificateListReport),
+    /// The CA accepted the contact set of the panel-wide account (see
+    /// [`Request::AcmeAccountUpdate`]).
+    AcmeAccountUpdated {
+        /// `false` when no account exists yet: the next order registers one with
+        /// the current address, so there was nothing to update.
+        registered: bool,
+        /// Addresses now registered, as `mailto:` URIs; empty without an account.
+        contacts: Vec<String>,
+        /// CA directory the update went to (the configured one).
+        directory: String,
+    },
+    /// A dns-01 order is open (see [`Request::AcmeDnsStart`]).
+    AcmeDnsChallenge {
+        slug: String,
+        /// Names and values to publish; empty when the CA reused a recent
+        /// validation and has nothing to ask for.
+        records: Vec<DnsTxtRecord>,
+    },
     Backups(BackupListReport),
     /// `panel-backup.service` accepted the job.
     BackupStarted {
@@ -1183,6 +1362,22 @@ pub enum Response {
     CronRuns(Vec<CronRunReport>),
     /// The firewall after a read or a mutation.
     Firewall(FirewallReport),
+    /// PostgreSQL state (see [`Request::PostgresStatus`]).
+    Postgres(PostgresReport),
+    /// A PostgreSQL database and its role were created (or repaired).
+    PostgresCreated(PostgresAccessReport),
+    /// The PostgreSQL role has a new password.
+    PostgresRotated(PostgresAccessReport),
+    /// Database and role are gone (or never existed).
+    PostgresDropped {
+        database: String,
+    },
+    /// Tables of one panel-owned PostgreSQL database.
+    PostgresTables(PostgresTablesReport),
+    /// Connections of the PostgreSQL cluster (see [`Request::PostgresActivity`]).
+    PostgresActivity(PostgresActivityReport),
+    /// The `pg_dump` script of one panel-owned database.
+    PostgresDump(PostgresDumpReport),
     /// The jails after a read or a mutation (see [`Request::JailStatus`]).
     Jails(JailReport),
     /// Notification settings and the topics that are currently announced.
@@ -1266,6 +1461,11 @@ pub enum Response {
     },
     /// The PHP pool values of one site (see [`Request::PhpSettings`]).
     Php(PhpReport),
+    /// The PHP modules of every installed version (see
+    /// [`Request::PhpExtensions`]).
+    PhpExtensions(PhpExtensionsReport),
+    /// The output of one `ping`/`traceroute` (see [`Request::NetDiagnose`]).
+    NetDiagnose(NetProbeReport),
     /// Directory protection of one site, after a read or a mutation.
     Protect(ProtectReport),
     /// The project unit of one site (see [`Request::ProjectStatus`]).
@@ -1868,6 +2068,58 @@ pub struct PhpReport {
     pub active: bool,
     /// `true` when `php-fpm` was reloaded after a write (production only).
     pub reloaded: bool,
+}
+
+/// Result of [`Request::NetDiagnose`].
+///
+/// The text is stdout and stderr of the tool, capped by the daemon; the page
+/// escapes it and shows it in a `<pre>`. `timed_out` is a result, not an error:
+/// "the target does not answer" is what the operator asked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetProbeReport {
+    /// `ping` or `traceroute`.
+    pub kind: String,
+    /// The target as the daemon accepted it.
+    pub target: String,
+    /// `false` when the tool is not installed on this host.
+    pub available: bool,
+    pub output: String,
+    pub exit: Option<i32>,
+    pub timed_out: bool,
+    /// The output was longer than the daemon's cap and was cut.
+    pub truncated: bool,
+}
+
+/// Result of [`Request::PhpExtensions`] and [`Request::PhpExtensionInstall`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhpExtensionsReport {
+    /// `false` when `apt-get`/`dpkg-query` are missing: the page then explains
+    /// that modules cannot be read or installed on this host.
+    pub available: bool,
+    /// One entry per installed PHP version, ascending.
+    pub versions: Vec<PhpVersionModulesReport>,
+    /// Module the call installed. `None` for a read and for a module that was
+    /// already there — the page must not claim it did something.
+    pub installed_now: Option<String>,
+    /// `false` after an install means `php-fpm` did not reload, so the workers
+    /// still run without the module.
+    pub reloaded: bool,
+}
+
+/// The modules of one installed version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhpVersionModulesReport {
+    pub version: String,
+    pub modules: Vec<PhpModuleReport>,
+}
+
+/// One module the panel offers, and whether the package manager has it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhpModuleReport {
+    pub name: String,
+    /// The Debian package (`php8.3-gd`), so the page can name what it installs.
+    pub package: String,
+    pub installed: bool,
 }
 
 /// Result of the `Request::Protect*` calls.
@@ -2530,6 +2782,17 @@ pub enum CertState {
     Valid,
 }
 
+/// One TXT record an operator has to publish for a dns-01 order.
+///
+/// Two records can share a name: `example.com` and `*.example.com` both ask for
+/// `_acme-challenge.example.com`, with different values. A zone that already has
+/// a TXT record at that name must keep it and add the second one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsTxtRecord {
+    pub name: String,
+    pub value: String,
+}
+
 /// Result of `Request::CertificateStatus` / one row of `CertificateList`.
 ///
 /// `days_left` is `None` when the file could not be read; `error` then says
@@ -2559,6 +2822,17 @@ pub struct CertificateReport {
     pub managed: bool,
     /// Why the certificate could not be read (`state == unreadable`).
     pub error: Option<String>,
+    /// `true` when the pair was obtained over dns-01: the background renewer
+    /// leaves it alone, because nobody would publish the TXT record. `false`
+    /// for http-01 pairs, imported and self-signed ones.
+    #[serde(default)]
+    pub dns01: bool,
+    /// Records of an unfinished dns-01 order; empty when none is running.
+    ///
+    /// Sending them with every status keeps the page honest after a reload:
+    /// the values an operator already pasted into their zone are still there.
+    #[serde(default)]
+    pub pending_dns: Vec<DnsTxtRecord>,
 }
 
 /// Result of `Request::CertificateList`.
@@ -3075,6 +3349,136 @@ pub struct FirewallReport {
     pub ssh_port: u16,
     pub rules: Vec<FirewallRuleReport>,
     pub unmanaged: Vec<FirewallUnmanagedReport>,
+    /// Whether the server answers ping requests from outside.
+    ///
+    /// `true` is ufw's own default and needs no managed block; `false` is
+    /// written into `/etc/ufw/before.rules`.
+    #[serde(default = "yes")]
+    pub icmp_echo_request: bool,
+    /// `true` when `/etc/ufw/before.rules` exists — without it neither the
+    /// ping switch nor a forwarding rule can be written.
+    #[serde(default)]
+    pub before_rules: bool,
+    /// Port forwardings the panel manages (DNAT).
+    #[serde(default)]
+    pub forwards: Vec<FirewallForwardReport>,
+}
+
+/// One forwarding rule: one public port, one address in the internal network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallForwardReport {
+    /// `tcp` or `udp`.
+    pub proto: String,
+    /// Port on the public side.
+    pub port: u16,
+    /// IPv4 address the traffic is rewritten to.
+    pub to: String,
+    /// Port on that address.
+    pub to_port: u16,
+    /// The source address is rewritten too (`MASQUERADE`).
+    pub masquerade: bool,
+    /// Incoming interface, or `None` for "any".
+    #[serde(default)]
+    pub iface: Option<String>,
+}
+
+/// `true` for a missing field: an older client that never heard of the ping
+/// switch gets ufw's default instead of a locked-down host.
+fn yes() -> bool {
+    true
+}
+
+/// Result of `Request::PostgresStatus`.
+///
+/// Three states, not two: `available` is about the client (`psql`), `reachable`
+/// about the server. A host without `psql` and a host whose cluster is down
+/// need different advice, and both are a **state**, not an error — the page
+/// keeps working while MariaDB stays the engine the panel manages.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostgresReport {
+    /// `psql` exists on this host.
+    pub available: bool,
+    /// The server answered a query.
+    pub reachable: bool,
+    /// `16.4` from `SELECT version()`, or `None` while unreachable.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Databases on the cluster, sorted by name; empty while unreachable.
+    #[serde(default)]
+    pub databases: Vec<PostgresDatabaseReport>,
+    /// Why the client is unavailable or the server did not answer.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// One database on the PostgreSQL cluster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostgresDatabaseReport {
+    pub name: String,
+    pub owner: String,
+    pub bytes: u64,
+}
+
+/// Result of `Request::PostgresCreate` and `Request::PostgresRotate`.
+///
+/// The password is part of the answer exactly once: the page writes it into
+/// `pg_databases` and shows it there, like the MariaDB credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostgresAccessReport {
+    /// Full database name (`site_<stem>`).
+    pub database: String,
+    /// The role that owns it (`s_<stem>`).
+    pub role: String,
+    pub password: String,
+}
+
+/// One table of a panel-owned PostgreSQL database.
+///
+/// `rows` is the estimate from the last `ANALYZE` (`reltuples`), not a count:
+/// `count(*)` on every table would block the page that is opened to find out
+/// why something is slow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostgresTableReport {
+    pub name: String,
+    pub rows: u64,
+    pub bytes: u64,
+}
+
+/// Result of `Request::PostgresTables`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostgresTablesReport {
+    pub database: String,
+    pub tables: Vec<PostgresTableReport>,
+}
+
+/// One connection of the PostgreSQL cluster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostgresProcessReport {
+    /// Process id, as `pg_terminate_backend` needs it.
+    pub pid: u32,
+    pub user: String,
+    pub database: String,
+    pub state: String,
+    /// Empty for a local connection over the Unix socket.
+    pub client: String,
+    /// Seconds the current statement has been running.
+    pub seconds: u64,
+    pub query: String,
+}
+
+/// Result of `Request::PostgresActivity`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostgresActivityReport {
+    pub processes: Vec<PostgresProcessReport>,
+}
+
+/// Result of `Request::PostgresDump`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostgresDumpReport {
+    pub database: String,
+    /// The script `pg_dump` wrote (`--no-owner --no-acl`, so it fits a fresh
+    /// database where the roles of that day may not exist any more).
+    pub script: String,
 }
 
 /// Result of `Request::JailStatus` and of every fail2ban mutation.
@@ -3632,6 +4036,16 @@ mod tests {
                 action: "ALLOW IN".into(),
                 from: "Anywhere".into(),
             }],
+            icmp_echo_request: false,
+            before_rules: true,
+            forwards: vec![FirewallForwardReport {
+                proto: "tcp".into(),
+                port: 8080,
+                to: "10.0.0.5".into(),
+                to_port: 80,
+                masquerade: true,
+                iface: Some("eth0".into()),
+            }],
         }
     }
 
@@ -3874,6 +4288,9 @@ mod tests {
             ssh_port: 22,
             rules: Vec::new(),
             unmanaged: Vec::new(),
+            icmp_echo_request: true,
+            before_rules: false,
+            forwards: Vec::new(),
         });
         let json = serde_json::to_value(&report).unwrap();
 
@@ -4197,6 +4614,8 @@ mod tests {
             self_signed: false,
             managed: true,
             error: None,
+            dns01: false,
+            pending_dns: Vec::new(),
         };
         let response = Response::Certificates(CertificateListReport {
             certs: vec![report.clone()],
@@ -4211,6 +4630,127 @@ mod tests {
         let single = serde_json::to_value(Response::Certificate(report)).unwrap();
         assert_eq!(single["status"], "certificate");
         assert_eq!(single["data"]["state"], "expiring");
+    }
+
+    #[test]
+    fn certificate_import_roundtrips_with_both_pem_fields() {
+        let request = Request::CertificateImport {
+            slug: "demo".into(),
+            fullchain: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".into(),
+            privkey: "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n".into(),
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["method"], "certificate_import");
+        assert_eq!(json["params"]["slug"], "demo");
+        assert!(json["params"]["fullchain"]
+            .as_str()
+            .unwrap()
+            .starts_with("-----BEGIN CERTIFICATE-----"));
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
+
+        // Both halves are mandatory: a frame with only one of them must not
+        // decode, because the daemon cannot verify half a pair.
+        let partial = serde_json::json!({
+            "method": "certificate_import",
+            "params": { "slug": "demo", "fullchain": "x" }
+        });
+        assert!(serde_json::from_value::<Request>(partial).is_err());
+    }
+
+    /// The dns-01 pair: one call hands out the records, a second finishes the
+    /// order, and the status carries the open records so a reload keeps them.
+    #[test]
+    fn dns_01_orders_start_and_finish_over_the_socket() {
+        let start = Request::AcmeDnsStart {
+            slug: "shop".into(),
+            domains: vec!["*.example.com".into(), "example.com".into()],
+        };
+        let json = serde_json::to_value(&start).unwrap();
+        assert_eq!(json["method"], "acme_dns_start");
+        assert_eq!(json["params"]["domains"][0], "*.example.com");
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), start);
+
+        let finish = Request::AcmeDnsFinish {
+            slug: "shop".into(),
+        };
+        let json = serde_json::to_value(&finish).unwrap();
+        assert_eq!(json["method"], "acme_dns_finish");
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), finish);
+
+        let response = Response::AcmeDnsChallenge {
+            slug: "shop".into(),
+            records: vec![DnsTxtRecord {
+                name: "_acme-challenge.example.com".into(),
+                value: "9Xr1-abc_DEF".into(),
+            }],
+        };
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["status"], "acme_dns_challenge");
+        assert_eq!(
+            json["data"]["records"][0]["name"],
+            "_acme-challenge.example.com"
+        );
+        assert_eq!(serde_json::from_value::<Response>(json).unwrap(), response);
+    }
+
+    #[test]
+    fn a_report_without_the_dns_fields_still_decodes() {
+        // Older daemons and older frames: both new fields are additive.
+        let json = serde_json::json!({
+            "status": "certificate",
+            "data": {
+                "slug": "demo",
+                "dir": "/var/lib/paneld/certs/demo",
+                "fullchain": "/var/lib/paneld/certs/demo/fullchain.pem",
+                "state": "valid",
+                "not_before": null,
+                "not_after": null,
+                "days_left": null,
+                "names": [],
+                "subject": null,
+                "issuer": null,
+                "self_signed": false,
+                "managed": true,
+                "error": null
+            }
+        });
+        let Response::Certificate(report) = serde_json::from_value::<Response>(json).unwrap()
+        else {
+            panic!("expected a certificate report");
+        };
+        assert!(!report.dns01);
+        assert!(report.pending_dns.is_empty());
+    }
+
+    /// The button has no fields — the address comes from `panel.toml`, and the
+    /// answer has to carry enough to tell "updated" from "nothing to update".
+    #[test]
+    fn the_acme_account_update_carries_no_arguments_and_answers_with_the_contacts() {
+        let request = Request::AcmeAccountUpdate;
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["method"], "acme_account_update");
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
+
+        let updated = Response::AcmeAccountUpdated {
+            registered: true,
+            contacts: vec!["mailto:ops@example.com".into()],
+            directory: "https://acme-v02.api.letsencrypt.org/directory".into(),
+        };
+        let json = serde_json::to_value(&updated).unwrap();
+        assert_eq!(json["status"], "acme_account_updated");
+        assert_eq!(json["data"]["contacts"][0], "mailto:ops@example.com");
+        assert_eq!(serde_json::from_value::<Response>(json).unwrap(), updated);
+
+        // A fresh install has no account: that is a state, not an error, and an
+        // empty contact list must survive the trip.
+        let fresh = Response::AcmeAccountUpdated {
+            registered: false,
+            contacts: Vec::new(),
+            directory: "https://acme-staging-v02.api.letsencrypt.org/directory".into(),
+        };
+        let json = serde_json::to_value(&fresh).unwrap();
+        assert_eq!(json["data"]["registered"], false);
+        assert_eq!(serde_json::from_value::<Response>(json).unwrap(), fresh);
     }
 
     /// The daemon builds a path from the slug, so a request without one (or

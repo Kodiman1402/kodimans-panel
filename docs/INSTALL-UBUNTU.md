@@ -274,8 +274,17 @@ curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
 rustc --version                  # >= 1.94
 ```
 
-Wer auf der Ziel-VM selbst baut, braucht dort zusätzlich `build-essential` —
-bequemer ist es, das `.deb` auf der Workstation zu bauen und nur die Datei zu
+Wer auf der Ziel-VM selbst baut, braucht dort zusätzlich
+
+```bash
+sudo apt-get install -y build-essential pkg-config libsqlite3-dev
+```
+
+— `libsqlite3-sys` wird gegen die System-SQLite gelinkt und bringt keine eigene
+mit (`pkg-config`-Feature, kein `bundled`). Ohne `libsqlite3-dev` bricht der
+Build mit „The system library `sqlite3` required by crate `libsqlite3-sys` was
+not found“ ab. Bequemer ist es, das
+`.deb` auf der Workstation zu bauen und nur die Datei zu
 kopieren (`scp dist/kodimans-panel_*.deb host:`). Auf arm64-Macs übernimmt das
 `packaging/proxmox/push-and-test.sh --source` (siehe §9).
 
@@ -318,6 +327,7 @@ php_etc = "/etc/php"                              # php8.3-fpm: /etc/php/8.3/fpm
 nginx_bin = "/usr/sbin/nginx"
 trust_proxy = true                                # Cookie wird Secure
 # acme_email = "admin@example.com"                # schaltet Let's Encrypt ein
+#                                                 # (auch unter /settings im Panel)
 # audit_keep_days = 90                            # Audit-Log-Retention, sonst unbegrenzt
 # release_keep = 5                                # Releases pro Site (Rollback-Ziele)
 # git_ssh_allowed_hosts = ["github.com"]          # ssh-Deploys (Deploy-Key)
@@ -558,7 +568,9 @@ Zwei Dinge, die DNS-01 **nicht** löst:
   anderes Gerät eingetragen (NAS, Web-Station), antwortet dessen Zertifikat und
   der Name passt nicht.
 * **`tls = acme` für eigene Sites.** Das Panel bestellt selbst per **http-01**
-  (`acme_email`, siehe Abschnitt 3) und braucht dafür Port 80 von außen. Die
+  (`acme_email`, siehe Abschnitt 3; die Adresse lässt sich auch nachträglich im
+  Panel unter **Einstellungen** eintragen, ohne `paneld` neu zu starten) und
+  braucht dafür Port 80 von außen. Die
   UI-Zertifikate aus 4.1 sind davon unabhängig — liegen 80/443 bei einem anderen
   Gerät, bekommen auch die Sites des Panels kein Zertifikat.
 

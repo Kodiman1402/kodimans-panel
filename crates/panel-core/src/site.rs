@@ -227,6 +227,12 @@ pub enum TlsState {
     Plain,
     SelfSigned,
     Acme,
+    /// A pair the operator uploaded (bought certificate, internal CA).
+    ///
+    /// nginx serves whatever lies in `<ssl>/<slug>`, exactly like the other two
+    /// modes. The difference is who maintains the pair: paneld never renews an
+    /// imported certificate and never overwrites it — only a new upload does.
+    Imported,
 }
 
 impl TlsState {
@@ -239,6 +245,7 @@ impl TlsState {
             TlsState::Plain => "plain",
             TlsState::SelfSigned => "self_signed",
             TlsState::Acme => "acme",
+            TlsState::Imported => "imported",
         }
     }
 }
@@ -251,6 +258,7 @@ impl FromStr for TlsState {
             "" | "plain" | "off" | "http" => Ok(TlsState::Plain),
             "self_signed" | "self-signed" | "selfsigned" => Ok(TlsState::SelfSigned),
             "acme" | "letsencrypt" | "lets-encrypt" => Ok(TlsState::Acme),
+            "imported" | "import" | "custom" | "uploaded" => Ok(TlsState::Imported),
             other => Err(ValidationError::SlugInvalid(other.to_string())),
         }
     }
@@ -351,6 +359,16 @@ pub struct VhostOptions {
     /// `proxy_read_timeout` / `send_timeout` in seconds; `None` keeps 60.
     #[serde(default)]
     pub timeout_secs: Option<u16>,
+    /// `limit_rate <n>k` for every connection of this site; `None` sends at the
+    /// speed the line allows.
+    ///
+    /// A throttle, not a brake: it caps the transfer rate of a **single**
+    /// connection (one large download, one video stream), while [`RateLimit`]
+    /// caps the number of requests. It therefore lives next to the upload size
+    /// instead of next to the rate-limit zones, and it works without them. The
+    /// value is KiB per second, because that is what nginx's `k` suffix means.
+    #[serde(default)]
+    pub bandwidth_kbps: Option<u32>,
     /// `limit_req` / `limit_conn` for this site; `None` leaves nginx unlimited.
     #[serde(default)]
     pub rate_limit: Option<RateLimit>,
@@ -361,6 +379,9 @@ pub struct VhostOptions {
     /// on for all of them by an upgrade.
     #[serde(default)]
     pub protection: Option<Protection>,
+    /// `Content-Security-Policy` for this site; `None` sends no header at all.
+    #[serde(default)]
+    pub csp: Option<Csp>,
 }
 
 /// Protection rules that are pure nginx, one switch per category.
@@ -466,6 +487,216 @@ impl Protection {
             out.push('\n');
         }
         out
+    }
+}
+
+/// Content-Security-Policy of one site.
+///
+/// Not a free-text header: the panel assembles the policy from a list of
+/// allowed origins plus four switches it can explain, validate and take back.
+/// A pasted header could hide a directive between two semicolons that nobody
+/// reviewed — and every response of the site would carry it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Csp {
+    /// Extra origins for scripts, styles, fonts and `connect-src`.
+    ///
+    /// `'self'` is always part of the policy, so an entry here adds a CDN or an
+    /// asset host. Only `https://` origins are accepted: a policy that allows
+    /// `http://` would unmask exactly the mixed content the header exists to
+    /// stop. A leading `*.` wildcards one label (`*.example.com`).
+    #[serde(default)]
+    pub sources: Vec<String>,
+    /// `'unsafe-inline'` for `script-src` — inline handlers, `javascript:` URLs.
+    #[serde(default)]
+    pub inline_scripts: bool,
+    /// `'unsafe-inline'` for `style-src` — inline `style` attributes.
+    #[serde(default)]
+    pub inline_styles: bool,
+    /// `data:` for `img-src` — icons, inline SVG, CSS sprites.
+    #[serde(default)]
+    pub data_images: bool,
+    /// `frame-ancestors 'self'` instead of `'none'`: the site may be embedded
+    /// by its own pages (a preview inside the application, for example).
+    #[serde(default)]
+    pub allow_frames: bool,
+}
+
+impl Csp {
+    /// Hard cap on origins. Each entry is one token in the header and the header
+    /// has to stay small enough for every proxy on the way to pass it on.
+    pub const MAX_SOURCES: usize = 12;
+
+    /// Longest single origin: scheme, host, optional port and path.
+    pub const MAX_SOURCE_LEN: usize = 255;
+
+    /// Split a textarea into origins: commas, spaces and newlines separate.
+    ///
+    /// Duplicates are dropped, so a pasted list does not produce a header
+    /// nobody can read.
+    pub fn parse_sources(raw: &str) -> Result<Vec<String>, ValidationError> {
+        let mut sources: Vec<String> = Vec::new();
+        for part in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            Self::check_source(part)?;
+            if !sources.iter().any(|known| known.eq_ignore_ascii_case(part)) {
+                sources.push(part.to_string());
+            }
+        }
+        if sources.len() > Self::MAX_SOURCES {
+            return Err(ValidationError::VhostOptions(format!(
+                "a policy allows at most {} extra origins",
+                Self::MAX_SOURCES
+            )));
+        }
+        Ok(sources)
+    }
+
+    /// Validate one origin: `https://host[:port][/path]`, `*.` wildcards the
+    /// first label.
+    ///
+    /// The check is a whitelist, not a blacklist: only letters, digits, `-`,
+    /// `.`, `/`, `_`, `~` and `:` survive, so a source can never terminate the
+    /// header value or start a directive of its own.
+    pub fn check_source(raw: &str) -> Result<(), ValidationError> {
+        let raw = raw.trim();
+        let invalid =
+            || ValidationError::VhostOptions(format!("`{raw}` is not a valid CSP source"));
+
+        if raw.is_empty() || raw.len() > Self::MAX_SOURCE_LEN {
+            return Err(invalid());
+        }
+
+        let Some(rest) = raw.strip_prefix("https://") else {
+            return Err(ValidationError::VhostOptions(format!(
+                "`{raw}` has to start with `https://` — plain HTTP would allow mixed content"
+            )));
+        };
+
+        let (authority, path) = match rest.find('/') {
+            Some(index) => (&rest[..index], Some(&rest[index..])),
+            None => (rest, None),
+        };
+
+        // Optional `:port`. An IPv6 literal in brackets is not a CSP source the
+        // panel offers: a site's own origin is always `'self'`.
+        let host = match authority.rsplit_once(':') {
+            Some((host, port)) => {
+                let valid = !port.is_empty()
+                    && port.len() <= 5
+                    && port.chars().all(|c| c.is_ascii_digit())
+                    && port
+                        .parse::<u32>()
+                        .is_ok_and(|port| (1..=65_535).contains(&port));
+                if !valid {
+                    return Err(ValidationError::VhostOptions(format!(
+                        "`{raw}` has an invalid port"
+                    )));
+                }
+                host
+            }
+            None => authority,
+        };
+
+        let host = host.strip_prefix("*.").unwrap_or(host);
+        if host.is_empty() || host.len() > 253 || !host.contains('.') {
+            return Err(ValidationError::VhostOptions(format!(
+                "`{raw}` needs a full host name such as `cdn.example.com` or `*.example.com`"
+            )));
+        }
+        for label in host.split('.') {
+            if label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                return Err(invalid());
+            }
+        }
+
+        if let Some(path) = path {
+            if path.contains("..")
+                || !path
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '~'))
+            {
+                return Err(ValidationError::VhostOptions(format!(
+                    "`{raw}` has an invalid path"
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Re-check an object that came over IPC or out of the database.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.sources.len() > Self::MAX_SOURCES {
+            return Err(ValidationError::VhostOptions(format!(
+                "a policy allows at most {} extra origins",
+                Self::MAX_SOURCES
+            )));
+        }
+        for source in &self.sources {
+            Self::check_source(source)?;
+        }
+        Ok(())
+    }
+
+    /// True when at least one setting differs from the strictest policy.
+    ///
+    /// The vhost sends a header whenever `vhost.csp` is `Some` — a policy that
+    /// allows nothing but `'self'` is the strongest one and must stay
+    /// expressible. This helper only exists for the summary the page shows.
+    pub fn is_active(&self) -> bool {
+        !self.sources.is_empty()
+            || self.inline_scripts
+            || self.inline_styles
+            || self.data_images
+            || self.allow_frames
+    }
+
+    /// The value of the `Content-Security-Policy` header.
+    ///
+    /// Every directive nginx would otherwise leave open is spelled out: a
+    /// policy without `object-src`/`base-uri` is bypassable, and `form-action`
+    /// stops a defaced page from posting credentials elsewhere.
+    pub fn policy(&self) -> String {
+        let extra = if self.sources.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", self.sources.join(" "))
+        };
+        let scripts = if self.inline_scripts {
+            " 'unsafe-inline'"
+        } else {
+            ""
+        };
+        let styles = if self.inline_styles {
+            " 'unsafe-inline'"
+        } else {
+            ""
+        };
+        let images = if self.data_images { " data:" } else { "" };
+        let frames = if self.allow_frames {
+            "'self'"
+        } else {
+            "'none'"
+        };
+        format!(
+            "default-src 'self'; script-src 'self'{extra}{scripts}; \
+             style-src 'self'{extra}{styles}; img-src 'self'{extra}{images}; \
+             font-src 'self'{extra}; connect-src 'self'{extra}; \
+             object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors {frames}"
+        )
+    }
+
+    /// The origins as the form shows them, so an edit starts at the stored list.
+    pub fn source_list(&self) -> String {
+        self.sources.join(", ")
     }
 }
 
@@ -666,8 +897,10 @@ impl Default for VhostOptions {
             assets_cache: false,
             max_body_mb: None,
             timeout_secs: None,
+            bandwidth_kbps: None,
             rate_limit: None,
             protection: None,
+            csp: None,
         }
     }
 }
@@ -701,6 +934,12 @@ impl VhostOptions {
     pub const MAX_TIMEOUT_SECS: u16 = 3600;
     /// Value the proxy timeout falls back to.
     pub const DEFAULT_TIMEOUT_SECS: u16 = 60;
+    /// `limit_rate` accepts `0` (and `off`) as "no limit"; the form has an
+    /// empty field for that, so the stored value starts at one KiB per second.
+    pub const MIN_BANDWIDTH_KBPS: u32 = 1;
+    /// One GB/s. Above this a limit is not a limit but a typo, and it would
+    /// only hide that the field is wrong.
+    pub const MAX_BANDWIDTH_KBPS: u32 = 1_000_000;
 
     pub fn validate(&self) -> Result<(), ValidationError> {
         if let Some(mb) = self.max_body_mb {
@@ -720,11 +959,23 @@ impl VhostOptions {
                 )));
             }
         }
+        if let Some(kbps) = self.bandwidth_kbps {
+            if !(Self::MIN_BANDWIDTH_KBPS..=Self::MAX_BANDWIDTH_KBPS).contains(&kbps) {
+                return Err(ValidationError::VhostOptions(format!(
+                    "the bandwidth limit must be between {} and {} KiB per second",
+                    Self::MIN_BANDWIDTH_KBPS,
+                    Self::MAX_BANDWIDTH_KBPS
+                )));
+            }
+        }
         if let Some(redirect) = &self.redirect {
             redirect.validate()?;
         }
         if let Some(limit) = &self.rate_limit {
             limit.validate()?;
+        }
+        if let Some(csp) = &self.csp {
+            csp.validate()?;
         }
         Ok(())
     }
@@ -732,6 +983,16 @@ impl VhostOptions {
     /// Timeout for the rendered `proxy_read_timeout`.
     pub fn proxy_timeout(&self) -> u16 {
         self.timeout_secs.unwrap_or(Self::DEFAULT_TIMEOUT_SECS)
+    }
+
+    /// The `limit_rate` value for the vhost: `<n>k`, or `None`.
+    ///
+    /// nginx reads a bare number as **bytes** per second; the `k` suffix is
+    /// what makes the field in the form mean what its label says. `0` would be
+    /// "no limit" to nginx, which is why the form has an empty field instead of
+    /// a zero and [`Self::validate`] refuses it.
+    pub fn bandwidth_value(&self) -> Option<String> {
+        self.bandwidth_kbps.map(|kbps| format!("{kbps}k"))
     }
 }
 
@@ -1020,7 +1281,21 @@ mod tests {
         assert!(!TlsState::Plain.is_enabled());
         assert!(TlsState::SelfSigned.is_enabled());
         assert!(TlsState::Acme.is_enabled());
+        assert!(TlsState::Imported.is_enabled());
         assert_eq!(TlsState::Acme.as_str(), "acme");
+        assert_eq!(TlsState::Imported.as_str(), "imported");
+    }
+
+    #[test]
+    fn parses_imported_tls() {
+        for raw in ["imported", "import", "custom", "uploaded", " Custom "] {
+            assert_eq!(raw.parse::<TlsState>().unwrap(), TlsState::Imported);
+        }
+        // The stored code survives a round trip through the database column.
+        assert_eq!(
+            TlsState::Imported.as_str().parse::<TlsState>().unwrap(),
+            TlsState::Imported
+        );
     }
 
     #[test]
@@ -1121,6 +1396,37 @@ mod tests {
         vhost.validate().unwrap();
         assert_eq!(vhost.proxy_timeout(), 120);
         assert_eq!(VhostOptions::default().proxy_timeout(), 60);
+
+        // `0` is "no limit" for nginx, so the stored value has no zero: the
+        // form says `unbegrenzt` by leaving the field empty.
+        vhost.bandwidth_kbps = Some(0);
+        assert!(vhost.validate().is_err());
+        vhost.bandwidth_kbps = Some(VhostOptions::MAX_BANDWIDTH_KBPS + 1);
+        assert!(vhost.validate().is_err());
+        vhost.bandwidth_kbps = Some(VhostOptions::MAX_BANDWIDTH_KBPS);
+        vhost.validate().unwrap();
+        vhost.bandwidth_kbps = Some(1024);
+        vhost.validate().unwrap();
+        // The `k` suffix is the unit; a bare number would be bytes per second.
+        assert_eq!(vhost.bandwidth_value().as_deref(), Some("1024k"));
+        assert_eq!(VhostOptions::default().bandwidth_value(), None);
+    }
+
+    #[test]
+    fn bandwidth_defaults_to_off_and_survives_serde() {
+        let mut vhost = VhostOptions::default();
+        assert_eq!(vhost.bandwidth_kbps, None);
+
+        vhost.bandwidth_kbps = Some(2048);
+        let json = serde_json::to_string(&vhost).unwrap();
+        assert_eq!(serde_json::from_str::<VhostOptions>(&json).unwrap(), vhost);
+
+        // A `sites.vhost` row written before the field existed keeps full
+        // speed instead of failing to load.
+        let mut value = serde_json::to_value(&vhost).unwrap();
+        value.as_object_mut().unwrap().remove("bandwidth_kbps");
+        let old: VhostOptions = serde_json::from_value(value).unwrap();
+        assert_eq!(old.bandwidth_kbps, None);
     }
 
     #[test]
@@ -1458,6 +1764,144 @@ mod protection_tests {
                 methods: true,
                 guard_paths: false,
                 block_scanners: true,
+            }),
+            ..VhostOptions::default()
+        };
+        let back: VhostOptions =
+            serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(back, with);
+    }
+
+    #[test]
+    fn a_csp_policy_names_every_directive_it_leaves_open() {
+        let csp = Csp::default();
+        let policy = csp.policy();
+
+        // `'self'` everywhere, nothing inline, no third-party origin.
+        assert!(policy.starts_with("default-src 'self';"), "{policy}");
+        assert!(policy.contains("script-src 'self';"), "{policy}");
+        assert!(policy.contains("style-src 'self';"), "{policy}");
+        assert!(policy.contains("img-src 'self';"), "{policy}");
+        // The directives that make a policy bypassable are never missing.
+        assert!(policy.contains("object-src 'none'"), "{policy}");
+        assert!(policy.contains("base-uri 'self'"), "{policy}");
+        assert!(policy.contains("form-action 'self'"), "{policy}");
+        assert!(policy.contains("frame-ancestors 'none'"), "{policy}");
+        assert!(!policy.contains("unsafe-inline"), "{policy}");
+
+        // An empty policy is not sent at all, so the default stays inactive.
+        assert!(!csp.is_active());
+    }
+
+    #[test]
+    fn the_csp_switches_land_in_the_directive_they_belong_to() {
+        let csp = Csp {
+            sources: vec!["https://cdn.example.com".to_string()],
+            inline_scripts: true,
+            inline_styles: true,
+            data_images: true,
+            allow_frames: true,
+        };
+        let policy = csp.policy();
+
+        assert!(
+            policy.contains("script-src 'self' https://cdn.example.com 'unsafe-inline'"),
+            "{policy}"
+        );
+        assert!(
+            policy.contains("style-src 'self' https://cdn.example.com 'unsafe-inline'"),
+            "{policy}"
+        );
+        assert!(
+            policy.contains("img-src 'self' https://cdn.example.com data:"),
+            "{policy}"
+        );
+        assert!(
+            policy.contains("font-src 'self' https://cdn.example.com"),
+            "{policy}"
+        );
+        assert!(policy.contains("frame-ancestors 'self'"), "{policy}");
+        assert!(csp.is_active());
+    }
+
+    #[test]
+    fn csp_sources_are_parsed_and_deduplicated() {
+        let sources = Csp::parse_sources(
+            " https://cdn.example.com, https://*.example.net\nhttps://CDN.example.com ",
+        )
+        .unwrap();
+        assert_eq!(
+            sources,
+            vec!["https://cdn.example.com", "https://*.example.net"]
+        );
+
+        // A port and a path are part of an origin and stay together.
+        let sources = Csp::parse_sources("https://api.example.com:8443/v1/").unwrap();
+        assert_eq!(sources, vec!["https://api.example.com:8443/v1/"]);
+
+        // Blank input is not an error, it is simply no source.
+        assert!(Csp::parse_sources(" , \n\t ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_csp_source_cannot_break_out_of_the_header() {
+        // Every one of these would either end the header value or start a
+        // directive of its own.
+        for bad in [
+            "https://cdn.example.com\"; script-src 'unsafe-eval",
+            "https://cdn.example.com; script-src *",
+            "http://cdn.example.com",
+            "cdn.example.com",
+            "https://",
+            "https://localhost",
+            "https://cdn..example.com",
+            "https://-bad.example.com",
+            "https://bad-.example.com",
+            "https://cdn.example.com:0",
+            "https://cdn.example.com:99999",
+            "https://cdn.example.com:abc",
+            "https://cdn.example.com/../etc",
+            "https://cdn.example.com/a b",
+            "https://user@cdn.example.com",
+        ] {
+            assert!(
+                Csp::check_source(bad).is_err(),
+                "`{bad}` should have been refused"
+            );
+        }
+
+        for good in [
+            "https://cdn.example.com",
+            "https://*.example.com",
+            "https://cdn.example.com:8443",
+            "https://cdn.example.com/assets/",
+            "https://a-b.example.co.uk",
+        ] {
+            Csp::check_source(good).unwrap_or_else(|err| panic!("`{good}`: {err}"));
+        }
+    }
+
+    #[test]
+    fn a_hand_built_csp_is_rechecked_by_the_vhost() {
+        // A crafted IPC client could send a source the form never produces.
+        let vhost = VhostOptions {
+            csp: Some(Csp {
+                sources: vec!["https://ok.example.com; script-src *".to_string()],
+                ..Csp::default()
+            }),
+            ..VhostOptions::default()
+        };
+        assert!(vhost.validate().is_err());
+
+        // An older row without the key deserializes to "no header".
+        let legacy: VhostOptions = serde_json::from_str(r#"{"websocket":true}"#).unwrap();
+        assert_eq!(legacy.csp, None);
+
+        let with = VhostOptions {
+            csp: Some(Csp {
+                sources: vec!["https://cdn.example.com".to_string()],
+                data_images: true,
+                ..Csp::default()
             }),
             ..VhostOptions::default()
         };

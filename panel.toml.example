@@ -55,7 +55,9 @@ listen = "127.0.0.1:8444"
 
 # --- ACME / Let's Encrypt ---------------------------------------------------
 # ACME needs a contact address; without it `tls = "acme"` is rejected with
-# `acme_not_configured` and the dashboard shows a warning.
+# `acme_not_configured` and the dashboard shows a warning. It can also be set
+# in the panel (/settings, admins only); the daemon picks it up without a
+# restart.
 # acme_email = "admin@example.com"
 
 # CA directory URL. Defaults to Let's Encrypt production.
