@@ -28,6 +28,24 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
   (`0.2.19`, `0.11.3`); betroffen ist nur das Lockfile, `Cargo.toml` und
   Quelltext bleiben unverändert.
 
+### Behoben
+
+* **wp-cli konnte an einer vollen Pipe hängen und meldete dann einen falschen
+  Timeout.** `wordpress.rs` las stdout/stderr erst *nach* dem Prozessende. Ab
+  etwa 64 KiB Ausgabe (der Pipe-Puffer) blockiert `wp` beim Schreiben, das
+  Panel wartete auf ein Ende, das ohne Leser nicht kommt, und brach nach 30
+  Sekunden mit „wp-cli hat nicht geantwortet“ ab — die Ausgabe war verloren.
+  Beide Aufrufstellen (wp-cli und `git`) teilen sich jetzt
+  `panel-system/src/exec.rs`: Die Pipes werden während des Laufs in eigenen
+  Threads geleert, das Kind läuft in einer eigenen Prozessgruppe. Damit
+  erreicht der Timeout auch die Helfer, die `git` (`git-remote-https`, `ssh`)
+  und `wp` (`php`) starten — vorher überlebten sie den Kill, hielten die Pipes
+  offen und liefen als Waisen weiter. `wp --version` (die Verfügbarkeitsprüfung
+  vor jedem Report) hat als einziger Aufruf ohne Limit nun 5 Sekunden.
+  Tests in `exec.rs` decken beide Fälle ab: 1 MiB Ausgabe wird vollständig
+  gelesen, und ein Hintergrundprozess des Skripts ist nach dem Timeout nachweislich
+  beendet (ohne Gruppen-Kill schlägt der Test fehl).
+
 ## [0.3.4] - 3.12.2026
 
 ### Behoben

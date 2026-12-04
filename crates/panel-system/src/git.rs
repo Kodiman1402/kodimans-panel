@@ -34,12 +34,12 @@
 //! The checkout directory is staging only: [`crate::Deployer::deploy_tree`]
 //! copies it into a fresh release with the same guardrails as ZIP uploads.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::error::{Result, SystemError};
+use crate::exec::{self, ExecError};
 
 /// Hard limit for a single clone/fetch, in seconds.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -632,7 +632,7 @@ pub fn checkout(source: &GitSource, dest: &Path) -> Result<Checkout> {
     }
 
     let clone = clone_command(source, dest)?;
-    let output = run_with_timeout(clone, GIT_TIMEOUT)?;
+    let output = run_git(clone, GIT_TIMEOUT)?;
     if !output.status.success() {
         return Err(SystemError::Other(format!(
             "git clone failed: {}",
@@ -654,7 +654,7 @@ pub fn checkout(source: &GitSource, dest: &Path) -> Result<Checkout> {
 pub fn version() -> Option<String> {
     let mut command = git_command(Path::new("/"));
     command.arg("--version");
-    let output = run_with_timeout(command, Duration::from_secs(10)).ok()?;
+    let output = run_git(command, Duration::from_secs(10)).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -666,7 +666,7 @@ fn head(dest: &Path) -> Result<String> {
     let mut command = git_command(dest);
     command.arg("-C").arg(dest).args(["rev-parse", "HEAD"]);
 
-    let output = run_with_timeout(command, Duration::from_secs(30))?;
+    let output = run_git(command, Duration::from_secs(30))?;
     if !output.status.success() {
         return Err(SystemError::Other(format!(
             "cannot read the checked out commit: {}",
@@ -905,7 +905,7 @@ fn update_submodules(source: &GitSource, dest: &Path) -> Result<()> {
             .arg(&dir)
             .args(["submodule", "update", "--init", "--quiet"]);
 
-        let output = run_with_timeout(command, GIT_TIMEOUT)?;
+        let output = run_git(command, GIT_TIMEOUT)?;
         if !output.status.success() {
             return Err(SystemError::Other(format!(
                 "git submodule update in `{}` failed: {}",
@@ -1072,62 +1072,23 @@ fn git_command(working_dir: &Path) -> Command {
 
 /// Run `command`, collecting both pipes and killing it after `timeout`.
 ///
-/// The pipes are drained by threads: a chatty `git` must never block on a full
-/// pipe while the parent waits for the process to exit.
-fn run_with_timeout(mut command: Command, timeout: Duration) -> Result<std::process::Output> {
-    let mut child = command.spawn().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            SystemError::Other(
-                "`git` ist nicht installiert — Git-Deploys sind nicht verfügbar".to_string(),
-            )
-        } else {
-            SystemError::Other(format!("cannot start git: {err}"))
-        }
-    })?;
-
-    let stdout = child.stdout.take().map(drain);
-    let stderr = child.stderr.take().map(drain);
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(err) => {
-                let _ = child.kill();
-                return Err(SystemError::Other(format!("cannot wait for git: {err}")));
-            }
-        }
-
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(SystemError::Other(format!(
-                "git did not finish within {} seconds",
-                timeout.as_secs()
-            )));
-        }
-
-        std::thread::sleep(Duration::from_millis(50));
-    };
-
-    Ok(std::process::Output {
-        status,
-        stdout: stdout.map(join).unwrap_or_default(),
-        stderr: stderr.map(join).unwrap_or_default(),
+/// The pipes are drained by threads and the child runs in its own process
+/// group, so neither a chatty nor a hanging `git` (with its
+/// `git-remote-https`/`ssh` helpers) can block the daemon —
+/// [`exec::run_with_timeout`] explains both rules.
+fn run_git(command: Command, timeout: Duration) -> Result<std::process::Output> {
+    let mut command = command;
+    exec::run_with_timeout(&mut command, timeout).map_err(|err| match err {
+        ExecError::Spawn(err) if err.kind() == std::io::ErrorKind::NotFound => SystemError::Other(
+            "`git` ist nicht installiert — Git-Deploys sind nicht verfügbar".to_string(),
+        ),
+        ExecError::Spawn(err) => SystemError::Other(format!("cannot start git: {err}")),
+        ExecError::Timeout => SystemError::Other(format!(
+            "git did not finish within {} seconds",
+            timeout.as_secs()
+        )),
+        ExecError::Wait(err) => SystemError::Other(format!("cannot wait for git: {err}")),
     })
-}
-
-fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = pipe.read_to_end(&mut buffer);
-        buffer
-    })
-}
-
-fn join(handle: std::thread::JoinHandle<Vec<u8>>) -> Vec<u8> {
-    handle.join().unwrap_or_default()
 }
 
 /// First lines of `stderr` (or `stdout`), for logs and the UI.

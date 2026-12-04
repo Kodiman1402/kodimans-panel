@@ -16,6 +16,7 @@ pub mod deploy;
 pub mod docker;
 pub mod dockerdaemon;
 pub mod error;
+pub mod exec;
 pub mod fail2ban;
 pub mod files;
 pub mod firewall;

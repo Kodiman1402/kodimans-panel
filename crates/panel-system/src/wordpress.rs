@@ -14,15 +14,15 @@
 //! what is installed, which version and which plugins exist — it just cannot
 //! know about updates.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use panel_core::Slug;
 
 use crate::config::Config;
 use crate::error::{Result, SystemError};
+use crate::exec::{self, ExecError};
 use crate::files;
 use crate::layout::Layout;
 
@@ -32,6 +32,8 @@ pub const MAX_LISTED: usize = 50;
 pub const MAX_UPDATES: usize = 50;
 /// How long one wp-cli call may run before the daemon kills it.
 pub const WP_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `wp --version` may take; only a liveness probe.
+const AVAILABILITY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One pending update (core, plugin or theme).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,7 +118,8 @@ impl CommandRunner {
 
 impl Runner for CommandRunner {
     fn run(&self, docroot: &Path, args: &[&str]) -> Result<WpOutput> {
-        let mut child = Command::new(&self.bin)
+        let mut command = Command::new(&self.bin);
+        command
             .args(args)
             .current_dir(docroot)
             // A clean environment: no `WP_CLI_*` from the daemon's unit, no
@@ -130,49 +133,32 @@ impl Runner for CommandRunner {
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| {
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    SystemError::Other(format!(
-                        "`{}` ist nicht installiert oder nicht im PATH.",
-                        self.bin.display()
-                    ))
-                } else {
-                    SystemError::io(&self.bin, err)
-                }
-            })?;
+            .stderr(Stdio::piped());
 
-        // The pipes are read after the process ended; `try_wait` lets the call
-        // give up instead of blocking forever on a PHP script that hung.
-        let mut stdout = child.stdout.take().expect("piped stdout");
-        let mut stderr = child.stderr.take().expect("piped stderr");
-        let deadline = Instant::now() + WP_TIMEOUT;
-
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(SystemError::Other(format!(
-                        "wp-cli hat nach {} Sekunden nicht geantwortet und wurde beendet.",
-                        WP_TIMEOUT.as_secs()
-                    )));
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                Err(err) => return Err(SystemError::io(&self.bin, err)),
+        // The shared helper drains both pipes *while* the child runs and puts
+        // it in its own process group: a chatty `wp` can no longer block on a
+        // full pipe (the caller would see a bogus timeout), and a hanging one
+        // takes the `php` it started down with it.
+        let output = exec::run_with_timeout(&mut command, WP_TIMEOUT).map_err(|err| match err {
+            ExecError::Spawn(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                SystemError::Other(format!(
+                    "`{}` ist nicht installiert oder nicht im PATH.",
+                    self.bin.display()
+                ))
             }
-        };
+            ExecError::Spawn(err) => SystemError::io(&self.bin, err),
+            ExecError::Timeout => SystemError::Other(format!(
+                "wp-cli hat nach {} Sekunden nicht geantwortet und wurde beendet.",
+                WP_TIMEOUT.as_secs()
+            )),
+            ExecError::Wait(err) => SystemError::io(&self.bin, err),
+        })?;
 
-        let mut out = String::new();
-        stdout
-            .read_to_string(&mut out)
-            .map_err(|err| SystemError::io(&self.bin, err))?;
-        let mut err_text = String::new();
-        stderr
-            .read_to_string(&mut err_text)
-            .map_err(|err| SystemError::io(&self.bin, err))?;
+        // Lossy on purpose: one stray non-UTF-8 byte in a PHP warning must not
+        // turn a usable report into an I/O error.
+        let out = String::from_utf8_lossy(&output.stdout).into_owned();
+        let err_text = String::from_utf8_lossy(&output.stderr).into_owned();
+        let status = output.status;
 
         if !status.success() && out.trim().is_empty() {
             // An empty failure is worth a message; a failed command that printed
@@ -190,13 +176,13 @@ impl Runner for CommandRunner {
     }
 
     fn available(&self) -> bool {
-        Command::new(&self.bin)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|status| status.success())
+        // Even `--version` gets a limit: the probe runs on every report, and a
+        // wp-cli that hangs (a PHP crash, a stuck wrapper) must not hold the
+        // daemon hostage before the actual call has started.
+        let mut command = Command::new(&self.bin);
+        command.arg("--version");
+        exec::run_with_timeout(&mut command, AVAILABILITY_TIMEOUT)
+            .map(|output| output.status.success())
             .unwrap_or(false)
     }
 }

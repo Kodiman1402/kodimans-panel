@@ -647,11 +647,14 @@ async fn network_gate(
         .cloned();
     let ip = state::client_ip(&state, request.headers(), peer.map(Extension).as_ref());
     let parsed = ip.addr.parse::<std::net::IpAddr>().ok();
+    // A poisoned lock (a panic while the policy was held) must not switch the
+    // filter off: read the value anyway. `unwrap_or(true)` would fail *open*,
+    // which is the one direction this check must never take.
     let allowed = state
         .policy
         .read()
-        .map(|policy| policy.allows(parsed))
-        .unwrap_or(true);
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .allows(parsed);
     if !allowed {
         return html(
             StatusCode::FORBIDDEN,

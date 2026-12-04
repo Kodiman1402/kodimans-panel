@@ -12670,6 +12670,38 @@ async fn the_address_filter_refuses_unknown_peers() {
     assert_eq!(response.status(), 403);
 }
 
+/// A panic while the policy lock was held must not switch the filter off.
+///
+/// The middleware used to read `policy.read().map(…).unwrap_or(true)`: a
+/// poisoned lock — a panic in any thread holding it — turned the address
+/// filter into "everyone allowed" for the rest of the process lifetime.
+#[tokio::test]
+async fn a_poisoned_policy_lock_keeps_the_address_filter_on() {
+    let (_dir, state, app) = test_app().await;
+    bootstrap(&app).await;
+    {
+        let mut policy = state.policy.write().unwrap();
+        policy.allowed_networks =
+            vec![panel_system::settings::Net::parse("203.0.113.0/24").unwrap()];
+    }
+
+    let poison = Arc::clone(&state);
+    let died = std::thread::spawn(move || {
+        let _guard = poison.policy.write().expect("first writer wins");
+        panic!("a handler panicked while holding the policy");
+    })
+    .join();
+    assert!(died.is_err(), "the helper thread must have panicked");
+    assert!(state.policy.read().is_err(), "the lock is poisoned now");
+
+    let mut request = get("/login");
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([198, 51, 100, 9], 4711))));
+    let response = send(&app, request).await;
+    assert_eq!(response.status(), 403);
+}
+
 #[tokio::test]
 async fn the_configured_session_lifetime_reaches_the_cookie() {
     let (_dir, state, app) = test_app().await;
