@@ -49,8 +49,19 @@ und startet den Auftrag.
 Ohne Browser, derselbe Weg:
 
 ```bash
-panelctl site dns-start shop --domain '*.example.com' --domain example.com
+sudo panelctl site dns-start shop --domain '*.example.com' --domain example.com
 ```
+
+Der Unterschied zum Web-Weg: eine **Site-Zeile** entsteht dabei noch nicht —
+`dns-start` arbeitet nur im Zertifikatsverzeichnis `<ssl>/shop`. Die Zeile legt
+erst das `site apply` aus Schritt 4 an (dort existiert das Paar, der Daemon nimmt
+die Wildcard also an). Deshalb entfallen beim CLI-Weg die zwei Punkte, die von
+`/sites/shop/certificate` handeln; die Datei-Prüfungen darunter gelten.
+
+Die `panelctl`-Beispiele laufen mit `sudo`: das Werkzeug liest
+`/etc/kodimans/panel.toml`, und die Datei ist `0640 root:kodimans` — als
+normaler Benutzer bricht schon der Start mit `Permission denied (os error 13)`
+ab, bevor irgendetwas mit der Zone passiert.
 
 Erwartet:
 
@@ -67,7 +78,10 @@ Erwartet:
   `domains` und `records` mit denselben Werten wie auf der Seite.
 * `sudo journalctl -u paneld --since -5min | grep -i 'dns-01'` →
   `starting a dns-01 order` und je Record `waiting for a TXT record`.
-* `/audit` zeigt `certificate_dns_start` für `shop`.
+* `/audit` zeigt `certificate_dns_start` für `shop` — **nur über den Web-Weg**:
+  das Audit schreibt `panel-web` (`routes/sites.rs`), `panelctl` spricht direkt
+  den Daemon und protokolliert nicht. Das betrifft jede CLI-Operation, nicht nur
+  dns-01; wer den Nachweis im Audit braucht, drückt den Knopf im Browser.
 * **Nichts bestätigt:** kein `fullchain.pem` geschrieben, kein Zugriff auf
   `/.well-known/acme-challenge/` im nginx-Log, und der Auftrag steht bei der CA
   noch auf `pending`.
@@ -95,10 +109,22 @@ Panel zeigt nur den logischen Namen.
 ## 4. Ausstellen
 
 Im Panel **„Prüfen und ausstellen“** (`POST …/certificate/dns-finish`), ohne
-Browser `panelctl site dns-finish shop`. Der zweite Schritt rechnet die Werte aus
-dem Kontoschlüssel und den Tokens des Auftrags **neu** und vergleicht sie mit
-`acme-pending.json` — bei Abweichung bricht er ab, statt eine fremde Zone zu
-bestätigen. Danach bestätigt er, pollt, finalisiert und schreibt das Paar.
+Browser `sudo panelctl site dns-finish shop`. Der zweite Schritt rechnet die
+Werte aus dem Kontoschlüssel und den Tokens des Auftrags **neu** und vergleicht
+sie mit `acme-pending.json` — bei Abweichung bricht er ab, statt eine fremde Zone
+zu bestätigen. Danach bestätigt er, pollt, finalisiert und schreibt das Paar.
+
+Über die CLI gehört ein dritter Schritt dazu: `acme_dns_finish` rendert bewusst
+**keinen** Vhost (das übernimmt `panel-web`, damit `sites/` nur an einer Stelle
+geschrieben wird). Nach `dns-finish` also die Site anwenden:
+
+```bash
+sudo panelctl site apply --name shop --tls acme \
+  --domain '*.example.com' --alias example.com
+```
+
+Sonst liegt das Paar in `<ssl>/shop`, und nginx weiß nichts davon. Der Aufruf
+stellt keinen neuen Auftrag, weil das Paar jetzt existiert.
 
 Erwartet:
 
@@ -127,8 +153,8 @@ Erwartet:
   `200`. Gegen **Staging** ist die Kette dem Host unbekannt: ohne `-k` bricht
   `curl` mit einem Zertifikatsfehler ab. Das ist erwartet und kein Fehler des
   Panels.
-* `/audit` zeigt `certificate_dns_finish` für `shop`; `journalctl -u paneld`
-  zeigt die Ausstellung mit `directory=…staging…`.
+* `/audit` zeigt `certificate_dns_finish` für `shop` (Web-Weg, siehe Schritt 2);
+  `journalctl -u paneld` zeigt die Ausstellung mit `directory=…staging…`.
 * Der TXT-Record darf jetzt entfernt werden — er gilt nur für diesen Auftrag.
 
 ## 5. Ein Fehlversuch lässt alles stehen
