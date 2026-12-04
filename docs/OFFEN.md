@@ -57,8 +57,9 @@ sich zurücknehmen (7) und die Oberfläche hat keine Skript-Angriffsfläche (8).
 | **ACME-Kontoadresse eines bestehenden Kontos ändern** | Code, Tests und Doku stehen (`AcmeIssuer::update_account` mit Directory-Vergleich vor dem `POST`, `Request::AcmeAccountUpdate`, Knopf „Konto aktualisieren“ auf `/settings`, Audit-Aktion `acme_account_update`) | Ein Lauf gegen Let's Encrypt **staging**: Adresse in `/settings` ändern, speichern, Knopf drücken, im Konto bei der CA steht die neue Adresse (`journalctl -u paneld` → `updated the ACME account contacts`), `/audit` zeigt `acme_account_update`. Danach `acme_directory` auf Produktion stellen und erneut drücken: die Seite muss ablehnen und beide URLs nennen (das Konto liegt noch bei staging). Ohne `<ssl>/acme-account.json` meldet sie „gibt es noch kein Konto“, nicht einen Fehler |
 | **Wildcard-Zertifikat über DNS (dns-01)** | Code, Tests und Doku stehen (`AcmeIssuer::start_dns_order`/`finish_dns_order`, `acme-pending.json`, `Request::AcmeDnsStart`/`AcmeDnsFinish`, Records auf `/sites/{slug}/certificate`, `acme.json` mit `"challenge": "dns-01"`); die Oberfläche verspricht keine automatische Erneuerung, und `renew_expiring` warnt stattdessen | Ein Lauf gegen **staging** mit einer echten Zone: Site mit `*.example.com` speichern → Seite zeigt zwei TXT-Records (Wildcard und Parent teilen den Namen), Records eintragen, „Prüfen und ausstellen“ → Zertifikat liegt unter `<ssl>/<slug>`, `openssl x509 -noout -text` nennt `DNS:*.example.com`, nginx liefert für `foo.example.com` genau dieses Paar, `acme.json` enthält `dns-01`. Danach: Records entfernen, Restlaufzeit künstlich unterschreiten und den Erneuerungslauf abwarten — er darf die Site **überspringen** und muss eine Warnung „bitte im Panel neu ausstellen“ ablegen, ohne einen Auftrag zu starten. Zuletzt ein Fehlversuch mit noch nicht verteilter Zone: die Seite bleibt mit den Records stehen und `certificate_dns_finish_failed` steht im Audit |
 
-Alle fünf brauchen keinen neuen Entwurf, sondern einen VM-Lauf mit Protokoll
-in [`WORKLOG.md`](WORKLOG.md).
+Alle fünf brauchen keinen neuen Entwurf, sondern einen VM-Lauf mit Protokoll.
+Das Protokoll steht im Betriebstagebuch (`docs/WORKLOG.md`); es gehört zum
+Arbeitsstand und ist nicht Teil dieses Repositories.
 
 ## 3. Was noch fehlt — mit Grund, Aufwand und Einstieg
 
@@ -193,7 +194,7 @@ Wer einen Punkt schließt:
 2. die Welle in [`ROADMAP.md`](ROADMAP.md) um den Punkt ergänzen,
 3. den Abschnitt „Offen“ in [`../README.md`](../README.md) kürzen, falls der
    Punkt dort stand,
-4. den VM-Nachweis in [`WORKLOG.md`](WORKLOG.md) eintragen.
+4. den VM-Nachweis im Betriebstagebuch (`docs/WORKLOG.md`) eintragen.
 
 Ein Punkt gilt erst als geschlossen, wenn er auf der Test-VM gelaufen ist und
 in `docs/WORKLOG.md` steht — dieselbe Regel wie in der Roadmap.
