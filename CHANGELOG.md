@@ -47,6 +47,14 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
   Ein Provider-API-Teil (Cloudflare & Co., automatische Erneuerung für
   Wildcards) bleibt offen — er braucht Zugangsdaten je Zone.
 
+* **`panelctl site dns-start|dns-finish`.** Derselbe zweistufige Weg ohne
+  Browser: `dns-start <slug> <domain>` gibt den Auftrag frei und druckt die
+  Records als Zeilen `_acme-challenge.example.com IN TXT "…"` (leer, wenn die CA
+  eine frische Prüfung wiederverwendet) samt dem Folgekommando; `dns-finish
+  <slug>` bestätigt, pollt, schreibt das Paar und meldet Zustand, `fullchain`
+  und Namen. Damit lässt sich eine Wildcard-Site auf einem Host ohne offenen
+  Browser ausstellen — und in einem Skript protokollieren.
+
 * **Kontaktadresse eines bestehenden ACME-Kontos ändern.** `/settings` hat unter
   dem Formular einen eigenen Knopf **Konto aktualisieren**: er schickt
   `mailto:<acme_email>` als RFC-8555-`POST` (§7.3.2) an die Konto-URL des
