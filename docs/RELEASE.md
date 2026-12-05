@@ -317,11 +317,12 @@ Signieren bleibt auf der Maschine mit dem Schlüssel, das `.deb` wandert per
 hat zwar apt, aber `verify-published.sh` braucht es nicht — und der Mac hat den
 Schlüssel, gegen den geprüft wird.
 
-`<vm>` steht für `benutzer@host` der Test-VM (hier `kodiman@192.168.178.120`);
-die spitzen Klammern sind Platzhalter und gehören nicht in den Befehl — in bash
-würde `<vm>` sonst als Datei-Umleitung gelesen (`-bash: vm: No such file or
-directory`), und ein Aufruf wie `./packaging/apt/selftest.sh` scheitert auf der
-VM, weil dort kein Arbeitsbaum liegt.
+`<vm>` steht für `benutzer@host` der Test-VM (Beispiel
+`kodiman@203.0.113.120`); die spitzen Klammern sind Platzhalter und gehören nicht
+in den Befehl — in bash würde `<vm>` sonst als Datei-Umleitung gelesen
+(`-bash: vm: No such file or directory`), und ein Aufruf wie
+`./packaging/apt/selftest.sh` scheitert auf der VM, weil dort kein Arbeitsbaum
+liegt.
 
 Für Schritt 3 wandert das **ganze** `packaging/`-Verzeichnis mit, nicht nur
 `selftest.sh` und `build-repo.sh`: `build-repo.sh` holt seine Vorlage

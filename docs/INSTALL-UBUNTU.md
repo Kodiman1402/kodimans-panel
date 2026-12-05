@@ -1067,8 +1067,9 @@ Der Vhost des Panels hört dann auf `4443` statt `443` (lokale Kopie, `listen
 4443 ssl;`), und `sudo ufw allow 443/tcp` ersetzt die Freigabe aus 4.3. Preis:
 die VM wird zum Single Point of Failure für alle durchgereichten Namen.
 
-**b) Das fremde Gerät schaltet vor.** Beispiel Synology DSM:
-*Systemsteuerung → Anmeldeportal → Erweitert → Reverse Proxy → Erstellen*.
+**b) Das fremde Gerät schaltet vor.** Beispiel: ein NAS mit eigenem Reverse
+Proxy (Synology DSM, QNAP, TrueNAS o. ä.). Klickweg bei DSM: *Systemsteuerung →
+Anmeldeportal → Erweitert → Reverse Proxy → Erstellen*.
 
 | Feld | Wert |
 |---|---|
@@ -1083,7 +1084,7 @@ Dienste dort laufen weiter.
 **Und Port 80 antwortet dort falsch.** `http://example.com` liefert nicht die
 Weiterleitung nach 443, sondern DSMs eigene Wechselseite: ein HTML mit
 `location.replace("https://" + host + ":5001")`. Auf 5001 liegt DSMs eigenes
-Zertifikat (`CN=himself.synology.me` o. ä.) — der Browser meldet „Nicht sicher“,
+Zertifikat (`CN=nas.example.net` o. ä.) — der Browser meldet „Nicht sicher“,
 obwohl 443 mit dem importierten Zertifikat sauber ist. Ohne Browser geprüft:
 
 ```bash

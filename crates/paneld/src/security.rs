@@ -1120,7 +1120,7 @@ mod tests {
         for listen in ["127.0.0.1:8080", "[::1]:8080", "localhost:8080"] {
             assert_eq!(panel_listen(listen).level, SecurityLevel::Ok, "{listen}");
         }
-        for listen in ["0.0.0.0:8080", ":::8080", "192.168.178.10:8080", "8080"] {
+        for listen in ["0.0.0.0:8080", ":::8080", "192.0.2.10:8080", "8080"] {
             assert_eq!(panel_listen(listen).level, SecurityLevel::Warn, "{listen}");
         }
         assert!(panel_listen("0.0.0.0:8080")

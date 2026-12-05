@@ -378,6 +378,13 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
   muss der Header weiterkommen); `preload` ohne Listeneintrag wirkungslos. Wer
   später auf Weg a umstellt, muss HSTS in der lokalen UI-Vhost-Kopie selbst
   setzen.
+* **Die Handbücher tragen keine Werte aus einem konkreten Anschluss.** Wer das
+  Paket installiert, hat in der Regel kein NAS vor der Tür; die Beispiele im
+  Spiegel heißen deshalb `example.com`, `198.51.100.7` und `203.0.113.120`/`.5`
+  (`docs/ABNAHME-DNS01.md` §9, `docs/RELEASE.md`), und §4.5 nennt das
+  vorschaltende Gerät als ein Beispiel neben QNAP und TrueNAS. Code,
+  `packaging/` und alle Vorlagen bleiben unverändert — der direkte Weg
+  (443 → VM) ist und bleibt der Regelfall, ohne `set_real_ip_from` und ohne HSTS.
 
 ## [0.3.4] - 3.12.2026
 

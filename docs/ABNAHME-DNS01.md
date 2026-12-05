@@ -296,9 +296,9 @@ sonst scheitert der Lauf am Lesen statt an der Challenge-Art.
 
 ## 9. Ergebnis des Durchlaufs am 5.12.2026
 
-Zone `kodiman-bremen.online` bei IONOS (`dig NS` → `ui-dns.de/org/com/biz`,
-SOA `hostmaster.1und1.com`), Site `shop`, Testnamen
-`*.dnstest.kodiman-bremen.online` + `dnstest.kodiman-bremen.online`, Staging.
+Zone `example.com` bei einem DNS-Anbieter mit API (`dig NS` zeigt dessen
+Nameserver, SOA im gleichen Haus), Site `shop`, Testnamen
+`*.dnstest.example.com` + `dnstest.example.com`, Staging.
 
 | Punkt | Ergebnis |
 |---|---|
@@ -310,28 +310,29 @@ SOA `hostmaster.1und1.com`), Site `shop`, Testnamen
 | 6 Erneuerung | `WARN … needs a manual renewal slug=shop`, kein Auftrag, `0` erneuert |
 | 7 Rückweg | kein `dns-abort`; Verwerfen per `dns-start`/Import/`rm` |
 
-Zwei Befunde, die nicht das Zertifikat betreffen, aber beim Betrieb auffallen:
+Drei Befunde, die nicht das Zertifikat betreffen, aber beim Betrieb auffallen:
 
-* **Die 80/443 gehören der Synology, die VM hängt an 57000.** Port 80 und 443
-  beantwortet ein NAS (`Server: noindex`, `CN=himself.synology.me`), die VM ist
-  über `57000 → VM:443` erreichbar (`/healthz` nennt `paneld 0.3.4`). Der
-  Wildcard-Test lief dort genauso: `--resolve` auf `84.155.42.139:57000` mit SNI
-  `foo.dnstest…` liefert denselben Fingerabdruck, `200` für Subdomain und Apex.
-  Für **http-01** nützt der Port nichts — die CA prüft Port 80, und der gehört
-  dem NAS. Ohne Router- oder NAS-Eingriff bleibt dns-01 der einzige Weg zum
-  Zertifikat. Achtung beim Verallgemeinern: `8443` ist **nicht** die VM, dort
-  antwortet ein Apache mit der KODIMAN-Startseite und einem
-  Cloudflare-Origin-Zertifikat (bis 2040).
-* **443 nach außen bleibt bei der NAS.** Dort hängen 24
-  Reverse-Proxy-Einträge des DSM (Anmeldeportal → Erweitert), 21 davon
-  `*.himself.synology.me` auf Container im LAN — eine Umstellung der
-  Portfreigabe hätte sie von außen gekappt, und für diese Namen kann die VM
-  kein Zertifikat bekommen. Der Apex bekommt stattdessen einen DSM-Eintrag
-  `kodiman-bremen.online → https://192.168.178.120:443`; die NAS holt sich das
-  Zertifikat per http-01 selbst. Damit Audit-Log und Client-Sperre in
-  `panel-web` echt bleiben, vertraut der UI-Vhost `X-Forwarded-For` von
-  `192.168.178.5` (`set_real_ip_from`, `real_ip_recursive`). Details im
-  Betriebstagebuch (`docs/WORKLOG.md`, Stand 5.12.2026).
+* **Gehören 80 und 443 einem anderen Gerät, hängt die VM an einem freien Port.**
+  In diesem Anschluss beantwortete ein NAS beide Ports (`Server: noindex`,
+  fremdes Zertifikat), die VM war über `57000 → VM:443` erreichbar (`/healthz`
+  nannte die laufende Version). Der Wildcard-Test lief dort genauso: `--resolve`
+  auf `198.51.100.7:57000` mit SNI `foo.dnstest.example.com` lieferte denselben
+  Fingerabdruck, `200` für Subdomain und Apex. Für **http-01** nützt der Port
+  nichts — die CA prüft Port 80, und der gehört dem anderen Gerät; ohne Eingriff
+  an Router oder NAS bleibt dns-01 der einzige Weg. Achtung beim Verallgemeinern:
+  ein weiterer offener Port (`8443`) war **nicht** die VM, dort antwortete ein
+  fremder Apache. Wer prüfen will, ob er die richtige Kiste erwischt, vergleicht
+  Fingerabdruck und `/healthz`.
+* **443 blieb beim NAS, weil dort fremde Namen hängen.** Auf dem Gerät lagen 24
+  Reverse-Proxy-Einträge, 21 davon Namen aus einer fremden DDNS-Zone auf
+  Container im LAN — ein Umzug der Portfreigabe hätte sie von außen gekappt, und
+  für diese Namen kann die VM kein Zertifikat bekommen. Stattdessen ein Eintrag
+  `example.com → https://203.0.113.120:443` (Weg b in
+  [`INSTALL-UBUNTU.md`](INSTALL-UBUNTU.md) §4.5). Damit Audit-Log und
+  Client-Sperre in `panel-web` echt bleiben, vertraut der UI-Vhost
+  `X-Forwarded-For` von `203.0.113.5` (`set_real_ip_from`,
+  `real_ip_recursive`); nachgemessen steht im `access.log` die Client-Adresse und
+  nicht der Proxy.
 * **`panelctl site apply` legt keine Zeile in `sites` an.** `save_site` lebt nur
   in `crates/panel-web/src/db.rs`; der Daemon rendert Vhost und Docroot. `shop`
   stand in `sites-enabled`, fehlte im Panel und wurde nach dem Durchlauf von Hand
@@ -341,10 +342,9 @@ Zwei Befunde, die nicht das Zertifikat betreffen, aber beim Betrieb auffallen:
   also, wie er abgenommen wurde. Gilt für jeden CLI-Deploy.
 
 Offen bleiben nur die Punkte mit Browser (`/sites/shop/certificate`, `/audit`),
-der Inhalt der Site und der Handgriff in DSM. `shop` liefert weiter den
-Platzhalter (`PLACEHOLDER_HTML` aus `crates/panel-system/src/release.rs:16`),
-weil auf der VM kein Quelltext liegt. `acme_directory` steht seit dem 5.12.2026
-wieder auf Produktion (`/etc/kodimans/panel.toml`). In DSM fehlen zwei Klicks:
-Reverse-Proxy-Eintrag `https://kodiman-bremen.online:443 →
-https://192.168.178.120:443` und ein Zertifikat für den Apex; beides liegt auf
-der NAS-Seite und ist von der VM aus nicht zu erledigen.
+der Inhalt der Site und der Handgriff am vorschaltenden Gerät (Eintrag
+`example.com → https://203.0.113.120:443`, Zertifikat für den Namen). `shop`
+liefert weiter den Platzhalter (`PLACEHOLDER_HTML` aus
+`crates/panel-system/src/release.rs:16`), weil auf der VM kein Quelltext liegt.
+`acme_directory` steht seit dem 5.12.2026 wieder auf Produktion
+(`/etc/kodimans/panel.toml`).
