@@ -265,9 +265,11 @@ sonst scheitert der Lauf am Lesen statt an der Challenge-Art.
    sudo systemctl reload nginx` — die Sicherung enthält auch `acme.json`, der
    Zustand ist danach der von vorher.
 4. **Directory zurückstellen.** Nach einem Staging-Lauf gehört
-   `acme_directory` in `/settings` wieder auf Produktion. Das gespeicherte
-   Kontokonto ist dann noch das Staging-Konto; der Knopf **Konto aktualisieren**
-   verweigert genau diesen Wechsel und nennt beide URLs
+   `acme_directory` in `/settings` wieder auf Produktion. Erledigt am 5.12.2026
+   direkt in `/etc/kodimans/panel.toml` (Sicherung, Rechte `0640 root:kodimans`,
+   danach `paneld` und `panel-web` neu gestartet) — die Oberfläche schreibt dieselbe
+   Datei. Das gespeicherte Kontokonto ist dann noch das Staging-Konto; der Knopf
+   **Konto aktualisieren** verweigert genau diesen Wechsel und nennt beide URLs
    ([`OFFEN.md`](OFFEN.md), Abschnitt 2). Wer das prüfen will, hat damit
    gleichzeitig die Abnahme der Kontoadresse in der Hand.
 
@@ -322,8 +324,14 @@ Zwei Befunde, die nicht das Zertifikat betreffen, aber beim Betrieb auffallen:
   Cloudflare-Origin-Zertifikat (bis 2040).
 * **`panelctl site apply` legt keine Zeile in `sites` an.** `save_site` lebt nur
   in `crates/panel-web/src/db.rs`; der Daemon rendert Vhost und Docroot. `shop`
-  steht in `sites-enabled` und fehlt im Panel. Wer die Site in der Oberfläche
-  braucht, legt sie dort an; das gilt für jeden CLI-Deploy.
+  stand in `sites-enabled`, fehlte im Panel und wurde nach dem Durchlauf von Hand
+  ergänzt (`slug`, `docroot`, `tls = acme`, Domains primär `dnstest.…` plus
+  `*.dnstest.…`), geschrieben als `panelweb`, damit `panel.db-wal` nicht root
+  gehört. Ein Deploy aus der Oberfläche ruft kein `SiteApply` — der Vhost bleibt
+  also, wie er abgenommen wurde. Gilt für jeden CLI-Deploy.
 
 Offen bleiben nur die Punkte mit Browser (`/sites/shop/certificate`, `/audit`)
-und das Zurückstellen von `acme_directory` auf Produktion.
+und der Inhalt der Site: `shop` liefert weiter den Platzhalter
+(`PLACEHOLDER_HTML` aus `crates/panel-system/src/release.rs:16`), weil auf der VM
+kein Quelltext liegt. `acme_directory` steht seit dem 5.12.2026 wieder auf
+Produktion (`/etc/kodimans/panel.toml`).
