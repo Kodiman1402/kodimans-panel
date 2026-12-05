@@ -950,11 +950,13 @@ fehlen nur noch die bewusst zurückgestellten Punkte 44 und 45; 52 ist in Welle 
 nachgeholt (Code fertig, VM-Abnahme offen). Der Nachzügler 38 aus Welle 8 ist mit
 Welle 10 fertig geworden. Was heute offen ist, steht als Abhakliste mit Aufwand,
 Einstieg und Reihenfolge in [`docs/OFFEN.md`](docs/OFFEN.md). Der aktuelle Stand
-ist **0.3.4** — Welle 7 bis 10 in einem Schnitt, dazu der Patch am
+ist **0.3.5** — Welle 7 bis 10 in einem Schnitt, dazu der Patch am
 SSH-Speichern, der CI-Nachlauf, die Startseite des APT-Repositorys, die jetzt
-beim Bauen aus einer Vorlage entsteht, und der Nachschnitt, mit dem das `.deb`
-wieder seine eigene Version mitbringt (Was sich geändert hat, steht in
-[`CHANGELOG.md`](CHANGELOG.md)):
+beim Bauen aus einer Vorlage entsteht, der Nachschnitt, mit dem das `.deb`
+wieder seine eigene Version mitbringt, der dns-01-Weg samt Import eines eigenen
+Zertifikats — und zuletzt die PHP-Erweiterungen, die jetzt in einer eigenen
+systemd-Unit installiert werden statt im sandboxed `paneld` (Was sich geändert
+hat, steht in [`CHANGELOG.md`](CHANGELOG.md)):
 
 | Welle | Inhalt | Stand |
 |-------|--------|-------|
@@ -990,7 +992,7 @@ Davor, als Historie:
 2. **Phase 2** – Let's Encrypt (ACME http-01) inkl. Konto-Verwaltung,
    Bootstrap-Vhost, Hintergrund-Erneuerung und External Account Binding
    (`acme_eab_kid`/`acme_eab_hmac` für ZeroSSL, Google Trust Services und
-   interne CAs) sind fertig. Dazu seit 0.3.4: die Kontoadresse eines
+   interne CAs) sind fertig. Dazu seit 0.3.5: die Kontoadresse eines
    bestehenden Kontos ändern und Wildcards über **dns-01** (Panel zeigt die
    TXT-Records, ein Mensch trägt sie ein — solche Paare erneuert `paneld`
    bewusst nicht selbst). Offen sind eine feinere Retry-/Rate-Limit-Steuerung

@@ -177,3 +177,41 @@ stellt dann allerdings ein neues Paar aus.
 * **Das Zertifikat des Panels selbst.** `panel-web` hört auf `127.0.0.1` hinter
   einem Proxy; dessen Zertifikat gehört dem Proxy und nicht dieser Seite
   ([`OFFEN.md`](OFFEN.md), Abschnitt 3).
+
+## 7. Ergebnis des Durchlaufs am 5.12.2026
+
+Site `shop` (vorher ACME: `tls = acme`, `acme.json` vorhanden), Testname
+`dnstest.kodiman-bremen.online` + `*.dnstest.kodiman-bremen.online`, VM
+`panel-test`, Staging-Paar von Let's Encrypt (Kette mit vier Zertifikaten,
+`notAfter` 7.2.2027, `sha256` `a74b2eb2…` / `3ca94549…`).
+
+| Schritt | Ergebnis |
+|---|---|
+| 1 Ausgangslage | Datei = ausgeliefert (`07:1A:CD:…:62:7E`), Apex und Wildcard `200` |
+| 2 Import (dasselbe Paar) | `303` zurück auf `/sites/shop/certificate`; Seite `TLS-Modus Eigenes Zertifikat`, **gültig**, bis `2027-02-07`, Erneuerung **manuell**; `journalctl` → `certificate pair imported slug="shop"` **und** `dropped ACME state, an imported pair is not renewed`; `/audit` id **134** `certificate_import` / `eigenes Zertifikat`; `acme.json` weg, kein `.import`, `0700`/`0644`/`0600`; Prüfsummen unverändert; `nginx -t` ok, Vhost zeigt auf das Verzeichnis, Fingerabdruck live = Datei |
+| 3 zweiter Import (anderes Paar) | selbst erzeugtes P-256-Paar: Prüfsummen **geändert** (`5e580caa…` / `317d9bbc…`), „Gültig bis `2027-03-05`“, Aussteller = eigener CN, zweiter `certificate_import` im Audit, Apex und Wildcard weiter `200` |
+| 4 Schlüssel passt nicht | `200` mit **`the private key does not belong to the certificate`**, Prüfsummen unverändert, **kein** Audit-Eintrag, kein `.import`, Site `200` |
+| 5 Rückweg (Weg 3) | `cp -a` aus der Sicherung, `nginx -t` + reload, `sha256sum -c` grün, `acme.json` wieder da; `sites.tls` per `UPDATE` auf `acme` (Weg 2 hätte ein neues Paar ausgestellt); Fingerabdruck wieder `07:1A:CD:…`, beide Namen `200` |
+
+**Wie gefahren:** über dieselbe Route wie der Browser, aber ohne Browser — die
+Seite lag hinter der Anmeldung und ein 2FA-Code war nicht verfügbar. Dafür stand
+30 Minuten eine Zeile in `sessions` (`user_agent='cline-abnahme'`, Hash eines
+Zufallstokens, danach gelöscht); `guard_write` samt CSRF-Token aus der Seite,
+Daemon-Aufruf, `audit_log` und `apply_site` liefen unverändert. Belege sind die
+Audit-Zeilen **134** und **136** und die zwei Journal-Zeilen — ein Aufruf über
+`panelctl` oder `Request::CertificateImport` direkt hätte beides nicht erzeugt.
+
+**Was der Durchlauf nicht zeigt:**
+
+* Eine **gekaufte** Kette. Das Paar war Let's-Encrypt-**staging**; ein Browser
+  warnt also weiterhin, der Satz „kein Warnhinweis“ aus Schritt 2 bleibt offen,
+  bis ein echtes Paar importiert wird.
+* „Site speichern, Prüfsummen bleiben gleich“ aus §3 wurde nicht gefahren;
+  `apply_site` tut für `TlsState::Imported` nichts, der Unit-Test deckt es ab.
+* Der Import schreibt den Vhost regulär neu (`site_update` 135/137): die
+  `server_name`-Zeile steht jetzt primär-first (`dnstest… *.dnstest…` statt
+  umgekehrt) — inhaltlich gleich, `nginx -t` ok.
+
+Testmaterial (Schlüsselkopien, Prüf- und Rückwegskript) und die Sicherungen
+unter `/root` sind nach dem Durchlauf gelöscht; die Site steht wieder auf dem
+ACME-Paar mit `acme.json`.

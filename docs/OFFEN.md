@@ -1,10 +1,11 @@
 # Offene Punkte
 
-Stand **4.12.2026**, Version **0.3.4** (auf dem Testhost läuft Commit
-`fdf97c6`; der Import eines eigenen Zertifikats samt Migration 0013, die
-ACME-Kontoadresse, das Bandbreiten-Limit und die dns-01-Challenge für Wildcards
-sind neuer als dieser Stand und dort noch nicht installiert). Diese Datei ist
-die Abhakliste: was gebaut **und belegt** ist
+Stand **5.12.2026**, Version **0.3.4** (auf dem Testhost liegt Paketstand 0.3.4;
+der Import eines eigenen Zertifikats und die dns-01-Challenge für Wildcards sind
+dort am 5.12.2026 abgenommen —
+[`ABNAHME-ZERTIFIKAT-IMPORT.md`](ABNAHME-ZERTIFIKAT-IMPORT.md) §7,
+[`ABNAHME-DNS01.md`](ABNAHME-DNS01.md) §9). Diese Datei ist die Abhakliste:
+was gebaut **und belegt** ist
 (Abschnitt 1), was nur noch **abgenommen** werden muss (2), welche **Features
 fehlen** (3), was **bewusst nicht** kommt (4), in welcher **Reihenfolge** es
 weitergeht (5), was die aktuelle Installation ausmacht (6) und wie ein
@@ -53,12 +54,16 @@ sich zurücknehmen (7) und die Oberfläche hat keine Skript-Angriffsfläche (8).
 |-------|-------|-----------|
 | **ICMP-Schalter und Port-Weiterleitung** (Welle 12, Punkt 52) | Code, Tests und Rollback stehen (`crates/panel-system/src/ufwfiles.rs`, verwalteter Block in `/etc/ufw/before.rules`), die Seite ist `/firewall` | Die sieben Schritte aus [`ABNAHME-ICMP-DNAT.md`](ABNAHME-ICMP-DNAT.md): gesperrter Ping wird verworfen, PMTU-Typen kommen weiter durch, eine Weiterleitung trägt auf einen zweiten Host, der Rückweg (`before.rules` aus der Sicherung plus `ufw reload`) stellt den Ausgangszustand her. Unit-Tests prüfen den erzeugten Text, nicht den Kernel |
 | **Welle 10 auf der VM** (Punkte 47–51) | `cargo test` deckt die Punkte ab | Ein Durchlauf mit echtem Traffic, einem `sshd`-Reload und einem Browser; die Roadmap sagt das selbst (Zeile 37–39) |
-| **Eigenes Zertifikat importieren** | Code, Test und Rollback stehen (`Request::CertificateImport`, `certs::import_pair` mit Staging und SPKI-Vergleich, Formular auf `/sites/{slug}/certificate`, `sites.tls = 'imported'` aus Migration 0013); der Sandbox-Test `an_imported_pair_is_served_by_nginx` belegt, dass nginx danach genau dieses Paar ausliefert (Fingerabdruck über `openssl s_client`) | Die sechs Schritte aus [`ABNAHME-ZERTIFIKAT-IMPORT.md`](ABNAHME-ZERTIFIKAT-IMPORT.md): ein **echtes** Paar (gekaufte Kette, Zwischenzertifikate) importieren, `nginx -t`, Dateirechte und Audit-Log prüfen, Browser ohne Warnung, ein zweites Speichern und ein zweiter Import, ein Schlüssel, der nicht zur Kette passt, wird abgelehnt **und** die Site liefert weiter — und bei einer vorherigen ACME-Site ist `acme.json` danach weg, die Erneuerungsschleife fasst sie also nicht an |
 | **ACME-Kontoadresse eines bestehenden Kontos ändern** | Code, Tests und Doku stehen (`AcmeIssuer::update_account` mit Directory-Vergleich vor dem `POST`, `Request::AcmeAccountUpdate`, Knopf „Konto aktualisieren“ auf `/settings`, Audit-Aktion `acme_account_update`) | Ein Lauf gegen Let's Encrypt **staging**: Adresse in `/settings` ändern, speichern, Knopf drücken, im Konto bei der CA steht die neue Adresse (`journalctl -u paneld` → `updated the ACME account contacts`), `/audit` zeigt `acme_account_update`. Danach `acme_directory` auf Produktion stellen und erneut drücken: die Seite muss ablehnen und beide URLs nennen (das Konto liegt noch bei staging). Ohne `<ssl>/acme-account.json` meldet sie „gibt es noch kein Konto“, nicht einen Fehler |
 
-Alle vier brauchen keinen neuen Entwurf, sondern einen VM-Lauf mit Protokoll.
-Das Protokoll steht im Betriebstagebuch (`docs/WORKLOG.md`); es gehört zum
-Arbeitsstand und ist nicht Teil dieses Repositories.
+Alle drei brauchen keinen neuen Entwurf, sondern einen VM-Lauf mit Protokoll
+im Betriebstagebuch (`docs/WORKLOG.md`), das zum Arbeitsstand gehört und
+nicht Teil dieses Repositories ist. Der **Import eines eigenen Zertifikats**
+ist am 5.12.2026 durchgelaufen und dort protokolliert
+5.12.2026 durchgelaufen und dort protokolliert
+([`ABNAHME-ZERTIFIKAT-IMPORT.md`](ABNAHME-ZERTIFIKAT-IMPORT.md) §7); an ihm
+fehlt nur noch ein **gekauftes** Paar, weil das Staging-Zertifikat im Browser
+warnt, und der Punkt „Site speichern, Prüfsummen bleiben gleich“ (Unit-Test).
 
 ## 3. Was noch fehlt — mit Grund, Aufwand und Einstieg
 
@@ -130,7 +135,8 @@ Nach Nutzen je Aufwand, nicht nach Wellen-Nummer:
    Installation verwalten.
 
 Der Import eines eigenen Zertifikats stand hier bis zu diesem Stand an zweiter
-Stelle; er ist gebaut und wartet nur noch auf die Abnahme aus Abschnitt 2. Die
+Stelle; er ist gebaut und am 5.12.2026 abgenommen
+([`ABNAHME-ZERTIFIKAT-IMPORT.md`](ABNAHME-ZERTIFIKAT-IMPORT.md) §7). Die
 **ACME-Kontoadresse** ist an ihrer Stelle gebaut (4.12.2026): ein eigener Knopf
 auf `/settings` schickt `mailto:<acme_email>` per RFC-8555-`POST` an das
 bestehende Konto, lehnt aber ab, wenn das gespeicherte Konto zu einer anderen

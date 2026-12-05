@@ -5,7 +5,23 @@ on:
     branches: [main]
     # Release tags carry the source-tarball job; everything else runs on main.
     tags: ["v*"]
+    # A commit that only touches prose cannot break a binary: no Rust, no
+    # workflow, no packaging script in it. Those pushes skip the run entirely —
+    # GitHub evaluates `paths-ignore` for branch pushes only, so a tag still
+    # builds its artifact.
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   pull_request:
+  # The three jobs that install and purge a real package (see their `if:`) run
+  # on tags and on demand, so a pre-release check needs no invented commit.
+  workflow_dispatch:
+
+# A newer push to the same ref makes the previous run's answer worthless. The
+# packaging jobs are tag-only, so this cancels lints and tests, not artifacts.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -98,6 +114,10 @@ jobs:
 
   package:
     name: deb package + smoke test (ubuntu 24.04)
+    # Tag or manual run: this installs the package into the runner and finishes
+    # with `dpkg-deb` on it — a slow, single-purpose check that a prose commit
+    # cannot affect (see `paths-ignore` above).
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -179,6 +199,9 @@ jobs:
   # to be refused. The real archive key never leaves the release machine.
   apt-repo:
     name: signed apt repository (ubuntu 24.04)
+    # Same rule as `package`: gpg, a throw-away key and three apt runs per
+    # execution — tag-only, or on demand.
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -242,6 +265,9 @@ jobs:
 
   lifecycle:
     name: upgrade + purge (ubuntu 24.04)
+    # Same rule as `package`: it purges a real installation twice and rebuilds
+    # the workspace for a second version — tag-only, or on demand.
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7

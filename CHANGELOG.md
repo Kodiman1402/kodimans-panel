@@ -6,6 +6,32 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 
 ## [Unreleased]
 
+## [0.3.5] - 5.12.2026
+
+### Behoben
+
+* **PHP-Erweiterungen lassen sich auf einem gehärteten Host installieren.**
+  `phpext::CommandHost::install` rief `apt-get` im Prozess von `paneld` auf —
+  und der läuft in einer Sandbox (`ProtectSystem=strict`, `RestrictSUIDSGID`,
+  `NoNewPrivileges`). `dpkg` scheiterte dort an der schreibgeschützten Wurzel
+  (`/var/lib/dpkg`, `/var/cache/apt`) und am `setuid` auf `_apt`; auf der Seite
+  blieb eine apt-Fehlermeldung, die den Grund nicht nannte. Der Lauf geht jetzt
+  wie bei den Paket-Updates durch `systemd-run`: eine transiente Unit
+  `panel-php-ext-<paket>` mit `--collect --pipe --wait`, in root's eigenem
+  Kontext, während der Aufruf weiter blockiert — die Seite behält „ein Klick,
+  eine Antwort“ statt eines abgekoppelten Jobs, den sie pollen müsste. `--pipe`
+  gibt apts Ausgabe und **apts Exit-Code** zurück, `--setenv
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a` verhindert Rückfragen,
+  `-o DPkg::Lock::Timeout=120` wartet wie die Update-Seite auf einen fremden
+  Paketvorgang. Hosts ohne laufenden Manager (Container, Entwicklungsrechner —
+  dort ist der Daemon nicht sandboxed) fallen auf `apt-get` im Prozess zurück;
+  erkannt am fehlenden `systemd-run` oder an dessen Bus-Fehler. Drei
+  Fehlermeldungen sind neu und nennen den nächsten Schritt: „läuft bereits eine
+  Installation“ bei einer stehengebliebenen Unit, `Read-only file system` →
+  Paket von Hand installieren, und der Lock-Hinweis wie bisher. Tests:
+  Argumentvektor (Unit-Name, `--pipe`/`--wait`, Paket als letztes Wort nach
+  `--`), Erkennung des fehlenden Managers und die beiden neuen Meldungen.
+
 ### Hinzugefügt
 
 * **Wildcard-Zertifikate über DNS (ACME dns-01), ohne Provider-Zugang.** Eine
@@ -2448,7 +2474,8 @@ Erster Stand, der als Paket auf Ubuntu 24.04 installierbar ist.
 <!-- Vergleichslinks: nur für Versionen, die im öffentlichen Repository einen
      Tag haben. 0.1.0/0.1.1 liegen als .deb im APT-Repository, aber ohne Tag;
      0.1.3 bis 0.1.7 und 0.1.10 bis 0.1.12 waren interne Stände. -->
-[Unreleased]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.4...HEAD
+[0.3.5]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.1...v0.3.2

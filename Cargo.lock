@@ -1503,7 +1503,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "panel-cli"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1522,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "panel-core"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -1531,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "panel-ipc"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "base64 0.22.1",
  "panel-core",
@@ -1545,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "panel-system"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "bcrypt",
  "flate2",
@@ -1569,7 +1569,7 @@ dependencies = [
 
 [[package]]
 name = "panel-web"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1593,7 +1593,7 @@ dependencies = [
 
 [[package]]
 name = "paneld"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "clap",
