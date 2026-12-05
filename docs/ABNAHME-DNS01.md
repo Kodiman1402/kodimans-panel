@@ -306,26 +306,51 @@ Nameserver, SOA im gleichen Haus), Site `shop`, Testnamen
 | 3 Verteilung | beide Werte bei Systemresolver, 1.1.1.1, 8.8.8.8, 9.9.9.9 |
 | 4 Ausstellung | `Valid`, SAN = Wildcard + Parent, `"challenge": "dns-01"`, Kette 4, SPKI identisch |
 | 4 Vhost | `server_name *.dnstest… dnstest…`, `nginx -t` ok, Fingerabdruck live = Datei, `200` für Subdomain und Apex — lokal **und** von außen über `57000` |
-| 5 Fehlversuch | `order ended in status Invalid`, PEMs/SANs unverändert, Auftrag bleibt; die Audit-Zeile `certificate_dns_finish_failed` fehlt noch — sie entsteht nur im Web-Pfad (siehe unten) |
+| 5 Fehlversuch | `order ended in status Invalid`, PEMs/SANs unverändert, Auftrag bleibt; nachgeholt am 5.12.2026 über den Web-Knopf: `certificate_dns_finish_failed` steht in `/audit` (siehe unten) |
 | 6 Erneuerung | `WARN … needs a manual renewal slug=shop`, kein Auftrag, `0` erneuert |
 | 7 Rückweg | kein `dns-abort`; Verwerfen per `dns-start`/Import/`rm` |
 
-Der letzte Punkt aus §5 ist ohne Browser nicht nachzuholen, und das ist eine
-Eigenschaft des Codes, kein Messfehler: `certificate_dns_finish_failed` wird an
-genau einer Stelle geschrieben, in `crates/panel-web/src/routes/sites.rs`, im
-Zweig nach `DaemonError::Remote` — also nur, wenn der Aufruf über die Seite
-kommt. Der Weg über `panelctl site dns-finish` (→ `Request::AcmeDnsFinish`)
-protokolliert nichts. Am selben Tag wurde deshalb der Bestand nachgeprüft: SAN
-Wildcard **und** Parent, Kette mit vier Zertifikaten, `privkey.pem` `0600`, SPKI
-von Schlüssel und Zertifikat identisch, `acme.json` mit `"challenge": "dns-01"`,
-**kein** `acme-pending.json`, der Fingerabdruck aus der Datei gleich dem, den
-`openssl s_client` mit SNI gegen `127.0.0.1:443` sieht, `200` für Subdomain und
-Apex. Die Gegenprobe „ohne Zone“ endet wie beschrieben: `no open DNS challenge
-in …: start the order again` und `EXIT=1`, ohne die CA zu fragen —
-`finish_dns_order` liest `acme-pending.json` vor dem ersten Netzzugriff. Für die
-fehlende Zeile bleibt ein Knopfdruck: Auftrag per `panelctl site dns-start`
-öffnen, auf der Seite **Prüfen und ausstellen** drücken (die Zone trägt die
-alten Werte, die Prüfung scheitert), danach `acme-pending.json` löschen.
+**Der letzte Punkt aus §5 ist am 5.12.2026 nachgeholt.** Er braucht den
+Web-Pfad: `certificate_dns_finish_failed` wird an genau einer Stelle
+geschrieben, in `crates/panel-web/src/routes/sites.rs`, im Zweig nach
+`DaemonError::Remote` — also nur, wenn der Aufruf über die Seite kommt. Der Weg
+über `panelctl site dns-finish` (→ `Request::AcmeDnsFinish`) protokolliert
+nichts, und ein Ersatz über die API fehlt (`api_tokens` ist leer, die Route
+nimmt `Form<CsrfForm>` plus `guard_write`). Also Auftrag per `panelctl site
+dns-start` öffnen, auf `/sites/shop/certificate` **Prüfen und ausstellen**
+drücken, danach `acme-pending.json` löschen. Ergebnis: die Seite kam mit „Die
+Zertifizierungsstelle hat den Auftrag nicht bestätigt: ACME: certificate order
+ended in status Invalid“ zurück, die Records standen weiter da, und `/audit`
+zeigte `certificate_dns_finish_failed` für `shop` mit demselben Text, dem
+Akteur und der Adresse des Browsers. `sha256sum` der beiden PEM war vor und nach
+dem Versuch identisch, `acme-pending.json` lag danach weiter da und wurde von
+Hand entfernt; die Site lieferte unverändert denselben Fingerabdruck, `200` für
+Apex und Subdomain. Die Gegenprobe „ohne Zone“ endet wie beschrieben: `no open
+DNS challenge in …: start the order again` mit `EXIT=1`, ohne die CA zu fragen —
+`finish_dns_order` liest `acme-pending.json` vor dem ersten Netzzugriff.
+
+Zwei Beobachtungen aus dem Nachlauf, die beim nächsten Mal Zeit sparen:
+
+* **Eine wiederholte Bestellung braucht keinen Record.** Für einen Namen, den
+  die CA vor kurzem schon geprüft hat, antwortet `dns-start` mit „the CA reused
+  a recent validation, no record needed“ und null Records — ein Klick auf
+  „Prüfen und ausstellen“ würde dann **gelingen**. Wer den Fehlerfall zeigen
+  will, nimmt einen frischen Namen (hier `*.kaputt2.dnstest.example.com`); der
+  erste Anlauf mit `dnstest.example.com` hätte nichts bewiesen.
+* **Die Journal-Zeile nennt die Konfiguration, nicht die CA.** `start_dns_order`
+  protokolliert `directory=%self.config.directory` — in diesem Anschluss stand
+  dort Produktion, der Auftrag lief aber gegen Staging: `AcmeIssuer::account`
+  liest `acme-account.json`, und
+  `instant_acme::AccountBuilder::from_credentials` baut den Client aus dem
+  **dort gespeicherten** `directory` (die Konfiguration wird nur für die
+  Entscheidung `needs_issue` und für Log/Anzeige benutzt). Für diese Abnahme war
+  das der gewünschte Fall — der absichtliche Fehlversuch kostete kein
+  Produktionskontingent. Im Betrieb ist es eine Falle: ein gespeichertes Konto
+  bei einer anderen CA wird weiter benutzt, während Log und Konfiguration
+  Produktion sagen; wer die CA wirklich wechseln will, muss das Konto neu
+  anlegen (die Kontoadresse lässt sich laut
+  [`OFFEN.md`](OFFEN.md) Abschnitt 2 umstellen, `update_account` lehnt eine
+  fremde Directory ausdrücklich ab).
 
 Drei Befunde, die nicht das Zertifikat betreffen, aber beim Betrieb auffallen:
 
@@ -358,10 +383,16 @@ Drei Befunde, die nicht das Zertifikat betreffen, aber beim Betrieb auffallen:
   gehört. Ein Deploy aus der Oberfläche ruft kein `SiteApply` — der Vhost bleibt
   also, wie er abgenommen wurde. Gilt für jeden CLI-Deploy.
 
-Offen bleiben nur die Punkte mit Browser (`/sites/shop/certificate`, `/audit`),
-der Inhalt der Site und der Handgriff am vorschaltenden Gerät (Eintrag
-`example.com → https://203.0.113.120:443`, Zertifikat für den Namen). `shop`
-liefert weiter den Platzhalter (`PLACEHOLDER_HTML` aus
-`crates/panel-system/src/release.rs:16`), weil auf der VM kein Quelltext liegt.
-`acme_directory` steht seit dem 5.12.2026 wieder auf Produktion
-(`/etc/kodimans/panel.toml`).
+Mit dem Nachlauf ist die Abnahme vollständig: `/sites/shop/certificate` zeigte
+Status **gültig**, 63 Tage Restlaufzeit (bis 7.2.2027), SAN Wildcard **und**
+Parent, Erneuerung „manuell — über DNS bestätigt“, und beide Audit-Wege sind
+gesehen (Erfolg `certificate_dns_finish` am 5.12., Fehler
+`certificate_dns_finish_failed` im Nachlauf). Offen bleiben nur Dinge, die nicht
+zur Challenge gehören: der Inhalt der Site, der Handgriff am vorschaltenden
+Gerät (Eintrag `example.com → https://203.0.113.120:443`, Zertifikat für den
+Namen) und die Kontoadresse der CA. `shop` liefert weiter den Platzhalter
+(`PLACEHOLDER_HTML` aus `crates/panel-system/src/release.rs:16`), weil auf der
+VM kein Quelltext liegt. `acme_directory` steht seit dem 5.12.2026 wieder auf
+Produktion (`/etc/kodimans/panel.toml`); gespeichertes Konto und Paar sind aber
+noch die der Staging-CA — für ein Produktionspaar braucht es einen Auftrag mit
+einem Konto bei der Produktions-Directory.

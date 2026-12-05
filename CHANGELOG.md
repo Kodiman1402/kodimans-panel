@@ -386,21 +386,22 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
   `packaging/` und alle Vorlagen bleiben unverändert — der direkte Weg
   (443 → VM) ist und bleibt der Regelfall, ohne `set_real_ip_from` und ohne HSTS.
 
-* **`docs/ABNAHME-DNS01.md` §9: Nachkontrolle statt Behauptung.** Der letzte
-  Punkt aus §5 („`certificate_dns_finish_failed` steht im Audit“) ist ohne
-  Browser nicht nachzuholen: die Aktion wird an genau einer Stelle geschrieben,
-  in `crates/panel-web/src/routes/sites.rs` nach `DaemonError::Remote`, der
-  CLI-Weg (`Request::AcmeDnsFinish`) protokolliert nichts. Ein Ersatz über die
-  API fehlt — `api_tokens` ist leer, und die Route nimmt `Form<CsrfForm>` plus
-  `guard_write`. §9 sagt das jetzt statt es zu verschweigen, nennt die
-  Bestandsprüfung (SAN Wildcard **und** Parent, Kette vier Zertifikate,
-  `privkey.pem` `0600`, SPKI identisch, Fingerabdruck aus der Datei gleich dem
-  per SNI gegen `127.0.0.1:443`, `200` für Subdomain und Apex) und die
-  Gegenprobe ohne offenen Auftrag (`no open DNS challenge …`, `EXIT=1`, keine
-  CA-Anfrage, weil `finish_dns_order` `acme-pending.json` vor dem ersten
-  Netzzugriff liest). [`docs/OFFEN.md`](docs/OFFEN.md) führt den Punkt deshalb
-  weiter unter „Nachweis offen“ — mit genau einem offenen Schritt und dem
-  Knopfdruck, der ihn schließt.
+* **`docs/ABNAHME-DNS01.md` §9: die Abnahme ist vollständig.** Der letzte
+  Punkt aus §5 („`certificate_dns_finish_failed` steht im Audit“) brauchte den
+  Web-Pfad: die Aktion wird an genau einer Stelle geschrieben, in
+  `crates/panel-web/src/routes/sites.rs` nach `DaemonError::Remote`, während der
+  CLI-Weg (`Request::AcmeDnsFinish`) nichts protokolliert und ein Ersatz über
+  die API fehlt (`api_tokens` leer, `Form<CsrfForm>` plus `guard_write`). Der
+  Knopfdruck ist am 5.12.2026 erfolgt: `/audit` zeigt die Zeile, die
+  PEM-Summen sind unverändert, `acme-pending.json` wurde danach von Hand
+  entfernt. §9 hält außerdem zwei Beobachtungen fest, die beim nächsten Lauf
+  Zeit sparen — eine wiederholte Bestellung für einen bereits geprüften Namen
+  liefert **null** Records (die CA verwendet die Autorisierung wieder, der
+  Fehlerfall braucht also einen frischen Namen), und `start_dns_order`
+  protokolliert die *konfigurierte* Directory, während der Client aus dem
+  `directory` in `acme-account.json` gebaut wird.
+  [`docs/OFFEN.md`](docs/OFFEN.md) führt den Punkt deshalb nicht mehr unter
+  „Nachweis offen“.
 
 ## [0.3.4] - 3.12.2026
 

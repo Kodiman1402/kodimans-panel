@@ -267,11 +267,14 @@ Netz-Diagnose (55).
   Schemaänderung nicht rückgängig. Das braucht ein Konzept (Kopie, Sicherung,
   Rückweg) und eine Test-Domain.
 * **ACME DNS-01 mit Provider-API, GoAccess, APT-Repository unter fester
-  Adresse** — die DNS-Challenge selbst ist gebaut (manuell, siehe
-  [`OFFEN.md`](OFFEN.md)); automatisch erneuern kann ein Wildcard-Paar erst mit
-  Zugangsdaten je Provider. GoAccess verlangt ein zusätzliches Paket (die eigene
-  Auswertung deckt Top-Pfade, Fehler und Besucher schon ab), und die feste
-  Host-Adresse ist eine DNS-/TLS-Aufgabe außerhalb dieses Repositories.
+  Adresse** — die DNS-Challenge selbst ist gebaut (manuell) und am 5.12.2026 auf
+  der Test-VM abgenommen: die acht Nachweise aus
+  [`ABNAHME-DNS01.md`](ABNAHME-DNS01.md) §9 stehen, die Fehlerzeile
+  `certificate_dns_finish_failed` im Audit eingeschlossen; automatisch erneuern
+  kann ein Wildcard-Paar erst mit Zugangsdaten je Provider. GoAccess verlangt
+  ein zusätzliches Paket (die eigene Auswertung deckt Top-Pfade, Fehler und
+  Besucher schon ab), und die feste Host-Adresse ist eine DNS-/TLS-Aufgabe
+  außerhalb dieses Repositories.
 
 | # | Punkt | Umfang | Stand |
 |---|-------|--------|-------|
