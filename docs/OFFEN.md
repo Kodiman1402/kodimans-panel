@@ -158,16 +158,21 @@ Prozessliste, Papierkorb, Java/.NET-Runtimes.
 
 ## 6. Zustand der Installation (für den nächsten Lauf)
 
-* **Version 0.3.6** ist auf dem Testhost installiert (Commit `92cb9ef`, Paket
-  `kodimans-panel_0.3.6_amd64.deb` in der VM gebaut, 10.833.256 Bytes),
-  `paneld` und `panel-web` aktiv, `/healthz` meldet
+* **Version 0.3.6** ist auf dem Testhost installiert — und zwar **das
+  veröffentlichte Paket**: `kodimans-panel_0.3.6_amd64.deb` aus dem
+  CI-Artefakt des Tags (Lauf `47499587448`, 10.837.922 Bytes, `679f6fed…`),
+  zusätzlich per `apt-get install --reinstall` aus dem Repository geholt
+  (`apt-cache policy` → `*** 0.3.6 500`). `paneld` und `panel-web` aktiv,
+  `/healthz` meldet
   `{"paneld":"0.3.6","profile":"production","setup":true,"sites":2,"status":"ok"}`,
   13 Migrationen angewandt (`0013_site_tls_imported.sql` als letzte; 0.3.6 bringt
   keine neue). `packaging/proxmox/verify-vm.sh` meldet **46 Checks, 0 Fehler** —
   neu darin: `/files -> 303 /login`, also „Route ist im installierten Build und
   die Sitzungsprüfung steht davor“. `dpkg --verify kodimans-panel` ist bis auf
   die bewusst geänderte `/etc/kodimans/panel.toml` still; die handkopierte Binär
-  aus dem ersten Deploy-Versuch ist weg.
+  aus dem ersten Deploy-Versuch ist weg. Das erste in der VM gebaute Paket
+  (10.833.256 Bytes, Commit `92cb9ef`) wurde damit durch die ausgelieferten
+  Bytes ersetzt — die Paketnummer allein hätte den Unterschied nicht gezeigt.
 * **Der `apt-mark hold` ist aufgehoben.** 0.3.5 kam über ein echtes
   `apt-get install` aus dem Repository; gehalten war nur die lokal gebaute
   0.3.4. Wer den Stand einfriert, setzt `apt-mark hold kodimans-panel` erneut.

@@ -1,29 +1,45 @@
 # Release-Checkliste
 
-Stand: **0.3.5 veröffentlicht** (5.12.2026: PHP-Erweiterungen laufen in einer
-transienten systemd-Unit, weil `paneld` mit `ProtectSystem=strict` und
-`NoNewPrivileges` selbst nicht nach `/usr` schreiben kann; der erste Lauf auf
-der Test-VM — `php8.3-gd` über `/php` — ist der Nachweis). Das APT-Repository
-führt 18 Versionen, zuletzt `0.3.5`, ausgeliefert als `gh-pages`-Commit
-`ea8c0e2` und von außen geprüft (Index mit 18 Paketen, `InRelease` vom
-5.12.2026 07:25:29 UTC mit `Good signature` gegen die ausgelieferte
-`kodimans-panel-archive.asc`, `.deb` mit 10.827.294 Bytes, `caf484a7…`);
-`packaging/apt/selftest.sh` auf der VM meldet 54 Prüfungen ohne Fehler, und
-`verify-published.sh --version 0.3.5 --deb …` meldet gegen die echte URL
-`OK: published APT repository verified` — Signatur, Fingerprint der Startseite,
-`Packages(.gz)` gegen `InRelease`, Indexeintrag, Pool-Größe und SHA256 sowie
-Byte-Gleichheit mit dem gebauten `.deb`. Release „Kodimans Server Panel 0.3.5“
+Stand: **0.3.6 veröffentlicht** (5.12.2026: der Upload ist im Panel erreichbar —
+eine eigene Seite `/files` mit Menüpunkt, bis zu 20 Dateien je Vorgang; Anlass war
+die Rückmeldung „ich finde im Panel keine Möglichkeit, Dateien hochzuladen“). Das
+APT-Repository führt 19 Versionen, zuletzt `0.3.6`, ausgeliefert als
+`gh-pages`-Commit `f02c8f5` und von außen geprüft (Index mit 19 Paketen,
+`InRelease` vom 5.12.2026 08:36:49 UTC mit `Good signature` gegen die
+ausgelieferte `kodimans-panel-archive.asc`, `.deb` mit 10.837.922 Bytes,
+`679f6fed…`); `packaging/apt/selftest.sh` auf der VM endet mit
+`OK: signed APT repository verified`, und `verify-published.sh --version 0.3.6
+--deb …` meldet gegen die echte URL `OK: published APT repository verified` —
+Signatur, Fingerprint der Startseite, `Packages(.gz)` gegen `InRelease`,
+Indexeintrag, Pool-Größe und SHA256 sowie Byte-Gleichheit mit dem gebauten
+`.deb`. Release „Kodimans Server Panel 0.3.6“ ist seit 08:38:58 UTC öffentlich
+(`draft=false`, `make_latest`, kein Prerelease) mit vier Assets — Tarball
+1.450.915 Bytes (`068da237…`, 278 Einträge unter `kodimans-panel-0.3.6/`), dessen
+`.sha256`, `.deb` (`679f6fed…`) und `SHA256SUMS` (191 Bytes); von außen meldet
+`shasum -a 256 -c SHA256SUMS` für beide `OK`. Das `.deb` ist das CI-Artefakt des
+Tags (Job `deb package + smoke test`, Lauf `47499587448`) und damit byte-identisch
+mit dem im Pool liegenden; die Test-VM hat es zusätzlich per
+`apt-get install --reinstall` aus dem Repository geholt (`apt-cache policy`:
+`*** 0.3.6 500`), danach meldet `verify-vm.sh` 46 Checks ohne Fehler. Der CI-Lauf
+zum Tag ist vollständig grün — 11 von 11 Jobs (`rustfmt`, `clippy`, `msrv`,
+`secret scan (gitleaks)`, `Security audit`, `cargo audit`, `test`,
+`deb package + smoke test`, `upgrade + purge`, `signed apt repository`,
+`source tarball`).
+Vorher **0.3.5** (5.12.2026: PHP-Erweiterungen laufen in einer transienten
+systemd-Unit, weil `paneld` mit `ProtectSystem=strict` und `NoNewPrivileges`
+selbst nicht nach `/usr` schreiben kann; der erste Lauf auf der Test-VM —
+`php8.3-gd` über `/php` — ist der Nachweis). Damals führte das Repository
+18 Versionen, zuletzt `0.3.5`, ausgeliefert als `gh-pages`-Commit `ea8c0e2`
+(`InRelease` vom 5.12.2026 07:25:29 UTC, `.deb` mit 10.827.294 Bytes,
+`caf484a7…`); `selftest.sh` meldete 54 Prüfungen ohne Fehler, `verify-published.sh`
+sein `OK`. Release „Kodimans Server Panel 0.3.5“
 ist seit 07:28 UTC öffentlich (`draft=false`, kein Prerelease) mit vier Assets —
 Tarball 1.438.717 Bytes (`cfdb433e…`, 278 Einträge unter
 `kodimans-panel-0.3.5/`), dessen `.sha256`, `.deb` (`caf484a7…`) und
-`SHA256SUMS` (191 Bytes). Das `.deb` ist wie bei 0.3.4 das CI-Artefakt des Tags
+`SHA256SUMS` (191 Bytes). Das `.deb` war wie bei 0.3.4 das CI-Artefakt des Tags
 (Job `deb package + smoke test`) und damit byte-identisch mit dem im Pool
-liegenden. Der CI-Lauf zum Tag (07:20:54 UTC ausgelöst, für `main` und
-`v0.3.5`) ist vollständig grün — 11 von 11 Jobs: `rustfmt`, `clippy`, `msrv`,
-`secret scan (gitleaks)`, `Security audit`, `cargo audit`, `test`,
-`deb package + smoke test`, `upgrade + purge`, `signed apt repository`,
-`source tarball`. Die drei Installationsjobs (`.deb`, `upgrade + purge`,
-`apt repository`) laufen seit diesem Tag nur noch auf Tags und von Hand: drei
+liegenden. Die drei Installationsjobs (`.deb`, `upgrade + purge`,
+`apt repository`) laufen seit jenem Tag nur noch auf Tags und von Hand: drei
 Ubuntu-Maschinen mit echtem apt sind für einen Doku-Push zu teuer.
 Vorher **0.3.4** (3.12.2026: Nachschnitt ohne Codeänderung — das 0.3.3-Paket
 trug in `/usr/share/doc/kodimans-panel/README.md` noch „Der aktuelle Stand ist
@@ -42,9 +58,9 @@ noch ein alter Worker gab, und `shellcheck` 0.9 meldete `SC2015` in
 `/security/ssh` antwortete `422`; davor `0.3.0` vom selben Tag) und `v0.1.15`
 (1. Dezember 2026); die Tags `v0.2.1` (`fe18d9f`) und `v0.2.2` (`cb0812f`) liegen
 im öffentlichen Repository ohne eigene Release-Seite.
-Öffentlich wird ein Einzel-Commit des jeweiligen Stands im Repository
-`Kodiman1402/kodimans-panel`, getaggt als `v0.3.5` — der Commit `a78f7ad`
-(Autor, Committer und Tagger geprüft: `Kodiman Himself
+Öffentlich wird je Release der Stand im Repository
+`Kodiman1402/kodimans-panel` abgelegt, getaggt als `v0.3.6` — der Commit
+`1b3d634` (Autor, Committer und Tagger geprüft: `Kodiman Himself
 <Kodiman1402@users.noreply.github.com>`; ein Klon unter dem Tag trägt 243
 Dateien, ohne `AGENTS.md` und ohne `docs/WORKLOG.md`). Commit und Tag brauchen
 **kein** `gh`, nur die Git-Credentials; `gh` ist erst für die Notizen, die Assets
@@ -53,8 +69,8 @@ CI-Artefakt des Tags zu holen (`gh run download <id> -n kodimans-panel-deb`), da
 an die Stelle von `build-deb.sh` tritt. Entwicklungshistorie und Betriebstagebuch
 bleiben im internen Repository. Doku-Commits auf dem öffentlichen `main` über dem
 Tag korrigieren nur den ausgelieferten Text; der Tag selbst bleibt stehen, damit
-Tag und Tarball unverändert bleiben (bei 0.3.4 war das `878c601`, bei 0.3.5 der
-Commit mit dieser Checkliste).
+Tag und Tarball unverändert bleiben (bei 0.3.4 war das `878c601`, bei 0.3.5
+`a78f7ad`, bei 0.3.6 der Commit mit dieser Checkliste).
 Das `.deb` liegt im
 signierten APT-Repository
 (`https://kodiman1402.github.io/kodimans-panel-apt`, Fingerprint
