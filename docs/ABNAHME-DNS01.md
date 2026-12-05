@@ -303,18 +303,23 @@ SOA `hostmaster.1und1.com`), Site `shop`, Testnamen
 | 2 Auftrag | `dns-01 order open`, ein Name, zwei Werte, `acme-pending.json`, kein PEM |
 | 3 Verteilung | beide Werte bei Systemresolver, 1.1.1.1, 8.8.8.8, 9.9.9.9 |
 | 4 Ausstellung | `Valid`, SAN = Wildcard + Parent, `"challenge": "dns-01"`, Kette 4, SPKI identisch |
-| 4 Vhost | `server_name *.dnstest… dnstest…`, `nginx -t` ok, Fingerabdruck live = Datei, `200` für Subdomain und Apex |
+| 4 Vhost | `server_name *.dnstest… dnstest…`, `nginx -t` ok, Fingerabdruck live = Datei, `200` für Subdomain und Apex — lokal **und** von außen über `57000` |
 | 5 Fehlversuch | `order ended in status Invalid`, PEMs/SANs unverändert, Auftrag bleibt |
 | 6 Erneuerung | `WARN … needs a manual renewal slug=shop`, kein Auftrag, `0` erneuert |
 | 7 Rückweg | kein `dns-abort`; Verwerfen per `dns-start`/Import/`rm` |
 
 Zwei Befunde, die nicht das Zertifikat betreffen, aber beim Betrieb auffallen:
 
-* **Die VM ist von außen nicht erreichbar.** Port 80 und 443 beantwortet eine
-  Synology (`Server: noindex`, `CN=himself.synology.me`), der Router leitet
-  beide dorthin. http-01 wäre auf dieser Maschine also von außen unmöglich;
-  dns-01 ist ohne Portfreigabe der einzige Weg. Für die Abnahme zählt der
-  Nachweis über `127.0.0.1` — er ist erbracht.
+* **Die 80/443 gehören der Synology, die VM hängt an 57000.** Port 80 und 443
+  beantwortet ein NAS (`Server: noindex`, `CN=himself.synology.me`), die VM ist
+  über `57000 → VM:443` erreichbar (`/healthz` nennt `paneld 0.3.4`). Der
+  Wildcard-Test lief dort genauso: `--resolve` auf `84.155.42.139:57000` mit SNI
+  `foo.dnstest…` liefert denselben Fingerabdruck, `200` für Subdomain und Apex.
+  Für **http-01** nützt der Port nichts — die CA prüft Port 80, und der gehört
+  dem NAS. Ohne Router- oder NAS-Eingriff bleibt dns-01 der einzige Weg zum
+  Zertifikat. Achtung beim Verallgemeinern: `8443` ist **nicht** die VM, dort
+  antwortet ein Apache mit der KODIMAN-Startseite und einem
+  Cloudflare-Origin-Zertifikat (bis 2040).
 * **`panelctl site apply` legt keine Zeile in `sites` an.** `save_site` lebt nur
   in `crates/panel-web/src/db.rs`; der Daemon rendert Vhost und Docroot. `shop`
   steht in `sites-enabled` und fehlt im Panel. Wer die Site in der Oberfläche
