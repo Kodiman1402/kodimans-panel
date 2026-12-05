@@ -1093,13 +1093,29 @@ echo | openssl s_client -connect example.com:443 -servername example.com \
   2>/dev/null | openssl x509 -noout -subject -fingerprint -sha256
 ```
 
-Zwei Antworten: den Namen immer mit `https://` aufrufen (Lesezeichen), oder einen
+Drei Antworten: den Namen immer mit `https://` aufrufen (Lesezeichen), einen
 **zweiten** Reverse-Proxy-Eintrag nur für Quelle *HTTP 80* → Ziel
-`https://203.0.113.120:443` anlegen — dann landet auch `http://` beim Panel. Ein
-`add_header Strict-Transport-Security "max-age=31536000" always;` in der lokalen
-Vhost-Kopie erspart das dem Browser nach dem ersten HTTPS-Aufruf; das Panel setzt
-HSTS für eigene Sites, die UI-Vorlage nicht, weil sie sonst einen Host pinnen
-würde, der noch kein Zertifikat hat.
+`https://203.0.113.120:443` anlegen — dann landet auch `http://` beim Panel —,
+oder **HSTS** senden, damit der Browser den Namen selbst nie wieder über HTTP
+anfasst. In DSM steht der Header im Reverse-Proxy-Eintrag unter
+*Benutzerdefinierte Kopfzeile*:
+
+```text
+Strict-Transport-Security: max-age=15768000; includeSubdomains
+```
+
+Drei Dinge daran sind zu wissen. Erstens wirkt HSTS erst, **nachdem** der Browser
+den Header einmal über HTTPS gesehen hat — der allererste `http://`-Aufruf springt
+weiterhin auf `:5001`, erst danach schreibt der Browser selbst auf 443 um.
+Zweitens gilt der Pin hostweit für **alle Ports**, und `includeSubdomains` nimmt
+jede künftige Unterdomain mit: die muss dann ebenfalls gültiges TLS liefern, sonst
+gibt es kein Durchklicken mehr. Drittens verfällt `max-age`, wenn der Header
+ausbleibt — nach sechs Monaten fragt der Browser wieder HTTP. Das Token `preload`
+ist wirkungslos, solange die Domain nicht in die Preload-Liste eingetragen ist
+(und dafür wäre `max-age` zu klein). Auf der VM setzt die UI-Vorlage kein HSTS;
+wer später auf Weg a umstellt, ergänzt es in der lokalen Kopie mit
+`add_header Strict-Transport-Security "max-age=31536000" always;` — das Panel tut
+das für eigene Sites, für die UI bewusst nicht.
 
 **Zertifikat.** Hier scheitert DSM an einer eigenen Grenze: der Assistent
 *Sicherheit → Zertifikat → Hinzufügen → Von Let's Encrypt beziehen* bietet nur

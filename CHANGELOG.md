@@ -370,6 +370,14 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
   oder zweiter Reverse-Proxy-Eintrag HTTP 80 → `https://<VM>:443`) und HSTS in
   der lokalen Vhost-Kopie — die UI-Vorlage setzt es bewusst nicht, eigene Sites
   schon.
+* **`docs/INSTALL-UBUNTU.md` §4.5, HSTS am vorschaltenden Gerät.** Dritter Weg
+  gegen den `:5001`-Sprung, in DSM über *Benutzerdefinierte Kopfzeile* des
+  Reverse-Proxy-Eintrags (`max-age=15768000; includeSubdomains`). Mit den drei
+  Vorbehalten: wirkt erst nach dem ersten HTTPS-Aufruf, pinnt hostweit alle
+  Ports und künftige Unterdomains, verfällt mit `max-age` (sechs Monate, also
+  muss der Header weiterkommen); `preload` ohne Listeneintrag wirkungslos. Wer
+  später auf Weg a umstellt, muss HSTS in der lokalen UI-Vhost-Kopie selbst
+  setzen.
 
 ## [0.3.4] - 3.12.2026
 
