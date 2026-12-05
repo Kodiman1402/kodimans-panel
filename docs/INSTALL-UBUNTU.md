@@ -1080,6 +1080,27 @@ Umleitung auf HTTPS, ein Ziel auf 80 liefe in eine Umleitungsschleife. Die
 Portfreigabe bleibt unverändert, 80 und 443 bleiben beim NAS, und alle weiteren
 Dienste dort laufen weiter.
 
+**Und Port 80 antwortet dort falsch.** `http://example.com` liefert nicht die
+Weiterleitung nach 443, sondern DSMs eigene Wechselseite: ein HTML mit
+`location.replace("https://" + host + ":5001")`. Auf 5001 liegt DSMs eigenes
+Zertifikat (`CN=himself.synology.me` o. ä.) — der Browser meldet „Nicht sicher“,
+obwohl 443 mit dem importierten Zertifikat sauber ist. Ohne Browser geprüft:
+
+```bash
+curl -sS -o /dev/null -w '%{http_code} -> %{redirect_url}\n' https://example.com/
+curl -s  http://example.com/ | head -12      # DSMs JS-Seite mit :5001
+echo | openssl s_client -connect example.com:443 -servername example.com \
+  2>/dev/null | openssl x509 -noout -subject -fingerprint -sha256
+```
+
+Zwei Antworten: den Namen immer mit `https://` aufrufen (Lesezeichen), oder einen
+**zweiten** Reverse-Proxy-Eintrag nur für Quelle *HTTP 80* → Ziel
+`https://203.0.113.120:443` anlegen — dann landet auch `http://` beim Panel. Ein
+`add_header Strict-Transport-Security "max-age=31536000" always;` in der lokalen
+Vhost-Kopie erspart das dem Browser nach dem ersten HTTPS-Aufruf; das Panel setzt
+HSTS für eigene Sites, die UI-Vorlage nicht, weil sie sonst einen Host pinnen
+würde, der noch kein Zertifikat hat.
+
 **Zertifikat.** Hier scheitert DSM an einer eigenen Grenze: der Assistent
 *Sicherheit → Zertifikat → Hinzufügen → Von Let's Encrypt beziehen* bietet nur
 Namen an, die in der **DDNS-Liste** stehen (*Systemsteuerung → Externer Zugriff →

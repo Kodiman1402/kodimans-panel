@@ -361,6 +361,15 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
   `panel-cert-check` nur warnt. Dazu die Variante zu Weg a — 443 gehört der VM,
   fremde Namen reisen per `ssl_preread` unverändert zum anderen Gerät, das dort
   sein eigenes Zertifikat behält (Preis: VM als SPOF).
+* **`docs/INSTALL-UBUNTU.md` §4.5, Port 80 beim vorgeschalteten Gerät.** Der
+  gemessene Fehler: `http://example.com` liefert keine 301 auf 443, sondern DSMs
+  Wechselseite mit `location.replace("https://" + host + ":5001")`, und auf 5001
+  liegt DSMs eigenes Zertifikat — im Browser „Nicht sicher“, obwohl 443 sauber
+  antwortet. 4.5 nennt die Prüfkommandos (`curl -w '%{http_code} ->
+  %{redirect_url}'`, `openssl s_client`), die zwei Auswege (immer `https://`,
+  oder zweiter Reverse-Proxy-Eintrag HTTP 80 → `https://<VM>:443`) und HSTS in
+  der lokalen Vhost-Kopie — die UI-Vorlage setzt es bewusst nicht, eigene Sites
+  schon.
 
 ## [0.3.4] - 3.12.2026
 
