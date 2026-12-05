@@ -197,6 +197,12 @@ pub fn render(layout: &Layout, jobs: &[Job]) -> String {
 /// The meta comments carry everything the page needs; the cron line itself is
 /// only checked for its schedule, so a hand-edited command cannot be silently
 /// replaced by a stale comment.
+///
+/// Every `# job:` block starts with an empty target: a `# target:` line belongs
+/// to exactly one job. Without that reset a block whose own metadata was
+/// unreadable would inherit the command of the block above it — the page would
+/// then show, and the next [`store`] would persist, a command that never ran
+/// under that name.
 pub fn parse(layout: &Layout, content: &str) -> Vec<Job> {
     let mut jobs: Vec<Job> = Vec::new();
     let mut name: Option<String> = None;
@@ -207,6 +213,7 @@ pub fn parse(layout: &Layout, content: &str) -> Vec<Job> {
         let line = raw.trim();
         if let Some(value) = line.strip_prefix("# job:") {
             name = Some(value.trim().to_string());
+            target.clear();
             continue;
         }
         if let Some(value) = line.strip_prefix("# kind:") {
@@ -237,7 +244,7 @@ pub fn parse(layout: &Layout, content: &str) -> Vec<Job> {
         let Ok(schedule) = validate_schedule(&schedule) else {
             continue;
         };
-        if kind == Kind::Shell && target.is_empty() {
+        if matches!(kind, Kind::Shell | Kind::Dump) && target.is_empty() {
             continue;
         }
 
@@ -490,6 +497,51 @@ SHELL=/bin/sh
             parse(&layout(dir.path()), "0 3 * * * root /usr/bin/true\n").is_empty(),
             "nothing the panel cannot describe may show up as an editable job"
         );
+    }
+
+    /// A block whose own metadata is unreadable must not inherit the command of
+    /// the block above it: the page would show, and the next [`store`] would
+    /// keep, a command that never ran under that name.
+    #[test]
+    fn a_target_does_not_leak_into_the_next_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = layout(dir.path());
+        let content = "\
+# Managed by Kodimans Server Panel
+# job: kaputt
+# kind: shell
+# target: echo aus-dem-nachbarn
+kein-zeitplan
+# job: backup
+# kind: backup
+
+0 3 * * * root systemctl start panel-backup.service
+";
+
+        let jobs = parse(&layout, content);
+
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        assert_eq!(jobs[0].name, "backup");
+        assert!(
+            jobs[0].target.is_empty(),
+            "the target of the block above must not survive: {jobs:?}"
+        );
+    }
+
+    /// A dump job without a site would render `mysqldump … > <dumps>/-<day>.sql`
+    /// — a line that can only fail. Skipping it is honest; inventing a target is
+    /// not.
+    #[test]
+    fn a_dump_job_without_a_site_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = "\
+# job: db-nightly
+# kind: dump
+
+0 3 * * * root /usr/bin/true
+";
+
+        assert!(parse(&layout(dir.path()), content).is_empty());
     }
 
     #[test]

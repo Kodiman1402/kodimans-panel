@@ -34,7 +34,22 @@ struct Upload {
     path: PathBuf,
     file: std::fs::File,
     received: u64,
+    /// When the staging file was opened; the oldest entry is the one that gets
+    /// dropped when the registry is full.
+    started: std::time::Instant,
 }
+
+/// How many staged uploads may be open at the same time.
+///
+/// The panel sends one file after the other, so a single transfer stays far
+/// below this. The cap is what keeps an abandoned transfer from becoming a leak:
+/// a browser closed mid-upload leaves an open handle behind (the file itself is
+/// purged by [`purge`], the entry was not), and without a bound a client that
+/// repeats that would hold a handle per attempt for the lifetime of the daemon.
+/// At the cap the *oldest* entry is dropped — an active transfer is always the
+/// newest one, so this reclaims an abandoned upload instead of refusing the
+/// operator who did nothing wrong.
+pub const MAX_OPEN_UPLOADS: usize = 32;
 
 /// A finished upload, handed to a consumer that is not a ZIP deploy
 /// ([`Uploads::take`]).
@@ -108,6 +123,13 @@ impl Uploads {
             ));
         }
         purge(&self.dir, STALE_UPLOAD_AGE);
+        if let Some((evicted, bytes)) = self.evict_oldest() {
+            tracing::warn!(
+                upload = %evicted,
+                bytes,
+                "dropped the oldest staged upload to make room"
+            );
+        }
 
         let id = match random_hex(16) {
             Ok(id) => id,
@@ -148,6 +170,7 @@ impl Uploads {
                 path,
                 file,
                 received: 0,
+                started: std::time::Instant::now(),
             },
         );
         drop(open);
@@ -218,6 +241,7 @@ impl Uploads {
             path,
             file,
             received,
+            ..
         } = entry;
         // Dropping the handle before the daemon re-opens the file keeps the
         // sequence "write, close, unpack" obvious.
@@ -266,6 +290,7 @@ impl Uploads {
             path,
             file,
             received,
+            ..
         } = self.lock().remove(upload)?;
         drop(file);
         Some(Staged {
@@ -284,6 +309,29 @@ impl Uploads {
             discard(entry);
         }
         Response::Ok
+    }
+
+    /// Drop the oldest staged upload while the registry is full.
+    ///
+    /// Returns its id and the number of bytes it had received, so the log says
+    /// what was thrown away. The oldest entry cannot be an active transfer: the
+    /// panel opens one upload per request and opens it right before the bytes
+    /// come in, so anything else in the map has been waiting.
+    fn evict_oldest(&self) -> Option<(String, u64)> {
+        let mut open = self.lock();
+        if open.len() < MAX_OPEN_UPLOADS {
+            return None;
+        }
+        let oldest = open
+            .iter()
+            .min_by_key(|(_, entry)| entry.started)
+            .map(|(id, _)| id.clone())?;
+        let entry = open.remove(&oldest)?;
+        drop(open);
+
+        let received = entry.received;
+        discard(entry);
+        Some((oldest, received))
     }
 
     /// A poisoned mutex only means another request panicked; the map itself is
@@ -623,6 +671,45 @@ mod tests {
 
         assert_eq!(uploads.abort(&upload), Response::Ok);
         assert!(!staged.exists(), "abort must delete the staging file");
+    }
+
+    /// An abandoned transfer must not accumulate handles forever: at the cap the
+    /// oldest staging file is dropped, the newest upload still takes its bytes,
+    /// and the directory stays bounded.
+    #[test]
+    fn the_oldest_upload_is_dropped_when_the_registry_is_full() {
+        let (_dir, layout) = layout();
+        let deployer = Deployer::new(layout.clone());
+        let uploads = Uploads::new(&layout);
+
+        let slug = Slug::parse("demo").unwrap();
+        std::fs::create_dir_all(layout.site_root(&slug)).unwrap();
+
+        let mut first = String::new();
+        let mut newest = String::new();
+        for index in 0..=MAX_OPEN_UPLOADS {
+            let Response::DeployStarted { upload, .. } = uploads.begin(&deployer, "demo") else {
+                panic!("begin must start an upload");
+            };
+            if index == 0 {
+                first = upload.clone();
+            }
+            newest = upload;
+        }
+
+        assert_eq!(
+            std::fs::read_dir(&layout.uploads).unwrap().count(),
+            MAX_OPEN_UPLOADS,
+            "registry and staging directory stay bounded"
+        );
+        assert!(matches!(
+            uploads.chunk(&first, &encode_upload_chunk(b"PK")),
+            Response::Error(ref err) if err.code == "unknown_upload"
+        ));
+        assert_eq!(
+            uploads.chunk(&newest, &encode_upload_chunk(b"PK")),
+            Response::Ok
+        );
     }
 
     #[test]

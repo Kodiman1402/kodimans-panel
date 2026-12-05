@@ -4,6 +4,36 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionierung nach
 [SemVer](https://semver.org/lang/de/).
 
+## [Unreleased]
+
+### Behoben
+
+* **System-Cronjobs: ein `# target:` gehört zu genau einer Aufgabe.** Der
+  Leser von `<cron_dir>/kodimans-system` übernahm den Zielwert einer Aufgabe in
+  die nächste, wenn deren eigener Block unlesbar war (etwa eine Zeile ohne
+  Zeitplan, ein `# kind:` mit Tippfehler). Sichtbar wurde das als fremdes Ziel in
+  der Tabelle, dauerhaft als falsche `# target:`-Zeile nach dem nächsten
+  Speichern — eine Aufgabe hätte dann ein Kommando genannt, das nie unter ihrem
+  Namen lief. Jeder `# job:`-Block beginnt jetzt mit leerem Ziel, und eine
+  Dump-Aufgabe ohne Site wird übersprungen statt mit leerem Datenbanknamen
+  gerendert. Tests: `a_target_does_not_leak_into_the_next_job`,
+  `a_dump_job_without_a_site_is_skipped`.
+
+### Geändert
+
+* **Höchstens 32 offene Staging-Dateien pro Daemon (Uploads).** Ein Upload, den
+  der Browser abbricht, hinterlässt in `uploads/` eine Staging-Datei und in
+  `paneld` ein offenes Handle; `FileUploads` (Datei-Upload, 0.3.6) räumte die
+  Einträge nie auf und hatte keine Obergrenze, `deploy::Uploads` löschte zwar
+  alte Dateien, behielt aber ihre Einträge. Ein Client, der den Vorgang
+  wiederholt, hätte damit unbegrenzt Handles und Plattenplatz gehalten, bis der
+  Daemon neu startet. Beide Register werfen jetzt beim Erreichen der Grenze den
+  **ältesten** Eintrag samt Datei weg (eine laufende Übertragung ist immer der
+  jüngste Eintrag) und protokollieren das mit Größe; ein Upload, der dadurch
+  verschwindet, antwortet wie bisher mit `unknown_upload`. Tests:
+  `fileupload::tests::the_oldest_upload_is_dropped_when_the_registry_is_full`,
+  `deploy::tests::the_oldest_upload_is_dropped_when_the_registry_is_full`.
+
 ## [0.3.6] - 5.12.2026
 
 ### Hinzugefügt

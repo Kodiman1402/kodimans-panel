@@ -5,7 +5,8 @@
 //! the release, and only through [`panel_system::files::publish_upload`], which
 //! owns the jail. A browser that closes its tab therefore leaves a staged file,
 //! never a half-written file in the docroot — and `uploads/` is purged when the
-//! daemon starts, so a crash does not accumulate them either.
+//! daemon starts, so a crash does not accumulate them either. While the daemon
+//! runs, [`MAX_OPEN_UPLOADS`] bounds what an abandoned transfer can hold.
 //!
 //! The registry is deliberately separate from [`crate::deploy::Uploads`]: a
 //! deployed archive may be *taken* by another consumer, a file upload has
@@ -30,7 +31,20 @@ struct Staged {
     path: PathBuf,
     file: std::fs::File,
     received: u64,
+    /// When the staging file was opened; the oldest entry is the one that gets
+    /// dropped when the registry is full.
+    started: std::time::Instant,
 }
+
+/// How many staged uploads may be open at the same time.
+///
+/// A browser needs exactly one: the form is sent field by field. The cap keeps
+/// an abandoned transfer from becoming a leak — a tab closed mid-upload leaves
+/// its staging file and an open handle behind, and the directory is only purged
+/// when the daemon starts. At the cap the *oldest* entry is dropped, because an
+/// active transfer is always the newest one: reclaiming an abandoned upload is
+/// better than refusing the operator who did nothing wrong.
+pub const MAX_OPEN_UPLOADS: usize = 32;
 
 /// The staging area for file uploads, shared by all IPC connections.
 pub struct FileUploads {
@@ -77,6 +91,13 @@ impl FileUploads {
                 format!("cannot create `{}`: {err}", self.dir.display()),
             ));
         }
+        if let Some((evicted, bytes)) = self.evict_oldest() {
+            tracing::warn!(
+                upload = %evicted,
+                bytes,
+                "dropped the oldest staged upload to make room"
+            );
+        }
 
         let id = match crate::deploy::random_hex(16) {
             Ok(id) => id,
@@ -115,6 +136,7 @@ impl FileUploads {
                 path,
                 file,
                 received: 0,
+                started: std::time::Instant::now(),
             },
         );
         tracing::debug!(upload = %id, slug = %slug, "file upload started");
@@ -186,6 +208,7 @@ impl FileUploads {
             path,
             file,
             received,
+            ..
         } = entry;
         // Close before copying, so the bytes on disk are the bytes we measured.
         drop(file);
@@ -222,6 +245,29 @@ impl FileUploads {
             discard(entry);
         }
         Response::Ok
+    }
+
+    /// Drop the oldest staged upload while the registry is full.
+    ///
+    /// Returns its id and the number of bytes it had received, so the log says
+    /// what was thrown away. The oldest entry cannot be an active transfer: the
+    /// panel opens one upload per file and opens it right before the bytes come
+    /// in, so anything else in the map has been waiting.
+    fn evict_oldest(&self) -> Option<(String, u64)> {
+        let mut open = self.lock();
+        if open.len() < MAX_OPEN_UPLOADS {
+            return None;
+        }
+        let oldest = open
+            .iter()
+            .min_by_key(|(_, entry)| entry.started)
+            .map(|(id, _)| id.clone())?;
+        let entry = open.remove(&oldest)?;
+        drop(open);
+
+        let received = entry.received;
+        discard(entry);
+        Some((oldest, received))
     }
 
     /// A poisoned mutex only means another request panicked; the map itself is
@@ -355,6 +401,38 @@ mod tests {
             Response::Error(error) => assert_eq!(error.code, "unknown_upload"),
             other => panic!("expected an error, got {other:?}"),
         }
+    }
+
+    /// An abandoned upload must not accumulate forever: at the cap the oldest
+    /// entry is dropped together with its staging file, and the newest one still
+    /// takes its bytes.
+    #[test]
+    fn the_oldest_upload_is_dropped_when_the_registry_is_full() {
+        let (_dir, layout, slug) = sandbox();
+        let uploads = FileUploads::new(&layout);
+
+        let first = open(&uploads, &layout, &slug, "assets/eins.bin");
+        let mut newest = first.clone();
+        for index in 1..=MAX_OPEN_UPLOADS {
+            newest = open(&uploads, &layout, &slug, &format!("assets/f{index}.bin"));
+        }
+
+        assert_eq!(
+            std::fs::read_dir(&layout.uploads).unwrap().count(),
+            MAX_OPEN_UPLOADS,
+            "the registry and the staging directory stay bounded"
+        );
+        match uploads.chunk(&first, &encode_upload_chunk(b"x")) {
+            Response::Error(error) => assert_eq!(error.code, "unknown_upload"),
+            other => panic!("expected the oldest upload to be gone, got {other:?}"),
+        }
+        assert!(
+            matches!(
+                uploads.chunk(&newest, &encode_upload_chunk(b"x")),
+                Response::Ok
+            ),
+            "the newest upload has to survive the eviction"
+        );
     }
 
     #[test]
