@@ -21,7 +21,7 @@ Debian-Paket mit zwei gehärteten systemd-Units und getrennten Benutzern.
 
 Die Kurzfassung — **jede Route, jedes Limit und jeder Sonderfall steht in
 [`docs/FUNKTIONEN.md`](docs/FUNKTIONEN.md)**, der ausführlichen Liste mit
-Befehl und Grenzwert je Punkt. Stand 0.3.6:
+Befehl und Grenzwert je Punkt. Stand 0.3.7:
 
 * **Fundament:** `paneld` (privilegiert, nur Unix-Socket `0600` + Token, kein
   Netzwerk-Listener, typisierte Allowlist-Operationen, ausgehend nur HTTPS zur
@@ -632,15 +632,18 @@ fehlen nur noch die bewusst zurückgestellten Punkte 44 und 45; 52 ist in Welle 
 nachgeholt (Code fertig, VM-Abnahme offen). Der Nachzügler 38 aus Welle 8 ist mit
 Welle 10 fertig geworden. Was heute offen ist, steht als Abhakliste mit Aufwand,
 Einstieg und Reihenfolge in [`docs/OFFEN.md`](docs/OFFEN.md). Der aktuelle Stand
-ist **0.3.6** — Welle 7 bis 10 in einem Schnitt, dazu der Patch am
+ist **0.3.7** — Welle 7 bis 10 in einem Schnitt, dazu der Patch am
 SSH-Speichern, der CI-Nachlauf, die Startseite des APT-Repositorys, die jetzt
 beim Bauen aus einer Vorlage entsteht, der Nachschnitt, mit dem das `.deb`
 wieder seine eigene Version mitbringt, der dns-01-Weg samt Import eines eigenen
 Zertifikats, die PHP-Erweiterungen, die jetzt in einer eigenen systemd-Unit
 installiert werden statt im sandboxed `paneld` — und zuletzt der Upload im
 Panel: eine eigene Seite `/files` mit Menüpunkt, die mehrere Dateien je Vorgang
-annimmt, statt einem Formular, das man nur über die Site-URL fand (Was sich
-geändert hat, steht in [`CHANGELOG.md`](CHANGELOG.md)):
+annimmt, statt einem Formular, das man nur über die Site-URL fand. Die 0.3.7 ist
+ein Nachschnitt: das Staging-Register hält höchstens 32 offene Uploads, ein
+`# target:` bleibt bei seiner Aufgabe, die Doku-Links sind wieder gültig und das
+README im `.deb` verweist nicht mehr auf Handbücher, die das Paket nicht
+mitbringt. Was sich geändert hat, steht in [`CHANGELOG.md`](CHANGELOG.md):
 
 | Welle | Inhalt | Stand |
 |-------|--------|-------|

@@ -170,6 +170,25 @@ Dienst-Units unter `/usr/lib/systemd/system` und die Helfer
 `/usr/lib/kodimans-panel/`, `sysusers.d`, `conffiles` enthält
 `/etc/kodimans/panel.toml`, `Depends: nginx, git, openssl, systemd, adduser`.
 
+Dazu kommt ein Punkt, der beim Bauen geprüft wird statt beim Hinsehen: die
+`README.md` im Paket verweist auf kein Handbuch, das dort fehlt. Die Handbücher
+liegen flach unter `/usr/share/doc/kodimans-panel/` (`OFFEN.md`,
+`INSTALL-UBUNTU.md`, `ARCHITECTURE.md`, `SECURITY.md`, `CHANGELOG.md`,
+Lizenzen), `ROADMAP.md`, `RELEASE.md`, `FUNKTIONEN.md`, `PLAN-WELLE-*` und
+`ABNAHME-*` kommen bewusst nicht mit — `build-deb.sh` schreibt die
+entsprechenden Verweise beim Stagen zu Code-Text um und bricht ab, wenn einer
+übrig bleibt. Nachprüfen:
+
+```bash
+deb=$(ls -t dist/kodimans-panel_*.deb | head -1)
+dpkg-deb --fsys-tarfile "$deb" | tar -xO ./usr/share/doc/kodimans-panel/README.md | grep -c '](docs/'   # 0
+```
+
+Mit der entlasteten README (0.3.6) kam die Funktionsliste als Link dazu, obwohl
+das Paket die Datei nicht enthält; sechs solche Verweise (ROADMAP, RELEASE,
+PLAN-WELLE-8/10, beide `ABNAHME-*`) waren es schon vorher. Die Handbücher
+mitzuliefern wurde verworfen: ~0,5 MB in jedem `.deb`, das nur die Links bedient.
+
 Smoke-Test auf einem frischen Ubuntu 24.04 (VM oder Container mit systemd):
 
 ```bash

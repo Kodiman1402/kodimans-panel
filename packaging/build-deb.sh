@@ -148,10 +148,45 @@ install -m 0644 packaging/etc/fail2ban/filter.d/kodimans-panel-login.conf \
   "$stage/usr/share/doc/$pkg/examples/fail2ban/"
 install -m 0644 packaging/etc/fail2ban/jail.d/kodimans-panel-login.local \
   "$stage/usr/share/doc/$pkg/examples/fail2ban/"
+# Which manuals end up in the package decides how the README refers to them
+# (see the block below); collected here, used there.
+docs_shipped=""
 for doc in CHANGELOG.md docs/OFFEN.md docs/INSTALL-UBUNTU.md docs/ARCHITECTURE.md \
   docs/SECURITY.md LICENSE-MIT LICENSE-APACHE; do
-  [ -f "$doc" ] && install -m 0644 "$doc" "$stage/usr/share/doc/$pkg/$(basename "$doc")"
+  [ -f "$doc" ] || continue
+  install -m 0644 "$doc" "$stage/usr/share/doc/$pkg/$(basename "$doc")"
+  docs_shipped="$docs_shipped $(basename "$doc")"
 done
+
+# Debian puts the manuals flat next to the README, the workspace keeps them under
+# docs/. Every reference in the README reads [`docs/NAME`](docs/NAME); in the
+# package that path does not exist, so those links are dead - and shipping half a
+# megabyte of manuals only to satisfy README links is not what this package is
+# for. The reference therefore becomes plain code text: without the directory
+# for a manual that is shipped (the file sits beside it), unchanged with `docs/`
+# for the ones the package leaves out (ROADMAP, RELEASE, FUNKTIONEN,
+# PLAN-WELLE-*, ABNAHME-*, WORKLOG). The name stays readable, the dead link does
+# not.
+docdir="$stage/usr/share/doc/$pkg"
+readme="$docdir/README.md"
+readme_links=$(grep -c '](docs/' "$readme" || true)
+readme_tmp="$readme.tmp"
+for name in $docs_shipped; do
+  sed -E "s|\[[^]]*docs/${name}[^]]*\][(]docs/${name}(#[A-Za-z0-9._-]+)?[)]|\`$name\`|g" \
+    "$readme" >"$readme_tmp"
+  mv "$readme_tmp" "$readme"
+done
+# shellcheck disable=SC2016  # \1 is a sed back-reference, not a shell variable
+sed -E 's|\[[^]]*`(docs/[A-Za-z0-9._-]+\.md)`[^]]*\][(]docs/[A-Za-z0-9._-]+\.md(#[A-Za-z0-9._-]+)?[)]|`\1`|g' \
+  "$readme" >"$readme_tmp"
+mv "$readme_tmp" "$readme"
+# A README that still points into docs/ would be installed as-is; fail the build
+# instead of shipping it silently.
+if grep -q '](docs/' "$readme"; then
+  echo "README still links into docs/ - extend the patterns in this script" >&2
+  exit 1
+fi
+echo "==> README: ${readme_links} links to docs/ rewritten for the package"
 
 install -m 0755 packaging/debian/postinst "$stage/DEBIAN/postinst"
 install -m 0755 packaging/debian/prerm "$stage/DEBIAN/prerm"

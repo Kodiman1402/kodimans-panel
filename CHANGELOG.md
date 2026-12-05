@@ -4,7 +4,7 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionierung nach
 [SemVer](https://semver.org/lang/de/).
 
-## [Unreleased]
+## [0.3.7] - 5.12.2026
 
 ### Behoben
 
@@ -30,6 +30,20 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
   Docs zeigten den Text ohne Link. Die Stellen nennen den Bezeichner jetzt als
   Code, der Varianten-Link zeigt auf den existierenden Namen;
   `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` ist damit grün.
+
+* **Das README im `.deb` verweist nicht mehr auf Handbücher, die es dort nicht
+  gibt.** Debian legt die Handbücher flach neben die README
+  (`/usr/share/doc/kodimans-panel/ARCHITECTURE.md`), im Arbeitsbaum liegen sie
+  unter `docs/`; die README verlinkt durchweg in der Form
+  ``[`docs/ROADMAP.md`](docs/ROADMAP.md)`` und zeigte damit im Paket auf einen
+  Pfad, den es dort nicht gibt — sechs Ziele waren es vor der entlasteten
+  README, mit der Funktionsliste sieben. `packaging/build-deb.sh` schreibt den
+  Verweis beim Stagen zu Code-Text um: bei einem mitgelieferten Handbuch ohne
+  das Verzeichnis (`OFFEN.md` statt `docs/OFFEN.md`, die Datei liegt daneben),
+  bei den übrigen unverändert mit `docs/` davor (ROADMAP, RELEASE, FUNKTIONEN,
+  PLAN-WELLE-*, ABNAHME-*, WORKLOG). Bleibt ein Verweis übrig, bricht der Bau ab,
+  statt ein README mit totem Link zu paketieren; die Handbücher selbst kommen
+  weiterhin nicht mit, dafür wären ~0,5 MB in jedem `.deb` nötig.
 
 ### Geändert
 
@@ -2589,7 +2603,8 @@ Erster Stand, der als Paket auf Ubuntu 24.04 installierbar ist.
 <!-- Vergleichslinks: nur für Versionen, die im öffentlichen Repository einen
      Tag haben. 0.1.0/0.1.1 liegen als .deb im APT-Repository, aber ohne Tag;
      0.1.3 bis 0.1.7 und 0.1.10 bis 0.1.12 waren interne Stände. -->
-[Unreleased]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.6...HEAD
+[Unreleased]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.7...HEAD
+[0.3.7]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.3...v0.3.4
