@@ -58,7 +58,7 @@ pub struct Process {
     /// Resident set size in bytes.
     pub rss_bytes: u64,
     pub command: String,
-    /// The panel refuses to signal this one (see [`PROTECTED`]).
+    /// The panel refuses to signal this one (see `PROTECTED`).
     pub protected: bool,
 }
 
@@ -270,7 +270,7 @@ fn is_protected(comm: &str) -> bool {
 
 /// Send `SIGTERM` (or `SIGKILL` with `force`) to one process.
 ///
-/// Refused: pid 1, the daemon itself, and every name in [`PROTECTED`]. `force`
+/// Refused: pid 1, the daemon itself, and every name in `PROTECTED`. `force`
 /// is a separate argument because `SIGKILL` cannot be caught: a database or a
 /// web server that would shut down cleanly gets no chance to finish a write.
 pub fn kill(pid: u32, force: bool) -> Result<()> {

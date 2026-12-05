@@ -154,7 +154,7 @@ impl Day {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub day: Day,
-    /// Request path without query string, cut to [`MAX_PATH_CHARS`].
+    /// Request path without query string, cut to `MAX_PATH_CHARS`.
     pub path: String,
     pub status: u16,
     pub bytes: u64,
@@ -165,7 +165,7 @@ pub struct Entry {
     /// addresses would need a retention policy and a legal basis; the count of
     /// distinct hashes answers the same question without either.
     pub ip: String,
-    /// `$http_referer`, reduced to its host by [`normalize_referrer`].
+    /// `$http_referer`, reduced to its host by `normalize_referrer`.
     pub referrer: String,
     /// Short label of `$http_user_agent`, from [`agent_label`].
     pub agent: String,

@@ -13,7 +13,7 @@
 //! * Nothing is written for a PHP version that is not installed — otherwise
 //!   nginx would `fastcgi_pass` to a socket that never appears (a silent 502).
 //! * Paths interpolated into the pool come from validated types (`Slug`,
-//!   `PhpVersion`) or from the layout and pass through [`conf_path`].
+//!   `PhpVersion`) or from the layout and pass through `conf_path`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

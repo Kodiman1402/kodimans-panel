@@ -225,7 +225,7 @@ impl Target {
     /// Docker is the interesting case: a host that added Docker's own
     /// repository has `docker-ce`, everybody else has Ubuntu's `docker.io`.
     /// Installing the other one on top is a conflict (both ship
-    /// `/usr/bin/docker`), so [`Updater::state`] takes the first package that
+    /// `/usr/bin/docker`), so `Updater::state` takes the first package that
     /// is installed — and only falls back to "what could be installed" when
     /// none is.
     pub fn packages(self) -> &'static [&'static str] {

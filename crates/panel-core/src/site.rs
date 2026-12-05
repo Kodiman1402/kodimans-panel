@@ -794,7 +794,7 @@ impl RateLimit {
 /// Where a site sends every request, instead of serving it.
 ///
 /// The target is a complete `http(s)://` URL. nginx variables are allowed, but
-/// only from [`Redirect::VARIABLES`]: a typo such as `$requst_uri` would
+/// only from `Redirect::VARIABLES`: a typo such as `$requst_uri` would
 /// otherwise expand to the empty string and redirect to the bare host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Redirect {

@@ -46,7 +46,7 @@ pub fn validate_username(username: &str) -> Result<(), String> {
 }
 
 /// Password policy: both entries match, length within the limits, it does not
-/// contain the username and none of [`WEAK_FRAGMENTS`].
+/// contain the username and none of `WEAK_FRAGMENTS`.
 pub fn validate_password(username: &str, password: &str, confirm: &str) -> Result<(), String> {
     validate_password_with(username, password, confirm, MIN_PASSWORD_LEN)
 }

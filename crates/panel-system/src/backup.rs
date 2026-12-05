@@ -132,7 +132,7 @@ pub fn list(dir: &Path) -> Result<Vec<BackupFile>> {
 
 /// Remove one file from the backup directory.
 ///
-/// `name` is a **file name**, never a path: [`valid_name`] rejects separators
+/// `name` is a **file name**, never a path: `valid_name` rejects separators
 /// and dot-only names, so `dir.join(name)` cannot leave the directory. Only
 /// regular files are removed — `remove_file` on a symlink would delete the link
 /// while the target stays, which would look like a backup that is gone but is

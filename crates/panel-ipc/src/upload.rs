@@ -7,7 +7,7 @@
 //! framing.
 //!
 //! The same encoding carries a binary file out of the daemon
-//! ([`crate::Request::FileChunk`]): a downloaded image is not text, and JSON has
+//! ([`crate::Request::SiteFileChunk`]): a downloaded image is not text, and JSON has
 //! no byte strings.
 
 use base64::engine::general_purpose::STANDARD;

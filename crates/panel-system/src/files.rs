@@ -37,7 +37,7 @@ pub const MAX_PREVIEW_BYTES: u64 = 256 * 1024;
 /// Largest raw block one [`chunk`] call returns (512 KiB).
 ///
 /// Base64 turns that into ~683 KiB, which keeps a full frame below
-/// [`panel_ipc::MAX_FRAME_LEN`]. A download therefore is a sequence of chunks
+/// `panel_ipc::MAX_FRAME_LEN`. A download therefore is a sequence of chunks
 /// driven by the caller.
 pub const MAX_CHUNK_BYTES: u32 = 512 * 1024;
 

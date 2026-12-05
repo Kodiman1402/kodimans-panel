@@ -594,7 +594,7 @@ pub enum Request {
     /// The console, not a client: `sql` must be a single reading statement
     /// (`SELECT`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `TABLE`, `WITH … SELECT`). The
     /// daemon checks it again with
-    /// [`panel_system::database::check_read_only_query`] — the web layer only
+    /// `panel_system::database::check_read_only_query` — the web layer only
     /// pre-checks the form — limits the rows and kills the client after a
     /// wall-clock timeout. A comment, a second statement or a backslash is
     /// refused, because the `mysql` client would treat `\!` as a shell command.
@@ -910,7 +910,7 @@ pub enum Request {
     PhpExtensions,
     /// Install one module from the panel's allowlist and reload `php<v>-fpm`.
     ///
-    /// `module` is validated against [`panel_system::phpext::MODULES`]; a name
+    /// `module` is validated against `panel_system::phpext::MODULES`; a name
     /// outside that list is a validation error, never a package to install.
     PhpExtensionInstall {
         version: String,

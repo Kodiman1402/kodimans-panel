@@ -19,6 +19,18 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
   gerendert. Tests: `a_target_does_not_leak_into_the_next_job`,
   `a_dump_job_without_a_site_is_skipped`.
 
+* **Doku-Links, die ins Leere zeigten.** `cargo doc` brach mit `-D warnings` ab:
+  elf öffentliche Beschreibungen verlinkten auf private Items (`PROTECTED`,
+  `valid_name`, `open_document`, `MAX_PATH_CHARS`, `normalize_referrer`,
+  `conf_path`, `Updater::state`, `WEAK_FRAGMENTS`, `Redirect::VARIABLES`) oder
+  auf Crates, die das dokumentierte Crate nicht kennt (`panel_system::…` aus
+  `panel-ipc`, `panel_ipc::MAX_FRAME_LEN` aus `panel-system`), und ein Link
+  nannte die umbenannte Variante `Request::FileChunk` statt
+  `Request::SiteFileChunk`. Kein Verhalten änderte sich, aber die gerenderten
+  Docs zeigten den Text ohne Link. Die Stellen nennen den Bezeichner jetzt als
+  Code, der Varianten-Link zeigt auf den existierenden Namen;
+  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` ist damit grün.
+
 ### Geändert
 
 * **Höchstens 32 offene Staging-Dateien pro Daemon (Uploads).** Ein Upload, den

@@ -316,7 +316,7 @@ impl Settings {
 /// The values `/notifications` edits.
 ///
 /// Separate from [`Settings`] so the two pages cannot overwrite each other's
-/// fields by accident — both go through [`open_document`], which only touches
+/// fields by accident — both go through `open_document`, which only touches
 /// the keys it is asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotifySettings {

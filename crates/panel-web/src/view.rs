@@ -5407,7 +5407,7 @@ fn monitoring_charts(report: &MetricsReport) -> String {
     )
 }
 
-/// The last [`RECENT_POINTS`] minutes as a table. Empty when nothing was
+/// The last [`panel_ipc::RECENT_POINTS`] minutes as a table. Empty when nothing was
 /// recorded yet — an empty table with headers is noise.
 fn monitoring_table(report: &MetricsReport) -> String {
     if report.recent.is_empty() {
