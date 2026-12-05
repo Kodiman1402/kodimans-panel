@@ -1046,6 +1046,27 @@ TLS-Vorlage ist der direkte Weg, die VM terminiert TLS selbst, und
 Kiste gedacht; alles Folgende sind Krücken für Anschlüsse, an denen der Port
 schon vergeben ist.
 
+*Variante, wenn die Namen des anderen Geräts weiterleben sollen:* 443 gehört der
+VM, und die VM reicht alles, was nicht ihr gehört, per SNI **unverändert** an das
+Gerät durch. Dort endet TLS wie bisher, es braucht also kein zweites Zertifikat
+und keine zweite Terminierung — nur `libnginx-mod-stream` und einen Block in
+`/etc/nginx/nginx.conf` (Handarbeit, nicht Teil des Pakets):
+
+```nginx
+stream {
+    map $ssl_preread_server_name $upstream {
+        example.com          127.0.0.1:4443;   # TLS-Ende des Panels
+        ~\.example\.com$     127.0.0.1:4443;
+        default              203.0.113.5:443;  # das andere Gerät
+    }
+    server { listen 443; ssl_preread on; proxy_pass $upstream; }
+}
+```
+
+Der Vhost des Panels hört dann auf `4443` statt `443` (lokale Kopie, `listen
+4443 ssl;`), und `sudo ufw allow 443/tcp` ersetzt die Freigabe aus 4.3. Preis:
+die VM wird zum Single Point of Failure für alle durchgereichten Namen.
+
 **b) Das fremde Gerät schaltet vor.** Beispiel Synology DSM:
 *Systemsteuerung → Anmeldeportal → Erweitert → Reverse Proxy → Erstellen*.
 
@@ -1059,11 +1080,45 @@ Umleitung auf HTTPS, ein Ziel auf 80 liefe in eine Umleitungsschleife. Die
 Portfreigabe bleibt unverändert, 80 und 443 bleiben beim NAS, und alle weiteren
 Dienste dort laufen weiter.
 
-**Zertifikat.** Entweder stellt das Gerät selbst eines für `example.com` aus — bei
-DSM genügt http-01, weil Port 80 dort ohnehin liegt (*Sicherheit → Zertifikat →
-Hinzufügen → Von Let's Encrypt beziehen*) — oder man importiert das Paar aus
-`/etc/kodimans-panel/tls/` und zieht jede Erneuerung nach. Ohne eigenes
-Zertifikat warnt der Browser an dieser Stelle mit dem Namen des anderen Geräts.
+**Zertifikat.** Hier scheitert DSM an einer eigenen Grenze: der Assistent
+*Sicherheit → Zertifikat → Hinzufügen → Von Let's Encrypt beziehen* bietet nur
+Namen an, die in der **DDNS-Liste** stehen (*Systemsteuerung → Externer Zugriff →
+DDNS*) — auch dann, wenn Port 80 dort liegt und http-01 technisch ginge.
+`example.com` lässt sich dort nicht eintragen: der Dialog *Anbieter anpassen*
+kennt nur Query-URL-Variablen, die IONOS-API verlangt einen `X-API-Key`-Kopf
+(4.2). Also **importieren** statt beantragen — das Zertifikat existiert auf der
+VM bereits und deckt den Namen samt Wildcard ab:
+
+*Sicherheit → Zertifikat → Hinzufügen → Zertifikat importieren*, privater
+Schlüssel `privkey.pem`, Zertifikat `fullchain.pem` (die Zwischenzertifikate
+stecken darin, das Feld „Zwischenzertifikat“ bleibt leer), Beschreibung
+`example.com`. Danach unter *Einstellungen* den Dienst des Reverse-Proxy-Eintrags
+wählen und diesem Zertifikat zuordnen — der Dienst erscheint erst, wenn der
+Eintrag gespeichert ist. Die Dateien liegen `0600 root` bzw. `0644`, also von
+der VM holen und danach löschen:
+
+```bash
+# auf dem Arbeitsrechner, im leeren Verzeichnis:
+ssh <benutzer>@203.0.113.120 'sudo -n cat /etc/kodimans-panel/tls/fullchain.pem' > fullchain.pem
+ssh <benutzer>@203.0.113.120 'sudo -n cat /etc/kodimans-panel/tls/privkey.pem'   > privkey.pem
+```
+
+Gegenprobe am Fingerabdruck: nach dem Import muss der Browser an `example.com`
+genau den Wert zeigen, den die VM ausgibt —
+
+```bash
+sudo openssl x509 -in /etc/kodimans-panel/tls/fullchain.pem -noout -fingerprint -sha256
+```
+
+Die Vorgabe von acme.sh ist ECDSA (P-256); lehnt eine ältere DSM-Version den
+Schlüssel beim Import ab, bleibt nur ein RSA-Paar oder einer der Wege a/c.
+
+**Der Import altert.** Erneuert wird auf der VM: acme.sh mit eigenem Cron-Eintrag
+etwa 30 Tage vor Ablauf, `panel-cert-check` (täglich) warnt nur, wenn das
+ausbleibt. Die Kopie im NAS bleibt auf dem Stand des Importtages und läuft
+irgendwann ab — nach jeder Erneuerung also erneut importieren, oder einen Aufbau
+wählen, bei dem nur eine Stelle TLS hält (a oder c). Ohne Zertifikat warnt der
+Browser an dieser Stelle mit dem Namen des anderen Geräts.
 
 **Danach muss die VM die Kopfzeile glauben.** Vorgeschaltet ist `$remote_addr`
 für jede Anfrage die Adresse des Proxys: Audit-Log, die Sperre pro Client in

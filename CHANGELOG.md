@@ -350,6 +350,17 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
   dorthin. Ergänzend sagt 4.2, warum die IONOS-Zone nicht im DDNS-Dialog eines
   NAS landet (Query-URL mit Variablen gegen `X-API-Key`-Kopf der IONOS-API) und
   dass ein Reverse Proxy keine eigene DDNS-Zeile braucht.
+* **`docs/INSTALL-UBUNTU.md` §4.5, Zertifikat beim vorgeschalteten Gerät.** Der
+  Satz „bei DSM genügt http-01“ war falsch: der Let's-Encrypt-Assistent bietet
+  nur Namen aus der **DDNS-Liste** an, und der Apex lässt sich dort nicht
+  eintragen (Query-URL-Variablen gegen `X-API-Key`, siehe 4.2). 4.5 beschreibt
+  jetzt den **Import** des Paares aus `/etc/kodimans-panel/tls/` (privater
+  Schlüssel, `fullchain` mit Kette, Zwischenzertifikat leer, Zuordnung unter
+  *Einstellungen*), die Abholbefehle, die Gegenprobe am SHA-256-Fingerabdruck und
+  den Haken: die Kopie **altert**, weil acme.sh auf der VM erneuert und
+  `panel-cert-check` nur warnt. Dazu die Variante zu Weg a — 443 gehört der VM,
+  fremde Namen reisen per `ssl_preread` unverändert zum anderen Gerät, das dort
+  sein eigenes Zertifikat behält (Preis: VM als SPOF).
 
 ## [0.3.4] - 3.12.2026
 
