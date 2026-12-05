@@ -335,6 +335,19 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
   [`docs/OFFEN.md`](docs/OFFEN.md) führt den Punkt jetzt unter „Nachweis offen“
   (Abnahme mit einem echten Paar) statt unter „fehlt“, und Abschnitt 6 warnt vor
   dem Update auf 0013 (`panel.db` vorher kopieren).
+* **`docs/INSTALL-UBUNTU.md` §4.5: Domain ohne Port, obwohl 443 vergeben ist.**
+  Bisher endete 4.2 beim Umweg über einen freien Port — genau der Fall, in dem
+  im Browser die Startseite des NAS erscheint. 4.5 nennt die drei Wege: 443
+  gehört der VM (Regelfall), das fremde Gerät schaltet per Reverse Proxy vor
+  (Beispiel DSM, Ziel bewusst **https** statt `http://…:80`, sonst läuft die
+  Umleitung im Kreis), oder ein Cloudflare-Tunnel ohne Portfreigabe. Dazu das
+  Zertifikat (http-01 beim NAS oder Import des Paares aus
+  `/etc/kodimans-panel/tls/`) und die `set_real_ip_from`/`real_ip_header`-Zeilen,
+  ohne die Audit-Log, Client-Sperre, Login-Bremse und `fail2ban` nur die
+  Proxy-Adresse sehen — mit Prüfkommando (`tail -1 access.log`, erste Spalte)
+  und der Warnung vor `0.0.0.0/0`. Die Vorlagen im Paket bleiben unverändert;
+  4.2 und das Fehlerbild „Zertifikat eines anderen Geräts“ in 4.3 verweisen
+  dorthin.
 
 ## [0.3.4] - 3.12.2026
 

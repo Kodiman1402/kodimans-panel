@@ -716,6 +716,10 @@ hören (`listen 8444 ssl;` im Vhost plus `sudo ufw allow 8444/tcp`), gibt
 `return 301 https://$host:8443$request_uri;` — sonst schickt sie den Aufruf
 weiter an 443 und damit an das andere Gerät.
 
+Soll der Name dagegen **ohne** Port beim Panel landen, während 443 beim anderen
+Gerät bleibt, ist das kein Freigabe-, sondern ein Proxy-Thema: dann schaltet das
+Gerät vor (4.5).
+
 **DNS.** Hängt der Anschluss an einer dynamischen IPv4, muss der A-Record
 mitwandern. Das Paket bringt dafür `kodimans-ddns` mit — es liest die aktuelle
 öffentliche Adresse und legt den A-Record über die IONOS-API an bzw. zieht ihn
@@ -835,7 +839,8 @@ nicht, dass es von außen geht.
   inzwischen eine andere Adresse (Vorbereitung, Punkt 2).
 - **Zertifikat eines anderen Geräts** (`CN=nas.example.net`, `CloudFlare
   Origin Certificate` o. ä.) — es antwortet ein fremder Dienst: falscher Port in
-  der URL, oder die Freigabe zeigt auf das falsche Gerät.
+  der URL, oder die Freigabe zeigt auf das falsche Gerät. Soll der Name ganz
+  ohne Port dort landen, ist der Weg ein vorgeschalteter Proxy (4.5).
 - **`502 Bad Gateway`, Zertifikat in Ordnung** — Router und nginx sind in
   Ordnung, das Panel läuft aber nicht: `sudo systemctl status paneld panel-web`
   auf der VM.
@@ -1018,6 +1023,88 @@ die eigene öffentliche Adresse zusätzlich drin.
 Die Sperren von `panel-web` liegen **im Speicher**: `sudo systemctl restart
 panel-web` hebt sie sofort auf — der Notausgang, wenn man sich selbst
 ausgesperrt hat und die Wartezeit nicht abwarten will.
+
+### 4.5 Die Domain ohne Port, obwohl 443 ein anderes Gerät hält
+
+Soll `https://example.com/` **ohne** Port das Panel zeigen, obwohl der Router 443
+an ein anderes Gerät gibt (NAS, Router-Oberfläche), antwortet dort nicht die VM:
+im Browser erscheint die Startseite dieses Geräts, und 4.3 hilft nur, einen
+freien Port zu finden. Drei Wege führen trotzdem ans Ziel.
+
+**a) Der Regelfall: 443 gehört der VM.** Dann ist dieser Abschnitt erledigt — die
+TLS-Vorlage ist der direkte Weg, die VM terminiert TLS selbst, und
+`$remote_addr` ist der echte Client. Genau so ist das Panel für eine eigene
+Kiste gedacht; alles Folgende sind Krücken für Anschlüsse, an denen der Port
+schon vergeben ist.
+
+**b) Das fremde Gerät schaltet vor.** Beispiel Synology DSM:
+*Systemsteuerung → Anmeldeportal → Erweitert → Reverse Proxy → Erstellen*.
+
+| Feld | Wert |
+|---|---|
+| Quelle | Protokoll **HTTPS**, Hostname `example.com`, Port **443** |
+| Ziel | Protokoll **HTTPS**, Hostname `203.0.113.120`, Port **443** |
+
+Das Ziel ist bewusst 443 und nicht 80: Port 80 der VM antwortet mit einer
+Umleitung auf HTTPS, ein Ziel auf 80 liefe in eine Umleitungsschleife. Die
+Portfreigabe bleibt unverändert, 80 und 443 bleiben beim NAS, und alle weiteren
+Dienste dort laufen weiter.
+
+**Zertifikat.** Entweder stellt das Gerät selbst eines für `example.com` aus — bei
+DSM genügt http-01, weil Port 80 dort ohnehin liegt (*Sicherheit → Zertifikat →
+Hinzufügen → Von Let's Encrypt beziehen*) — oder man importiert das Paar aus
+`/etc/kodimans-panel/tls/` und zieht jede Erneuerung nach. Ohne eigenes
+Zertifikat warnt der Browser an dieser Stelle mit dem Namen des anderen Geräts.
+
+**Danach muss die VM die Kopfzeile glauben.** Vorgeschaltet ist `$remote_addr`
+für jede Anfrage die Adresse des Proxys: Audit-Log, die Sperre pro Client in
+`panel-web`, die Login-Bremse und `fail2ban` sehen dann eine einzige Adresse
+statt der Clients. In die **lokale Kopie** des Vhosts, nicht in die Vorlage des
+Pakets:
+
+```nginx
+set_real_ip_from 203.0.113.5;   # Adresse des vorschaltenden Geräts
+real_ip_header X-Forwarded-For;
+real_ip_recursive on;
+```
+
+Prüfen nach einem Aufruf von außen — die erste Spalte ist die Adresse, die nginx
+für den Client hält:
+
+```bash
+sudo tail -1 /var/log/nginx/access.log
+```
+
+Steht dort der Proxy, greift `set_real_ip_from` nicht (falsche Adresse, oder der
+Proxy schickt keine `X-Forwarded-For`). Niemals `set_real_ip_from 0.0.0.0/0`:
+damit darf jeder Client seine Adresse selbst behaupten. Zwei Grenzen bleiben —
+TLS wird zweimal terminiert, das Zertifikat liegt an zwei Stellen, und
+`X-Forwarded-Proto` muss durchkommen, weil die Vorlage daran über `Secure` an den
+Cookies entscheidet (4.4).
+
+**Bevor 443 umzieht**, lohnt der Blick, was dort alles hängt: bei DSM
+*Anmeldeportal → Erweitert → Reverse Proxy* — jeder Eintrag mit Quelle `:443`
+verliert seine Erreichbarkeit von außen. Namen aus einer fremden DDNS-Zone
+(`*.nas.example.net`) kann die VM nicht beerben, dafür gibt es dort kein
+Zertifikat. Deshalb bleibt die Freigabe besser, wo sie ist (Weg b), statt sie auf
+die VM zu legen.
+
+**c) Tunnel statt Portfreigabe.** Wenn weder 80 noch 443 gehören und der Router
+unangetastet bleiben soll, baut `cloudflared` auf der VM eine **ausgehende**
+Verbindung; der Name zeigt danach per CNAME auf Cloudflares Edge statt auf den
+Anschluss (die Zone muss dafür bei Cloudflare liegen). Ziel im Tunnel:
+`https://127.0.0.1:443` — dann terminiert die VM TLS weiterhin selbst. Die
+Client-Adresse kommt als `CF-Connecting-IP`:
+
+```nginx
+set_real_ip_from 127.0.0.1;
+set_real_ip_from ::1;
+real_ip_header CF-Connecting-IP;
+```
+
+Die Vorlagen unter `/usr/share/doc/kodimans-panel/examples/` bleiben in allen
+drei Fällen unverändert: `set_real_ip_from` gehört in die lokale Kopie, weil nur
+der Betreiber weiß, wer davor steht.
 
 ## 5. Erster Start
 
