@@ -306,9 +306,26 @@ Nameserver, SOA im gleichen Haus), Site `shop`, Testnamen
 | 3 Verteilung | beide Werte bei Systemresolver, 1.1.1.1, 8.8.8.8, 9.9.9.9 |
 | 4 Ausstellung | `Valid`, SAN = Wildcard + Parent, `"challenge": "dns-01"`, Kette 4, SPKI identisch |
 | 4 Vhost | `server_name *.dnstest… dnstest…`, `nginx -t` ok, Fingerabdruck live = Datei, `200` für Subdomain und Apex — lokal **und** von außen über `57000` |
-| 5 Fehlversuch | `order ended in status Invalid`, PEMs/SANs unverändert, Auftrag bleibt |
+| 5 Fehlversuch | `order ended in status Invalid`, PEMs/SANs unverändert, Auftrag bleibt; die Audit-Zeile `certificate_dns_finish_failed` fehlt noch — sie entsteht nur im Web-Pfad (siehe unten) |
 | 6 Erneuerung | `WARN … needs a manual renewal slug=shop`, kein Auftrag, `0` erneuert |
 | 7 Rückweg | kein `dns-abort`; Verwerfen per `dns-start`/Import/`rm` |
+
+Der letzte Punkt aus §5 ist ohne Browser nicht nachzuholen, und das ist eine
+Eigenschaft des Codes, kein Messfehler: `certificate_dns_finish_failed` wird an
+genau einer Stelle geschrieben, in `crates/panel-web/src/routes/sites.rs`, im
+Zweig nach `DaemonError::Remote` — also nur, wenn der Aufruf über die Seite
+kommt. Der Weg über `panelctl site dns-finish` (→ `Request::AcmeDnsFinish`)
+protokolliert nichts. Am selben Tag wurde deshalb der Bestand nachgeprüft: SAN
+Wildcard **und** Parent, Kette mit vier Zertifikaten, `privkey.pem` `0600`, SPKI
+von Schlüssel und Zertifikat identisch, `acme.json` mit `"challenge": "dns-01"`,
+**kein** `acme-pending.json`, der Fingerabdruck aus der Datei gleich dem, den
+`openssl s_client` mit SNI gegen `127.0.0.1:443` sieht, `200` für Subdomain und
+Apex. Die Gegenprobe „ohne Zone“ endet wie beschrieben: `no open DNS challenge
+in …: start the order again` und `EXIT=1`, ohne die CA zu fragen —
+`finish_dns_order` liest `acme-pending.json` vor dem ersten Netzzugriff. Für die
+fehlende Zeile bleibt ein Knopfdruck: Auftrag per `panelctl site dns-start`
+öffnen, auf der Seite **Prüfen und ausstellen** drücken (die Zone trägt die
+alten Werte, die Prüfung scheitert), danach `acme-pending.json` löschen.
 
 Drei Befunde, die nicht das Zertifikat betreffen, aber beim Betrieb auffallen:
 
