@@ -36,6 +36,8 @@ pub enum Nav {
     Status,
     Monitoring,
     Sites,
+    /// Upload page across sites: pick a site, then pick files.
+    Files,
     Certificates,
     Php,
     Security,
@@ -64,10 +66,11 @@ impl Nav {
     ///
     /// The order also decides the groups of the sidebar, so the entries of one
     /// group have to stay adjacent.
-    const ENTRIES: [(Nav, &'static str, &'static str); 22] = [
+    const ENTRIES: [(Nav, &'static str, &'static str); 23] = [
         (Nav::Status, "/", "Status"),
         (Nav::Monitoring, "/monitoring", "Monitoring"),
         (Nav::Sites, "/sites", "Sites"),
+        (Nav::Files, "/files", "Dateien"),
         (Nav::Certificates, "/certificates", "Zertifikate"),
         (Nav::Php, "/php", "PHP"),
         (Nav::Databases, "/databases", "Datenbanken"),
@@ -94,7 +97,7 @@ impl Nav {
     fn group(self) -> &'static str {
         match self {
             Nav::Status | Nav::Monitoring => "Übersicht",
-            Nav::Sites | Nav::Certificates | Nav::Php => "Websites",
+            Nav::Sites | Nav::Files | Nav::Certificates | Nav::Php => "Websites",
             Nav::Databases | Nav::Backups => "Daten",
             Nav::Security | Nav::Firewall | Nav::Fail2ban | Nav::Audit => "Sicherheit",
             Nav::Services
@@ -118,6 +121,9 @@ impl Nav {
     fn visible_to(self, role: Option<&str>) -> bool {
         match self {
             Nav::Databases | Nav::Audit => matches!(role, Some("admin" | "operator")),
+            // The upload page is the file browser by another name: a release can
+            // hold `.env` and keys, so a viewer gets neither.
+            Nav::Files => matches!(role, Some("admin" | "operator")),
             Nav::Users | Nav::Cron | Nav::Settings | Nav::Notifications => role == Some("admin"),
             Nav::None => false,
             _ => true,
@@ -127,7 +133,7 @@ impl Nav {
 
 /// Line icon per menu entry. Inline SVG keeps the panel free of static assets
 /// and of an icon font; `currentColor` lets the active entry tint its icon.
-const ICONS: [(Nav, &str); 22] = [
+const ICONS: [(Nav, &str); 23] = [
     (
         Nav::Status,
         r#"<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></svg>"#,
@@ -139,6 +145,11 @@ const ICONS: [(Nav, &str); 22] = [
     (
         Nav::Sites,
         r#"<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.6 2.7 2.6 15.3 0 18"/><path d="M12 3c-2.6 2.7-2.6 15.3 0 18"/></svg>"#,
+    ),
+    (
+        // An arrow rising out of a tray: the upload glyph.
+        Nav::Files,
+        r#"<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4"/><path d="M7.5 8.5L12 4l4.5 4.5"/><path d="M4 15v3.5a1.5 1.5 0 001.5 1.5h13A1.5 1.5 0 0020 18.5V15"/></svg>"#,
     ),
     (
         Nav::Certificates,
@@ -909,6 +920,17 @@ pub fn dashboard(
         ""
     };
 
+    // The upload page also gets a card on the landing page: whoever wants to put
+    // a file somewhere should not have to find the right site first. Same gate
+    // as the page itself — a viewer would only get a 403.
+    let upload_card = if matches!(page.role, Some("admin" | "operator")) {
+        r#"<div class="card"><h2>Dateien</h2>
+    <p class="muted">Dateien in das aktive Release einer Site hochladen.</p>
+    <p><a class="plain" href="/files">hochladen →</a></p></div>"#
+    } else {
+        ""
+    };
+
     let body = format!(
         r#"{flash}<p class="muted">Statusansicht — UI auf <code>{listen}</code>, Audit-Einträge: {audit_entries}{audit_link}</p>
 
@@ -923,6 +945,7 @@ pub fn dashboard(
   <div class="card"><h2>ACME</h2>{acme}</div>
   <div class="card"><h2>Aktive Sites</h2>{sites}
     <p class="muted"><a class="plain" href="/sites">Sites verwalten →</a></p></div>
+  {upload_card}
   {security_card}
 </section>
 
@@ -943,6 +966,7 @@ pub fn dashboard(
         root = esc(&report.root),
         acme = acme_block(report),
         sites = sites,
+        upload_card = upload_card,
         security_card = security_card(extra.security),
         warnings = warnings_block(report, &extra.warnings),
         notifications = notifications_block(extra.notify, page),
@@ -1258,6 +1282,13 @@ pub fn sites(
                 esc(&site.slug)
             ));
             if can_write {
+                // The file browser holds the release, so it is behind the same
+                // gate as the edit form — and without this link the page was
+                // reachable only by typing its URL.
+                links.push(format!(
+                    "<a class=\"plain\" href=\"/sites/{}/files\">Dateien</a>",
+                    esc(&site.slug)
+                ));
                 links.push(format!(
                     "<a class=\"plain\" href=\"/sites/{}\">Bearbeiten</a>",
                     esc(&site.slug)
@@ -1678,7 +1709,7 @@ Schlägt ein Schritt fehl, bleibt die vorherige Konfiguration aktiv.</p>
   <button type="submit">{submit}</button>
 </form>
 {ownership}
-<p><a class="plain" href="/sites">Abbrechen</a>{logs}</p>
+<p><a class="plain" href="/sites">Abbrechen</a>{tools}</p>
 "#,
         flash = flash_block(flash),
         heading = heading,
@@ -1761,15 +1792,20 @@ Schlägt ein Schritt fehl, bleibt die vorherige Konfiguration aktiv.</p>
         timeout_min = panel_core::VhostOptions::MIN_TIMEOUT_SECS,
         timeout_max = panel_core::VhostOptions::MAX_TIMEOUT_SECS,
         submit = submit,
-        logs = match target {
+        // The tool row under the form. "Dateien" is first: it is the page an
+        // operator needs most often, and it was the one page of a site without
+        // a link anywhere in the panel.
+        tools = match target {
             Some(slug) => format!(
-                " · <a class=\"plain\" href=\"/sites/{}/logs\">Logs ansehen</a> \
+                " · <a class=\"plain\" href=\"/sites/{}/files\">Dateien</a> \
+                  · <a class=\"plain\" href=\"/sites/{}/logs\">Logs ansehen</a> \
                   · <a class=\"plain\" href=\"/sites/{}/certificate\">Zertifikat ansehen</a> \
                   · <a class=\"plain\" href=\"/sites/{}/cron\">Cron-Jobs</a> \
                   · <a class=\"plain\" href=\"/sites/{}/php\">PHP</a> \
                   · <a class=\"plain\" href=\"/sites/{}/project\">Projekt</a> \
                   · <a class=\"plain\" href=\"/sites/{}/wordpress\">WordPress</a> \
                   · <a class=\"plain\" href=\"/sites/{}/sftp\">SFTP</a>",
+                esc(slug),
                 esc(slug),
                 esc(slug),
                 esc(slug),
@@ -7844,14 +7880,163 @@ fn file_row(slug: &str, dir: &str, entry: &FileEntryReport, csrf: &str) -> Strin
     )
 }
 
-/// The file browser of one site.
+/// How many files one upload may carry.
 ///
-/// Read-only on purpose: the panel shows what a release contains, it never
-/// edits or deletes a file. Everything the table says comes from the daemon,
-/// which is also the only process that may read `/var/www`.
-pub fn site_files(page: &Page<'_>, site: &Site, listing: &FileListingReport) -> String {
+/// The body limit of the route would also bound it, but only in bytes: a few
+/// thousand empty file fields would each open a staged upload in the daemon.
+/// The number is shown in the form, so the route checks the same constant.
+pub const MAX_UPLOAD_FILES: usize = 20;
+
+/// Body limit of the upload route: four times one file.
+///
+/// A single file is bounded by the daemon (`MAX_UPLOAD_BYTES`, 64 MiB), so the
+/// route only has to leave room for a batch. Four times the per-file limit
+/// covers a whole theme or a photo set without holding a gigabyte of connection
+/// open for a selection that was a mistake; everything above that needs a
+/// second submission, and the form says so.
+pub const MAX_UPLOAD_BODY_BYTES: usize = 4 * 64 * 1024 * 1024;
+
+/// The hint under an upload form.
+///
+/// The numbers come from the same constants the route checks and the daemon
+/// enforces, so a limit change cannot leave the text behind.
+fn upload_hint() -> String {
+    format!(
+        "Bis zu {files} Dateien in einem Vorgang, je Datei höchstens {limit} MiB und \
+         zusammen höchstens {total} MiB — darüber bricht die Übertragung ab, ohne eine halbe \
+         Datei zu hinterlassen. Der Name kommt aus der gewählten Datei; ein bereits vorhandener \
+         Name wird <em>nicht</em> überschrieben — vorher löschen oder umbenennen. Jede Datei \
+         landet mit <code>0644</code> im aktiven Release und gehört dem Benutzer des \
+         Verzeichnisses.",
+        files = MAX_UPLOAD_FILES,
+        total = MAX_UPLOAD_BODY_BYTES / (1024 * 1024),
+        limit = panel_system::files::MAX_UPLOAD_BYTES / (1024 * 1024),
+    )
+}
+
+/// The panel's own upload page: pick a site, then pick files.
+///
+/// The per-site file page carries the same form, but reaching it needed the
+/// site's URL — and that page was the only place the form existed. This page
+/// sits in the menu and works in two steps without JavaScript: the site is a
+/// `GET` form that writes `?site=<slug>` into the address, the second step
+/// renders the file input for that site. The upload itself posts to the site's
+/// route, so limits, audit and redirect are the same code path.
+///
+/// `unknown` is a slug from a stale bookmark: the page says so instead of
+/// silently showing the first site.
+pub fn upload_page(
+    page: &Page<'_>,
+    sites: &[Site],
+    selected: Option<&Site>,
+    unknown: Option<&str>,
+) -> String {
+    let csrf = esc(page.csrf.unwrap_or_default());
+
+    let alert = match unknown {
+        Some(slug) => format!(
+            "<div class=\"alert\"><p>Die Site <code>{}</code> gibt es nicht (mehr) — bitte unten \
+             eine auswählen.</p></div>",
+            esc(slug)
+        ),
+        None => String::new(),
+    };
+
+    if sites.is_empty() {
+        return shell(
+            page,
+            &format!(
+                r#"{alert}<h2>Dateien hochladen</h2>
+<p class="hint">Es gibt noch keine Site. Ein Upload landet im aktiven Release einer Site —
+ <a class="plain" href="/sites/new">zuerst eine Site anlegen</a> und deployen.</p>
+<p><a class="plain" href="/sites">Zur Site-Liste</a></p>
+"#
+            ),
+        );
+    }
+
+    let mut options = String::new();
+    for site in sites {
+        let chosen = if matches!(selected, Some(current) if current.slug == site.slug) {
+            " selected"
+        } else {
+            ""
+        };
+        options.push_str(&format!(
+            // Text only: `<option>` holds no markup that a browser would render.
+            "<option value=\"{slug}\"{chosen}>{name} ({slug})</option>",
+            slug = esc(&site.slug),
+            name = esc(&site.name),
+        ));
+    }
+
+    let form = match selected {
+        Some(site) => format!(
+            r#"<fieldset>
+  <legend>Dateien hochladen</legend>
+  <form method="post" action="/sites/{slug}/files/upload" enctype="multipart/form-data">
+    <input type="hidden" name="csrf" value="{csrf}">
+    <label>Zielverzeichnis (optional)
+      <input type="text" name="dir" spellcheck="false" autocapitalize="none"
+             placeholder="z. B. assets/img — leer heißt Wurzel">
+    </label>
+    <input type="file" name="file" multiple required aria-label="Dateien">
+    <button type="submit">Hochladen</button>
+  </form>
+  <p class="hint">{hint}</p>
+  <p class="hint">Das Zielverzeichnis muss es schon geben — der Daemon legt keins an. Danach
+  zeigt <a class="plain" href="/sites/{slug}/files">der Dateimanager</a> von
+  <em>{name}</em>, was angekommen ist.</p>
+</fieldset>
+"#,
+            slug = esc(&site.slug),
+            csrf = csrf,
+            hint = upload_hint(),
+            name = esc(&site.name),
+        ),
+        None => String::new(),
+    };
+
+    let body = format!(
+        r#"{alert}<h2>Dateien hochladen</h2>
+<p class="muted">Ein Upload landet im aktiven Release einer Site. Zuerst die Site wählen,
+ danach erscheint die Dateiauswahl.</p>
+<fieldset>
+  <legend>Site</legend>
+  <form class="inline" method="get" action="/files">
+    <select name="site" aria-label="Site">{options}</select>
+    <button type="submit">Anzeigen</button>
+  </form>
+  <p class="hint">Die Auswahl steht in der Adresse (<code>?site=…</code>) — dieser Schritt
+  braucht kein JavaScript und kein Sitzungsgedächtnis.</p>
+</fieldset>
+{form}
+<p><a class="plain" href="/sites">Zur Site-Liste</a></p>
+"#,
+        alert = alert,
+        options = options,
+        form = form,
+    );
+
+    shell(page, &body)
+}
+
+/// The file browser of one site: listing, writing operations and the upload
+/// form.
+///
+/// Everything the table says comes from the daemon, which is also the only
+/// process that may read `/var/www`; the panel never touches the release
+/// itself. `flash` carries the outcome of the last upload — the count comes
+/// from the redirect, never from the request body.
+pub fn site_files(
+    page: &Page<'_>,
+    site: &Site,
+    listing: &FileListingReport,
+    flash: Option<&Flash<'_>>,
+) -> String {
     let slug = esc(&site.slug);
     let csrf = esc(page.csrf.unwrap_or_default());
+    let feedback = flash_block(flash);
 
     // The up-link is only offered when there is something above: the root has
     // no parent, and an empty `?path=` would be the same page again.
@@ -7899,7 +8084,7 @@ pub fn site_files(page: &Page<'_>, site: &Site, listing: &FileListingReport) -> 
     };
 
     let body = format!(
-        r#"<h2>Dateien — {name}</h2>
+        r#"{feedback}<h2>Dateien — {name}</h2>
 <p class="muted"><code>{slug}</code> ·
  <a class="plain" href="/sites/{slug}">bearbeiten</a> ·
  <a class="plain" href="/sites/{slug}/php">PHP</a> ·
@@ -7923,17 +8108,14 @@ pub fn site_files(page: &Page<'_>, site: &Site, listing: &FileListingReport) -> 
   in dem sie entstehen.</p>
 </fieldset>
 <fieldset>
-  <legend>Datei hochladen</legend>
+  <legend>Dateien hochladen</legend>
   <form method="post" action="/sites/{slug}/files/upload" enctype="multipart/form-data">
     <input type="hidden" name="csrf" value="{csrf}">
     <input type="hidden" name="dir" value="{dir}">
-    <input type="file" name="file" aria-label="Datei" required>
+    <input type="file" name="file" multiple aria-label="Dateien" required>
     <button type="submit">Hochladen</button>
   </form>
-  <p class="hint">Höchstens {limit} MiB pro Datei. Der Name kommt aus der gewählten Datei;
-  ein bereits vorhandener Name wird <em>nicht</em> überschrieben — vorher löschen oder
-  umbenennen. Die Datei landet mit <code>0644</code> im aktiven Release und gehört dem
-  Benutzer des Verzeichnisses.</p>
+  <p class="hint">{hint}</p>
 </fieldset>
 <fieldset>
   <legend>Rechte ändern</legend>
@@ -7965,7 +8147,8 @@ nie rekursiv. Symlinks werden angezeigt, aber nie verfolgt.</p>
         csrf = csrf,
         up = up,
         content = content,
-        limit = panel_system::files::MAX_UPLOAD_BYTES / (1024 * 1024),
+        feedback = feedback,
+        hint = upload_hint(),
     );
 
     shell(page, &body)
@@ -12118,6 +12301,38 @@ mod tests {
     }
 
     #[test]
+    fn the_dashboard_links_the_upload_page_for_writers_only() {
+        let html = dashboard(
+            &report(vec!["demo"], Vec::new()),
+            &page(),
+            "127.0.0.1:8444",
+            0,
+            &DashboardExtra::default(),
+        );
+        assert!(html.contains("<h2>Dateien</h2>"), "{html}");
+        assert!(html.contains("href=\"/files\">hochladen →</a>"), "{html}");
+
+        // A viewer cannot open the page, so neither the card nor the menu entry
+        // may promise it.
+        let viewer = Page {
+            user: Some("leser"),
+            role: Some("viewer"),
+            ..page()
+        };
+        let html = dashboard(
+            &report(vec!["demo"], Vec::new()),
+            &viewer,
+            "127.0.0.1:8444",
+            0,
+            &DashboardExtra::default(),
+        );
+        assert!(
+            !html.contains("href=\"/files\""),
+            "the upload card must stay hidden: {html}"
+        );
+    }
+
+    #[test]
     fn dashboard_shows_the_acme_directory() {
         let mut report = report(Vec::new(), Vec::new());
         report.acme = Some("https://acme-staging-v02.api.letsencrypt.org/directory".into());
@@ -12377,6 +12592,8 @@ mod tests {
         assert!(html.contains("Site angelegt."));
         assert!(html.contains("href=\"/sites/demo/delete\""));
         assert!(html.contains("href=\"/sites/demo\">Bearbeiten"));
+        // The file browser is a page of the site, so the row links it as well.
+        assert!(html.contains("href=\"/sites/demo/files\">Dateien"));
         assert!(!html.contains("<script>alert(1)</script>"));
         assert!(html.contains("&lt;script&gt;"));
     }
@@ -12392,6 +12609,9 @@ mod tests {
         // read-only accounts get neither edit nor delete links
         assert!(!unknown.contains("/sites/demo/delete"));
         assert!(!unknown.contains("href=\"/sites/demo\">Bearbeiten"));
+        // The release can hold `.env` and keys, so the file browser stays hidden
+        // for a viewer as well — no link that only leads to a 403.
+        assert!(!unknown.contains("/sites/demo/files"));
     }
 
     #[test]
@@ -13365,6 +13585,30 @@ mod tests {
     }
 
     #[test]
+    fn the_edit_form_links_the_file_browser() {
+        // The tools row under the form is the only navigation a site has; it
+        // has to carry the file browser, or the page is URL-only.
+        let html = site_form(
+            &page(),
+            "tok",
+            Some("demo"),
+            &SiteDraft::default(),
+            None,
+            None,
+        );
+        assert!(
+            html.contains("href=\"/sites/demo/files\">Dateien"),
+            "{html}"
+        );
+
+        // A site that does not exist yet has no release and no tool pages. The
+        // sidebar entry for `/files` stays: it is the panel's own page, not a
+        // link into this site — so the anchor text, not the URL, is checked.
+        let html = site_form(&page(), "tok", None, &SiteDraft::default(), None, None);
+        assert!(!html.contains(">Dateien</a>"), "{html}");
+    }
+
+    #[test]
     fn the_edit_form_renders_a_chown_flash() {
         let flash = Flash {
             ok: true,
@@ -13415,6 +13659,7 @@ mod tests {
             &page(),
             &static_site(),
             &listing("assets/img", vec![entry("logo.png", "file", None)], false),
+            None,
         );
 
         // The way up points at the parent, not at the same directory again.
@@ -13441,7 +13686,12 @@ mod tests {
 
     #[test]
     fn the_file_browser_without_a_release_says_so() {
-        let html = site_files(&page(), &static_site(), &listing("", Vec::new(), true));
+        let html = site_files(
+            &page(),
+            &static_site(),
+            &listing("", Vec::new(), true),
+            None,
+        );
         assert!(html.contains("noch kein aktives Release"), "{html}");
         // Nothing above the root, so no up-link.
         assert!(!html.contains("Übergeordnetes Verzeichnis"), "{html}");
@@ -13453,6 +13703,7 @@ mod tests {
             &page(),
             &static_site(),
             &listing("", vec![entry("conf", "link", Some("/etc/nginx"))], false),
+            None,
         );
         assert!(html.contains("→ <code>/etc/nginx</code>"), "{html}");
         // No preview and no download link: following it would leave the jail.
@@ -13466,6 +13717,7 @@ mod tests {
             &page(),
             &static_site(),
             &listing("assets", vec![entry("app.css", "file", None)], false),
+            None,
         );
 
         assert!(html.contains("action=\"/sites/demo/files/new\""), "{html}");
@@ -13493,9 +13745,154 @@ mod tests {
             &page(),
             &static_site(),
             &listing("", vec![entry("a\"b.txt", "file", None)], false),
+            None,
         );
         assert!(html.contains("value=\"a&quot;b.txt\""), "{html}");
         assert!(!html.contains("value=\"a\"b.txt\""), "{html}");
+    }
+
+    #[test]
+    fn the_upload_form_takes_several_files() {
+        let html = site_files(
+            &page(),
+            &static_site(),
+            &listing("assets", Vec::new(), false),
+            None,
+        );
+
+        // `multiple` is what makes the browser send more than one `file` field.
+        assert!(
+            html.contains("<input type=\"file\" name=\"file\" multiple"),
+            "{html}"
+        );
+        // The form says the same numbers the route enforces.
+        assert!(html.contains("Bis zu 20 Dateien"), "{html}");
+        assert!(
+            html.contains(&format!(
+                "je Datei höchstens {} MiB",
+                panel_system::files::MAX_UPLOAD_BYTES / (1024 * 1024)
+            )),
+            "{html}"
+        );
+        assert!(
+            html.contains(&format!(
+                "zusammen höchstens {} MiB",
+                MAX_UPLOAD_BODY_BYTES / (1024 * 1024)
+            )),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn the_upload_flash_names_the_number_of_files() {
+        let flash = Flash {
+            ok: true,
+            text: "3 Dateien hochgeladen.",
+        };
+        let html = site_files(
+            &page(),
+            &static_site(),
+            &listing("assets", Vec::new(), false),
+            Some(&flash),
+        );
+        assert!(html.contains("<div class=\"flash ok\">"), "{html}");
+        assert!(html.contains("3 Dateien hochgeladen."), "{html}");
+
+        // Without a flash the page carries no empty box.
+        let plain = site_files(
+            &page(),
+            &static_site(),
+            &listing("assets", Vec::new(), false),
+            None,
+        );
+        assert!(!plain.contains("class=\"flash"), "{plain}");
+    }
+
+    #[test]
+    fn the_upload_page_asks_for_a_site_and_then_offers_the_picker() {
+        // Step one: no site chosen, so there is nothing to post to yet.
+        let start = upload_page(&page(), &[site(), tot_site()], None, None);
+        assert!(
+            start.contains("<form class=\"inline\" method=\"get\" action=\"/files\">"),
+            "{start}"
+        );
+        assert!(
+            start.contains("<option value=\"demo\">Demo (demo)</option>"),
+            "{start}"
+        );
+        assert!(start.contains("<option value=\"tot\">"), "{start}");
+        assert!(!start.contains("name=\"file\""), "{start}");
+
+        // Step two: the same page with a chosen site carries the form.
+        let chooser = upload_page(&page(), &[site(), tot_site()], Some(&site()), None);
+        assert!(
+            chooser.contains("<option value=\"demo\" selected>"),
+            "{chooser}"
+        );
+        assert!(
+            chooser.contains("action=\"/sites/demo/files/upload\""),
+            "{chooser}"
+        );
+        assert!(
+            chooser.contains("enctype=\"multipart/form-data\""),
+            "{chooser}"
+        );
+        assert!(
+            chooser.contains("<input type=\"file\" name=\"file\" multiple"),
+            "{chooser}"
+        );
+        assert!(
+            chooser.contains("name=\"csrf\" value=\"csrf-token\""),
+            "{chooser}"
+        );
+        // The numbers are the ones the route and the daemon enforce.
+        assert!(chooser.contains("Bis zu 20 Dateien"), "{chooser}");
+        assert!(
+            chooser.contains(&format!(
+                "zusammen höchstens {} MiB",
+                MAX_UPLOAD_BODY_BYTES / (1024 * 1024)
+            )),
+            "{chooser}"
+        );
+        // And it names where the result shows up.
+        assert!(chooser.contains("href=\"/sites/demo/files\""), "{chooser}");
+    }
+
+    #[test]
+    fn the_upload_page_explains_an_empty_and_a_stale_selection() {
+        let empty = upload_page(&page(), &[], None, None);
+        assert!(empty.contains("Es gibt noch keine Site"), "{empty}");
+        assert!(empty.contains("href=\"/sites/new\""), "{empty}");
+        // Without a site there must be no form that could post nowhere.
+        assert!(!empty.contains("multipart/form-data"), "{empty}");
+
+        // A stale bookmark is a sentence, not a 404 page, and it is escaped.
+        let stale = upload_page(&page(), &[site()], None, Some("<b>weg</b>"));
+        assert!(stale.contains("class=\"alert\""), "{stale}");
+        assert!(stale.contains("&lt;b&gt;weg&lt;/b&gt;"), "{stale}");
+        assert!(!stale.contains("<b>weg</b>"), "{stale}");
+    }
+
+    #[test]
+    fn the_menu_links_the_upload_page_for_writers_only() {
+        let admin = page().nav();
+        assert!(
+            admin.contains("href=\"/files\"><svg") && admin.contains("<span>Dateien</span>"),
+            "{admin}"
+        );
+
+        // A viewer cannot open the page (it writes), so the entry stays hidden.
+        let viewer = Page {
+            user: Some("leser"),
+            role: Some("viewer"),
+            nav: Nav::Files,
+            ..page()
+        };
+        assert!(
+            !viewer.nav().contains("href=\"/files\""),
+            "{}",
+            viewer.nav()
+        );
     }
 
     fn preview_of(
@@ -14928,7 +15325,7 @@ mod tests {
 
     #[test]
     fn the_menu_lists_every_entry_with_a_security_link() {
-        assert_eq!(Nav::ENTRIES.len(), 22);
+        assert_eq!(Nav::ENTRIES.len(), 23);
         assert_eq!(Nav::Security.group(), "Sicherheit");
         // The group has to stay adjacent: entries of one caption are rendered
         // in one pass, a stray entry would open a second "Sicherheit" header.

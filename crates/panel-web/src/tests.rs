@@ -2842,6 +2842,19 @@ fn post_file_upload(
     file: Option<(&str, &[u8])>,
     cookie: Option<&str>,
 ) -> HttpRequest<Body> {
+    let files: Vec<(&str, &[u8])> = file.into_iter().collect();
+    post_file_uploads(uri, csrf, dir, &files, cookie)
+}
+
+/// The same form with any number of `file` fields — the browser's `multiple`
+/// selection, in the order the fields arrive.
+fn post_file_uploads(
+    uri: &str,
+    csrf: &str,
+    dir: &str,
+    files: &[(&str, &[u8])],
+    cookie: Option<&str>,
+) -> HttpRequest<Body> {
     let mut body: Vec<u8> = Vec::new();
     for (name, value) in [("csrf", csrf), ("dir", dir)] {
         body.extend_from_slice(
@@ -2849,7 +2862,7 @@ fn post_file_upload(
                 .as_bytes(),
         );
     }
-    if let Some((name, bytes)) = file {
+    for (name, bytes) in files {
         body.extend_from_slice(
             format!(
                 "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; \
@@ -4726,7 +4739,8 @@ async fn an_upload_is_streamed_as_chunks_and_audited() {
     )
     .await;
     assert_eq!(response.status(), 303);
-    assert_eq!(location(&response), "/sites/demo/files?path=assets");
+    // The redirect carries the count of committed files.
+    assert_eq!(location(&response), "/sites/demo/files?path=assets&ok=1");
 
     let requests = recorded.requests();
     let begin = requests
@@ -4816,6 +4830,201 @@ async fn an_upload_takes_only_the_base_name_of_the_supplied_filename() {
         })
         .collect();
     assert_eq!(paths, vec!["assets/logo.png", "assets/passwd"]);
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn two_files_in_one_upload_are_committed_one_after_the_other() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Files).await;
+    let app = routes::router(Arc::clone(&state));
+    let token = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={token}");
+    let csrf = csrf_for_session(&state, &token);
+    state
+        .db
+        .save_site(&stored_site("demo", &[]), unix_now())
+        .await
+        .unwrap();
+
+    let response = send(
+        &app,
+        post_file_uploads(
+            "/sites/demo/files/upload",
+            &csrf,
+            "assets",
+            &[("logo.png", b"\x89PNG\r\n"), ("style.css", b"body{}")],
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    // Two files, so the page can say "2 Dateien hochgeladen".
+    assert_eq!(location(&response), "/sites/demo/files?path=assets&ok=2");
+
+    let requests = recorded.requests();
+    let opened: Vec<String> = requests
+        .iter()
+        .filter_map(|request| match request {
+            Request::SiteFileUploadBegin { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(opened, vec!["assets/logo.png", "assets/style.css"]);
+
+    // Both files are committed, and the bytes stay with their own field: the
+    // commits are not batched into one.
+    let payloads: Vec<Vec<u8>> = requests
+        .iter()
+        .filter_map(|request| match request {
+            Request::SiteFileUploadChunk { data, .. } => {
+                Some(panel_ipc::decode_bytes(data).unwrap())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(payloads, vec![b"\x89PNG\r\n".to_vec(), b"body{}".to_vec()]);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| matches!(request, Request::SiteFileUploadCommit { .. }))
+            .count(),
+        2
+    );
+
+    // One audit line per file, so the log can be read per path.
+    let filter = AuditFilter {
+        action: Some("file_upload"),
+        ..Default::default()
+    };
+    let rows = state.db.audit_page(&filter, 10, 0).await.unwrap();
+    let details: Vec<&str> = rows
+        .iter()
+        .filter_map(|row| row.detail.as_deref())
+        .collect();
+    assert!(
+        details
+            .iter()
+            .any(|detail| detail.starts_with("assets/logo.png (")),
+        "{details:?}"
+    );
+    assert!(
+        details
+            .iter()
+            .any(|detail| detail.starts_with("assets/style.css (")),
+        "{details:?}"
+    );
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn a_refused_second_file_names_what_already_landed() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Files).await;
+    let app = routes::router(Arc::clone(&state));
+    let token = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={token}");
+    let csrf = csrf_for_session(&state, &token);
+    state
+        .db
+        .save_site(&stored_site("demo", &[]), unix_now())
+        .await
+        .unwrap();
+
+    // The first file is fine, the second has no usable name. The first stays in
+    // the release, and the page has to say so instead of "nichts passiert".
+    let response = send(
+        &app,
+        post_file_uploads(
+            "/sites/demo/files/upload",
+            &csrf,
+            "assets",
+            &[("logo.png", b"png"), ("..", b"nope")],
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+    assert!(
+        html.contains("Eine Datei ist bereits im Release (assets/logo.png)"),
+        "{html}"
+    );
+    assert!(html.contains("keinen Dateinamen"), "{html}");
+
+    // The refused field never opened a staging file, so there is nothing to
+    // abort — and the first file was committed before the second was refused.
+    let requests = recorded.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|request| matches!(request, Request::SiteFileUploadAbort { .. })),
+        "{requests:?}"
+    );
+    let committed: Vec<String> = requests
+        .iter()
+        .filter_map(|request| match request {
+            Request::SiteFileUploadCommit { upload } => Some(upload.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(committed.len(), 1, "{committed:?}");
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn an_upload_stops_at_the_file_cap() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Files).await;
+    let app = routes::router(Arc::clone(&state));
+    let token = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={token}");
+    let csrf = csrf_for_session(&state, &token);
+    state
+        .db
+        .save_site(&stored_site("demo", &[]), unix_now())
+        .await
+        .unwrap();
+
+    // One field more than the form allows: the first 20 are in the release, the
+    // 21st is refused instead of opening another staging file.
+    let names: Vec<String> = (0..=crate::view::MAX_UPLOAD_FILES)
+        .map(|index| format!("datei-{index}.txt"))
+        .collect();
+    let files: Vec<(&str, &[u8])> = names
+        .iter()
+        .map(|name| (name.as_str(), &b"x"[..]))
+        .collect();
+    let response = send(
+        &app,
+        post_file_uploads("/sites/demo/files/upload", &csrf, "", &files, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+    assert!(html.contains("Mehr als 20 Dateien"), "{html}");
+
+    let requests = recorded.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| matches!(request, Request::SiteFileUploadBegin { .. }))
+            .count(),
+        crate::view::MAX_UPLOAD_FILES
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| matches!(request, Request::SiteFileUploadCommit { .. }))
+            .count(),
+        crate::view::MAX_UPLOAD_FILES
+    );
 
     daemon.abort();
 }
@@ -4976,7 +5185,7 @@ async fn the_files_page_offers_the_upload_form() {
     let response = send(&app, get_with("/sites/demo/files?path=assets", &cookie)).await;
     assert_eq!(response.status(), 200);
     let html = body_text(response).await;
-    assert!(html.contains("Datei hochladen"), "{html}");
+    assert!(html.contains("Dateien hochladen"), "{html}");
     assert!(html.contains("enctype=\"multipart/form-data\""), "{html}");
     assert!(
         html.contains("action=\"/sites/demo/files/upload\""),
@@ -4987,10 +5196,166 @@ async fn the_files_page_offers_the_upload_form() {
         html.contains("<input type=\"hidden\" name=\"dir\" value=\"assets\">"),
         "{html}"
     );
-    // 64 MiB, taken from the constant the daemon enforces.
-    assert!(html.contains("Höchstens 64 MiB"), "{html}");
+    // Several files in one go: `multiple` makes the browser send one `file`
+    // field per file, and the hint names the cap and both limits the route and
+    // the daemon enforce (64 MiB per file, 256 MiB per request).
+    assert!(html.contains("name=\"file\" multiple"), "{html}");
+    assert!(html.contains("Bis zu 20 Dateien"), "{html}");
+    assert!(html.contains("je Datei höchstens 64 MiB"), "{html}");
+    assert!(html.contains("zusammen höchstens 256 MiB"), "{html}");
+
+    // The redirect of a finished upload says how many files landed.
+    let response = send(
+        &app,
+        get_with("/sites/demo/files?path=assets&ok=2", &cookie),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("<div class=\"flash ok\">"), "{html}");
+    assert!(html.contains("2 Dateien hochgeladen."), "{html}");
+
+    // An empty `?ok=` is a hand-written URL, not a reason for a `400`.
+    let response = send(&app, get_with("/sites/demo/files?ok=", &cookie)).await;
+    assert_eq!(response.status(), 200);
 
     daemon.abort();
+}
+
+/// The file browser needs no new route, but it needed a link: the page existed
+/// under `/sites/<slug>/files` and nothing in the panel pointed at it.
+#[tokio::test]
+async fn the_file_browser_is_linked_from_the_site_list_and_the_site_page() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    state
+        .db
+        .save_site(&stored_site("demo", &[]), unix_now())
+        .await
+        .unwrap();
+
+    let response = send(&app, get_with("/sites", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(
+        html.contains("href=\"/sites/demo/files\">Dateien</a>"),
+        "the site list must link the file browser: {html}"
+    );
+
+    let response = send(&app, get_with("/sites/demo", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(
+        html.contains("href=\"/sites/demo/files\">Dateien</a>"),
+        "the site page must link the file browser: {html}"
+    );
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn the_upload_page_is_reachable_from_the_menu_and_picks_a_site() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    state
+        .db
+        .save_site(&stored_site("demo", &[]), unix_now())
+        .await
+        .unwrap();
+    state
+        .db
+        .save_site(&stored_site("zwei", &[]), unix_now())
+        .await
+        .unwrap();
+
+    // Step one: the page asks which site. Before that there is nothing to
+    // upload to, so no file input is rendered.
+    let response = send(&app, get_with("/files", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(
+        html.contains("href=\"/files\"><svg"),
+        "the menu must reach the upload page: {html}"
+    );
+    assert!(html.contains("<option value=\"demo\">"), "{html}");
+    assert!(html.contains("<option value=\"zwei\">"), "{html}");
+    assert!(
+        !html.contains("name=\"file\""),
+        "no picker before a site is chosen: {html}"
+    );
+
+    // Step two: the chosen site turns the page into the upload form.
+    let response = send(&app, get_with("/files?site=demo", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(
+        html.contains("action=\"/sites/demo/files/upload\""),
+        "{html}"
+    );
+    assert!(
+        html.contains("<input type=\"file\" name=\"file\" multiple"),
+        "{html}"
+    );
+    assert!(html.contains("<option value=\"demo\" selected>"), "{html}");
+
+    // A stale bookmark is a sentence on the same page, not a 404.
+    let response = send(&app, get_with("/files?site=weg", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("gibt es nicht (mehr)"), "{html}");
+
+    // A hand-written `?site=` with no value is the first step again.
+    let response = send(&app, get_with("/files?site=", &cookie)).await;
+    assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn the_upload_page_skips_the_choice_when_there_is_one_site() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    state
+        .db
+        .save_site(&stored_site("demo", &[]), unix_now())
+        .await
+        .unwrap();
+
+    // One site is no choice: the form is there right away.
+    let response = send(&app, get_with("/files", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(
+        html.contains("<input type=\"file\" name=\"file\" multiple"),
+        "{html}"
+    );
+    assert!(html.contains("<option value=\"demo\" selected>"), "{html}");
+}
+
+#[tokio::test]
+async fn the_upload_page_is_closed_for_viewers_and_strangers() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let app = routes::router(Arc::clone(&state));
+    bootstrap(&app).await;
+    state
+        .db
+        .save_site(&stored_site("demo", &[]), unix_now())
+        .await
+        .unwrap();
+
+    let viewer = session_for(&state, "leser", "viewer").await;
+    let response = send(&app, get_with("/files", &viewer)).await;
+    assert_eq!(response.status(), 403);
+
+    // Signed out, the page is not reachable at all.
+    let response = send(&app, get("/files")).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/login");
 }
 
 #[tokio::test]

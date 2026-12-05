@@ -361,6 +361,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/notifications/save", post(notifications::save))
         .route(
+            // The panel's own upload page: pick a site, then pick files. Writes
+            // like the per-site page, hence the same gate.
+            "/files",
+            get(files::global_page),
+        )
+        .route(
             // Read-only browser of the active release. Admin and operator only:
             // a release can contain `.env`, keys and dumps.
             "/sites/{slug}/files",
@@ -385,10 +391,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/sites/{slug}/files/delete", post(files::delete_entry))
         .route("/sites/{slug}/files/mode", post(files::chmod_entry))
         .route(
-            // The only request body besides a deploy that may exceed axum's
-            // 2 MiB default, so the limit is raised per route.
+            // One request body that is a deploy-sized transfer: the default of
+            // 2 MiB is far below one file, and the form may carry a batch. The
+            // daemon still caps each single file at 64 MiB.
             "/sites/{slug}/files/upload",
-            post(files::upload).layer(DefaultBodyLimit::max(deploy::MAX_BODY_BYTES)),
+            post(files::upload).layer(DefaultBodyLimit::max(view::MAX_UPLOAD_BODY_BYTES)),
         )
         .route(
             // The PHP pool: reading is open to every session, writing is not.

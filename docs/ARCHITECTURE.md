@@ -1850,8 +1850,17 @@ Rotation überlebt — und der einzige Zähler, den das Panel selbst führt.
    muss. Der Dateiname im `Content-Disposition` wird bereinigt, der Body ist
    immer `application/octet-stream` mit `Cache-Control: no-store`.
 5. Die Seiten sind nur für `admin` und `operator` offen: ein Release enthält
-   `.env`, Schlüssel und Backups. Geschrieben wird dort nichts — was im Release
-   liegt, hat ein Deploy erzeugt.
+   `.env`, Schlüssel und Backups. Geschrieben wird nur über die Operationen aus
+   Punkt 6–8 — jede durch denselben Jail, jede im Audit; alles andere im Release
+   hat ein Deploy erzeugt. Erreichbar sind die Seiten über drei Wege: „Dateien“
+   in der Aktionsspalte der Site-Liste, als erster Eintrag der Werkzeugzeile
+   unter dem Site-Formular und über die panel-eigene Seite `GET /files`
+   (Menüpunkt „Dateien“, Karte auf der Statusseite). `/files` ist kein eigener
+   Dateizugriff: es wählt mit `?site=<slug>` eine Site und rendert dasselbe
+   Formular, das auf `/sites/<slug>/files/upload` postet — ein Schritt ohne
+   JavaScript, ohne Sitzungszustand, und ohne zweite Implementierung der
+   Grenzen. Alle drei hängen an derselben Rollenprüfung wie die Seiten selbst;
+   vorher existierte die Route, aber kein Link dorthin.
 6. Vier Schreiboperationen gibt es trotzdem, jede über denselben Jail und jede
    im Audit: leere Datei (`SiteFileWrite`), ein Verzeichnis (`SiteFileMkdir`),
    Textdatei bis 256 KiB (`SiteFileWrite` mit `text`), umbenennen
@@ -1877,7 +1886,15 @@ Rotation überlebt — und der einzige Zähler, den das Panel selbst führt.
    `Abort`; das Limit ist 64 MiB (`files::MAX_UPLOAD_BYTES` =
    `panel_ipc::MAX_UPLOAD_BYTES` = `client_max_body_size`). Der Dateiname kommt
    aus dem Multipart-Header und wird auf den Basisnamen reduziert; `check_name`
-   prüft ihn erneut.
+   prüft ihn erneut. Ein Formular darf **mehrere** Dateien tragen: das Web liest
+   ein `file`-Feld nach dem anderen, committet es und öffnet erst dann das
+   nächste (höchstens `view::MAX_UPLOAD_FILES` = 20), sodass nie zwei
+   Staging-Dateien gleichzeitig leben. Das Body-Limit der Route liegt dafür bei
+   `view::MAX_UPLOAD_BODY_BYTES` (256 MiB = viermal eine Datei); ein einzelnes
+   größeres Feld lehnt weiterhin der Daemon ab. Scheitert eine Datei, nennt die
+   Antwort die bereits übernommenen Pfade („Eine Datei ist bereits im Release
+   (…)“), statt den Vorgang als „nichts passiert“ darzustellen; nach Erfolg sagt
+   ein Flash die Anzahl (`?ok=2`), die allein aus dem Redirect stammt.
 9. Die Seite `/sites/<slug>/integrity` vergleicht den aktiven Release mit dem
    Manifest, das der Deploy geschrieben hat (nächster Abschnitt).
 

@@ -10,11 +10,13 @@
 //! reached, so the panel does not have to trust a size. The loop stops at
 //! [`MAX_DOWNLOAD_BYTES`], because the whole file is buffered before it is sent.
 //!
-//! An upload is the mirror image: the multipart body is streamed into
-//! `SiteFileUploadChunk` frames, the daemon stages them in a private directory
-//! and only `SiteFileUploadCommit` puts the bytes into the release. A dropped
-//! connection therefore leaves a staging file (purged on the next daemon start),
-//! never a half-written file in the docroot.
+//! An upload is the mirror image: every `file` field of the multipart body is
+//! streamed into `SiteFileUploadChunk` frames, the daemon stages them in a
+//! private directory and only `SiteFileUploadCommit` puts the bytes into the
+//! release. A dropped connection therefore leaves a staging file (purged on the
+//! next daemon start), never a half-written file in the docroot. One form can
+//! carry several files ([`MAX_UPLOAD_FILES`] at most); they are committed one
+//! after the other, and a refusal of a later file names the ones that landed.
 
 use std::net::SocketAddr;
 
@@ -33,7 +35,7 @@ use crate::auth;
 use crate::http::{forbidden, html, internal_error, not_found, redirect};
 use crate::routes::{audit, guard_write, page_for};
 use crate::state::{self, DaemonError, SharedState};
-use crate::view::{self, url_component, Nav};
+use crate::view::{self, url_component, Nav, MAX_UPLOAD_FILES};
 
 /// Upper bound of one download, mirroring `MAX_UPLOAD_BYTES`.
 ///
@@ -45,6 +47,11 @@ const MAX_DOWNLOAD_BYTES: u64 = panel_ipc::MAX_UPLOAD_BYTES;
 pub struct FileQuery {
     /// Relative to the docroot; absent or empty means the root itself.
     pub path: Option<String>,
+    /// Set by the redirect after an upload: how many files landed.
+    ///
+    /// A string, not a number: a hand-written `?ok=` with an empty value must
+    /// not turn the listing into a `400`, it simply shows nothing.
+    pub ok: Option<String>,
 }
 
 fn want(query: &FileQuery) -> String {
@@ -88,15 +95,27 @@ pub async fn page(
     let page = page_for(&state, &session, &csrf, "Dateien", Nav::Sites);
     let path = want(&query);
 
+    // The count comes from the redirect of an upload, never from a body: the
+    // page only has to say how many files landed.
+    let flash_text = match query.ok.as_deref().and_then(|ok| ok.parse::<usize>().ok()) {
+        Some(1) => Some("Eine Datei hochgeladen.".to_string()),
+        Some(count) if count > 1 => Some(format!("{count} Dateien hochgeladen.")),
+        _ => None,
+    };
+    let flash = flash_text
+        .as_deref()
+        .map(|text| view::Flash { ok: true, text });
+
     let request = Request::SiteFiles {
         slug: site.slug.clone(),
         path: path.clone(),
     };
 
     match state::call(&state, &request).await {
-        Ok(IpcResponse::Files(listing)) => {
-            html(StatusCode::OK, view::site_files(&page, &site, &listing))
-        }
+        Ok(IpcResponse::Files(listing)) => html(
+            StatusCode::OK,
+            view::site_files(&page, &site, &listing, flash.as_ref()),
+        ),
         Ok(other) => {
             tracing::error!(?other, "unexpected SiteFiles response");
             internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
@@ -358,6 +377,16 @@ fn listing_url(slug: &str, dir: &str) -> String {
     }
 }
 
+/// Listing URL that tells the page how many files the upload committed.
+///
+/// The count is a fixed number the route wrote, so the page can render it
+/// without trusting anything else from the URL.
+fn uploaded_url(slug: &str, dir: &str, count: usize) -> String {
+    let base = listing_url(slug, dir);
+    let separator = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{separator}ok={count}")
+}
+
 /// Run one mutation, audit it and return to the directory it happened in.
 ///
 /// A refusal from the daemon (name taken, link in the way, directory not
@@ -613,15 +642,72 @@ pub async fn chmod_entry(
     .await
 }
 
+// ---------------------------------------------------------- the upload page --
+
+/// Query of the panel's upload page.
+#[derive(Debug, Deserialize)]
+pub struct UploadQuery {
+    /// Site the form should upload into; absent means "not chosen yet".
+    pub site: Option<String>,
+}
+
+/// `GET /files`: pick a site, then pick files.
+///
+/// The upload form only existed on `/sites/{slug}/files`, so an operator had to
+/// know the site's URL before there was anything to click. This page has a menu
+/// entry of its own: it lists the sites, keeps the choice in `?site=` — no
+/// JavaScript, no session state, a bookmarkable address — and renders the form
+/// for the chosen site. The form posts to the site's own route, so the limits,
+/// the audit and the redirect stay one code path.
+///
+/// A slug that no longer exists is a stale bookmark, not a `404`: the page says
+/// so and shows the picker again.
+pub async fn global_page(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(query): Query<UploadQuery>,
+) -> Response {
+    let Some(session) = state::session(&state, &headers).await else {
+        return redirect("/login");
+    };
+    if !session.can_write() {
+        return forbidden();
+    }
+
+    let sites = match state.db.list_sites().await {
+        Ok(sites) => sites,
+        Err(err) => return internal_error(&err),
+    };
+
+    let wanted = query.site.as_deref().filter(|slug| !slug.is_empty());
+    let known = wanted.and_then(|slug| sites.iter().find(|site| site.slug == slug));
+    // The message stays even when there is a fallback: an old bookmark should
+    // not silently land on a different site.
+    let unknown = wanted.filter(|_| known.is_none());
+    // One site: skip the first step. Nobody wants to choose from a list of one.
+    let selected = known.or(match sites.as_slice() {
+        [only] => Some(only),
+        _ => None,
+    });
+
+    let csrf = session.csrf(&state);
+    let page = page_for(&state, &session, &csrf, "Dateien", Nav::Files);
+    html(
+        StatusCode::OK,
+        view::upload_page(&page, &sites, selected, unknown),
+    )
+}
+
 // -------------------------------------------------------- uploading files --
 
-/// Upload one binary file into the shown directory.
+/// Upload one or more binary files into the shown directory.
 ///
-/// The body is streamed: the multipart field is cut into
-/// [`UPLOAD_CHUNK_BYTES`] slices and forwarded to the daemon, which writes a
-/// private staging file and only moves it into the release on commit. Every
-/// error path aborts, so an interrupted transfer leaves neither a staging file
-/// nor a half-written file in the docroot.
+/// The body is streamed: every `file` field is cut into [`UPLOAD_CHUNK_BYTES`]
+/// slices and forwarded to the daemon, which writes a private staging file and
+/// only moves it into the release on commit. Every error path aborts, so an
+/// interrupted transfer leaves neither a staging file nor a half-written file in
+/// the docroot — the files that were already committed stay, and the answer says
+/// which ones they are.
 ///
 /// The name comes from the browser's `filename`. Only the base name is used
 /// (`C:\…\logo.png` and `../../etc/passwd` both become `logo.png`); the daemon
@@ -648,17 +734,25 @@ pub async fn upload(
 
     match receive(&state, &site, &session, multipart).await {
         Ok(uploaded) => {
-            audit(
-                &state,
-                &session.user.username,
-                "file_upload",
-                Some(&site.slug),
-                Some(&format!("{} ({} Bytes)", uploaded.path, uploaded.bytes)),
-                &ip,
-            )
-            .await;
+            // One audit line per file: the log is read per path, and a batch of
+            // ten files must not read as one.
+            for (path, bytes) in &uploaded.files {
+                audit(
+                    &state,
+                    &session.user.username,
+                    "file_upload",
+                    Some(&site.slug),
+                    Some(&format!("{path} ({bytes} Bytes)")),
+                    &ip,
+                )
+                .await;
+            }
 
-            redirect(&listing_url(&site.slug, &parent_of(&uploaded.path)))
+            redirect(&uploaded_url(
+                &site.slug,
+                &uploaded.dir,
+                uploaded.files.len(),
+            ))
         }
         Err(UploadFailure::Daemon(error)) if error.is_unavailable() => {
             super::daemon_down(&state, &session, &error)
@@ -677,8 +771,10 @@ pub async fn upload(
 
 /// What the upload route reports back to the page.
 struct Uploaded {
-    path: String,
-    bytes: u64,
+    /// Directory the form pointed at; every file landed in it.
+    dir: String,
+    /// Committed paths with their size, in the order they arrived.
+    files: Vec<(String, u64)>,
 }
 
 /// Why an upload stopped. The staging file is already gone when one of these is
@@ -719,6 +815,11 @@ fn base_name(raw: &str) -> Option<String> {
 }
 
 /// Read the multipart body and drive the daemon through the upload protocol.
+///
+/// The form carries one `file` field per chosen file, in the order the browser
+/// lists them; each one is staged, streamed and committed before the next field
+/// is read. That keeps at most one staging file alive per request and lets the
+/// answer name the files that did land when a later one is refused.
 async fn receive(
     state: &SharedState,
     site: &crate::db::Site,
@@ -728,9 +829,7 @@ async fn receive(
     let expected = session.csrf(state);
     let mut csrf_ok = false;
     let mut dir = String::new();
-    let mut upload: Option<String> = None;
-    let mut buffer: Vec<u8> = Vec::with_capacity(UPLOAD_CHUNK_BYTES);
-    let mut received: u64 = 0;
+    let mut files: Vec<(String, u64)> = Vec::new();
 
     loop {
         let mut field = match multipart.next_field().await {
@@ -739,7 +838,7 @@ async fn receive(
             Err(err) => {
                 let failure =
                     UploadFailure::Message(format!("Die Übertragung wurde abgebrochen: {err}"));
-                return Err(give_up(state, upload.as_deref(), failure).await);
+                return Err(partial(&files, failure));
             }
         };
 
@@ -751,14 +850,14 @@ async fn receive(
                         let failure = UploadFailure::Message(format!(
                             "Die Übertragung wurde abgebrochen: {err}"
                         ));
-                        return Err(give_up(state, upload.as_deref(), failure).await);
+                        return Err(partial(&files, failure));
                     }
                 };
                 if !auth::const_eq(&expected, &token) {
                     let failure = UploadFailure::Message(
                         "Das Formular ist abgelaufen. Bitte die Seite neu laden.".to_string(),
                     );
-                    return Err(give_up(state, upload.as_deref(), failure).await);
+                    return Err(partial(&files, failure));
                 }
                 csrf_ok = true;
             }
@@ -772,61 +871,32 @@ async fn receive(
                             .to_string(),
                     ));
                 }
-                if upload.is_some() {
-                    let failure = UploadFailure::Message(
-                        "Bitte nur eine Datei pro Upload übertragen.".into(),
-                    );
-                    return Err(give_up(state, upload.as_deref(), failure).await);
+                if files.len() >= MAX_UPLOAD_FILES {
+                    let failure = UploadFailure::Message(format!(
+                        "Mehr als {MAX_UPLOAD_FILES} Dateien in einem Vorgang — bitte in \
+                         mehreren Schritten hochladen."
+                    ));
+                    return Err(partial(&files, failure));
                 }
 
                 let raw = field.file_name().unwrap_or_default().to_string();
                 let Some(name) = base_name(&raw) else {
-                    return Err(UploadFailure::Message(
-                        "Der Upload enthält keinen Dateinamen — bitte eine Datei auswählen."
-                            .to_string(),
+                    return Err(partial(
+                        &files,
+                        UploadFailure::Message(
+                            "Der Upload enthält keinen Dateinamen — bitte eine Datei auswählen."
+                                .to_string(),
+                        ),
                     ));
                 };
                 let path = join(&dir, &name);
 
-                // The daemon validates the target before it stages a byte, so a
-                // taken name or a path outside the release costs no transfer.
-                let (id, limit) = begin(state, site, &path).await?;
-                upload = Some(id);
-
-                loop {
-                    let chunk = match field.chunk().await {
-                        Ok(Some(chunk)) => chunk,
-                        Ok(None) => break,
-                        Err(err) => {
-                            let failure = UploadFailure::Message(format!(
-                                "Die Übertragung wurde abgebrochen: {err}"
-                            ));
-                            return Err(give_up(state, upload.as_deref(), failure).await);
-                        }
-                    };
-
-                    received = received.saturating_add(chunk.len() as u64);
-                    if received > limit {
-                        let failure = UploadFailure::Message(format!(
-                            "Die Datei ist größer als {} MiB.",
-                            limit / (1024 * 1024)
-                        ));
-                        return Err(give_up(state, upload.as_deref(), failure).await);
-                    }
-
-                    buffer.extend_from_slice(&chunk);
-                    // Whole chunks only: one frame must stay below
-                    // `MAX_FRAME_LEN`, and hyper may hand over larger slices.
-                    while buffer.len() >= UPLOAD_CHUNK_BYTES {
-                        let tail = buffer.split_off(UPLOAD_CHUNK_BYTES);
-                        let full = std::mem::replace(&mut buffer, tail);
-                        let Some(id) = upload.as_deref() else {
-                            unreachable!("an upload id exists once the file field arrived");
-                        };
-                        if let Err(failure) = send_chunk(state, id, &full).await {
-                            return Err(give_up(state, upload.as_deref(), failure).await);
-                        }
-                    }
+                // One file at a time: the daemon validates the target before it
+                // stages a byte, and the previous file is committed before the
+                // next one is opened.
+                match store(state, site, &path, &mut field).await {
+                    Ok(bytes) => files.push((path, bytes)),
+                    Err(failure) => return Err(partial(&files, failure)),
                 }
             }
             // Unknown fields are drained by the extractor; nothing to do.
@@ -834,11 +904,94 @@ async fn receive(
         }
     }
 
-    let Some(id) = upload else {
+    if files.is_empty() {
         return Err(UploadFailure::Message(
             "Es wurde keine Datei übertragen.".to_string(),
         ));
+    }
+
+    Ok(Uploaded { dir, files })
+}
+
+/// Prefix a refusal with what already landed.
+///
+/// Without that sentence the page would read as if nothing happened, while the
+/// first files of the batch are already in the release. At most three paths are
+/// named, so the message stays a sentence and not a listing.
+fn partial(files: &[(String, u64)], failure: UploadFailure) -> UploadFailure {
+    if files.is_empty() {
+        return failure;
+    }
+
+    let mut listed = files
+        .iter()
+        .take(3)
+        .map(|(path, _)| path.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if files.len() > 3 {
+        listed.push_str(", …");
+    }
+
+    let mut message = if files.len() == 1 {
+        format!("Eine Datei ist bereits im Release ({listed}); der Rest wurde nicht übertragen: ")
+    } else {
+        format!(
+            "{} Dateien sind bereits im Release ({listed}); der Rest wurde nicht übertragen: ",
+            files.len()
+        )
     };
+    message.push_str(&failure.message());
+    UploadFailure::Message(message)
+}
+
+/// Stage, stream and commit one file; the answer is the number of bytes that
+/// went through this field.
+///
+/// Every error path aborts the staging file, so the daemon never keeps a partial
+/// upload alive after the request is gone.
+async fn store(
+    state: &SharedState,
+    site: &crate::db::Site,
+    path: &str,
+    field: &mut axum::extract::multipart::Field<'_>,
+) -> Result<u64, UploadFailure> {
+    let (id, limit) = begin(state, site, path).await?;
+    let mut buffer: Vec<u8> = Vec::with_capacity(UPLOAD_CHUNK_BYTES);
+    let mut received: u64 = 0;
+
+    loop {
+        let chunk = match field.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(err) => {
+                let failure =
+                    UploadFailure::Message(format!("Die Übertragung wurde abgebrochen: {err}"));
+                return Err(give_up(state, Some(&id), failure).await);
+            }
+        };
+
+        received = received.saturating_add(chunk.len() as u64);
+        if received > limit {
+            let failure = UploadFailure::Message(format!(
+                "Die Datei „{}“ ist größer als {} MiB.",
+                base_name(field.file_name().unwrap_or_default()).unwrap_or_default(),
+                limit / (1024 * 1024)
+            ));
+            return Err(give_up(state, Some(&id), failure).await);
+        }
+
+        buffer.extend_from_slice(&chunk);
+        // Whole chunks only: one frame must stay below `MAX_FRAME_LEN`, and hyper
+        // may hand over larger slices.
+        while buffer.len() >= UPLOAD_CHUNK_BYTES {
+            let tail = buffer.split_off(UPLOAD_CHUNK_BYTES);
+            let full = std::mem::replace(&mut buffer, tail);
+            if let Err(failure) = send_chunk(state, &id, &full).await {
+                return Err(give_up(state, Some(&id), failure).await);
+            }
+        }
+    }
 
     if !buffer.is_empty() {
         if let Err(failure) = send_chunk(state, &id, &buffer).await {
@@ -847,10 +1000,7 @@ async fn receive(
     }
 
     match commit(state, &id).await {
-        Ok(path) => Ok(Uploaded {
-            path,
-            bytes: received,
-        }),
+        Ok(_) => Ok(received),
         Err(failure) => Err(give_up(state, Some(&id), failure).await),
     }
 }

@@ -950,13 +950,15 @@ fehlen nur noch die bewusst zurückgestellten Punkte 44 und 45; 52 ist in Welle 
 nachgeholt (Code fertig, VM-Abnahme offen). Der Nachzügler 38 aus Welle 8 ist mit
 Welle 10 fertig geworden. Was heute offen ist, steht als Abhakliste mit Aufwand,
 Einstieg und Reihenfolge in [`docs/OFFEN.md`](docs/OFFEN.md). Der aktuelle Stand
-ist **0.3.5** — Welle 7 bis 10 in einem Schnitt, dazu der Patch am
+ist **0.3.6** — Welle 7 bis 10 in einem Schnitt, dazu der Patch am
 SSH-Speichern, der CI-Nachlauf, die Startseite des APT-Repositorys, die jetzt
 beim Bauen aus einer Vorlage entsteht, der Nachschnitt, mit dem das `.deb`
 wieder seine eigene Version mitbringt, der dns-01-Weg samt Import eines eigenen
-Zertifikats — und zuletzt die PHP-Erweiterungen, die jetzt in einer eigenen
-systemd-Unit installiert werden statt im sandboxed `paneld` (Was sich geändert
-hat, steht in [`CHANGELOG.md`](CHANGELOG.md)):
+Zertifikats, die PHP-Erweiterungen, die jetzt in einer eigenen systemd-Unit
+installiert werden statt im sandboxed `paneld` — und zuletzt der Upload im
+Panel: eine eigene Seite `/files` mit Menüpunkt, die mehrere Dateien je Vorgang
+annimmt, statt einem Formular, das man nur über die Site-URL fand (Was sich
+geändert hat, steht in [`CHANGELOG.md`](CHANGELOG.md)):
 
 | Welle | Inhalt | Stand |
 |-------|--------|-------|

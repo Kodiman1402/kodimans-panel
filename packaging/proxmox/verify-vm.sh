@@ -557,6 +557,19 @@ if [ "$check_web" -eq 1 ]; then
       bad "$base/audit.csv answered ${code:-000} (${target:-<no location>}), expected 303 to /login"
       ;;
   esac
+  # The panel's own upload page (`/files`, since 0.3.6) is a GET with the
+  # session guard in front. The path did not exist before, so a 404 here means
+  # the installed binary is older than its package version - exactly the state
+  # that started this check: 0.3.5 with a hand-copied binary answered 404 while
+  # `dpkg-query -W` already said 0.3.6.
+  read -r code target < <(curl "${curl_opts[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' \
+    "$base/files" 2>/dev/null || printf '000')
+  case "$code:$target" in
+    303:*'/login'*) ok "$base/files -> 303 $target" ;;
+    *)
+      bad "$base/files answered ${code:-000} (${target:-<no location>}), expected 303 to /login"
+      ;;
+  esac
 else
   note "checks through nginx skipped (--no-web)"
 fi

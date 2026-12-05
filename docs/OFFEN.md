@@ -1,7 +1,9 @@
 # Offene Punkte
 
-Stand **5.12.2026**, Version **0.3.5** (auf dem Testhost liegt Paketstand 0.3.5
-aus dem eigenen APT-Repository; der Import eines eigenen Zertifikats, die
+Stand **5.12.2026**, Version **0.3.6** (auf dem Testhost liegt Paketstand 0.3.6,
+in der VM selbst gebaut und per `dpkg -i` installiert; 0.3.5 kam aus dem eigenen
+APT-Repository, 0.3.6 wandert mit dem nächsten regulären Release dorthin. Der
+Import eines eigenen Zertifikats, die
 dns-01-Challenge für Wildcards und die Installation einer PHP-Erweiterung sind
 dort am 5.12.2026 abgenommen —
 [`ABNAHME-ZERTIFIKAT-IMPORT.md`](ABNAHME-ZERTIFIKAT-IMPORT.md) §7,
@@ -58,9 +60,8 @@ sich zurücknehmen (7) und die Oberfläche hat keine Skript-Angriffsfläche (8).
 | **ACME-Kontoadresse eines bestehenden Kontos ändern** | Code, Tests und Doku stehen (`AcmeIssuer::update_account` mit Directory-Vergleich vor dem `POST`, `Request::AcmeAccountUpdate`, Knopf „Konto aktualisieren“ auf `/settings`, Audit-Aktion `acme_account_update`) | Ein Lauf gegen Let's Encrypt **staging**: Adresse in `/settings` ändern, speichern, Knopf drücken, im Konto bei der CA steht die neue Adresse (`journalctl -u paneld` → `updated the ACME account contacts`), `/audit` zeigt `acme_account_update`. Danach `acme_directory` auf Produktion stellen und erneut drücken: die Seite muss ablehnen und beide URLs nennen (das Konto liegt noch bei staging). Ohne `<ssl>/acme-account.json` meldet sie „gibt es noch kein Konto“, nicht einen Fehler |
 
 Alle drei brauchen keinen neuen Entwurf, sondern einen VM-Lauf mit Protokoll
-im Betriebstagebuch (`docs/WORKLOG.md`), das zum Arbeitsstand gehört und
-nicht Teil dieses Repositories ist. Der **Import eines eigenen Zertifikats**
-ist am 5.12.2026 durchgelaufen und dort protokolliert
+in [`WORKLOG.md`](WORKLOG.md). Der **Import eines eigenen Zertifikats** ist am
+5.12.2026 durchgelaufen und dort protokolliert
 ([`ABNAHME-ZERTIFIKAT-IMPORT.md`](ABNAHME-ZERTIFIKAT-IMPORT.md) §7); an ihm
 fehlt nur noch ein **gekauftes** Paar, weil das Staging-Zertifikat im Browser
 warnt, und der Punkt „Site speichern, Prüfsummen bleiben gleich“ (Unit-Test).
@@ -157,11 +158,16 @@ Prozessliste, Papierkorb, Java/.NET-Runtimes.
 
 ## 6. Zustand der Installation (für den nächsten Lauf)
 
-* **Version 0.3.5** ist auf dem Testhost installiert (öffentlicher Commit
-  `a78f7ad`, Paket `kodimans-panel 0.3.5` aus dem signierten APT-Repository),
+* **Version 0.3.6** ist auf dem Testhost installiert (Commit `92cb9ef`, Paket
+  `kodimans-panel_0.3.6_amd64.deb` in der VM gebaut, 10.833.256 Bytes),
   `paneld` und `panel-web` aktiv, `/healthz` meldet
-  `{"paneld":"0.3.5","profile":"production","setup":true,"sites":2,"status":"ok"}`,
-  13 Migrationen angewandt (`0013_site_tls_imported.sql` als letzte).
+  `{"paneld":"0.3.6","profile":"production","setup":true,"sites":2,"status":"ok"}`,
+  13 Migrationen angewandt (`0013_site_tls_imported.sql` als letzte; 0.3.6 bringt
+  keine neue). `packaging/proxmox/verify-vm.sh` meldet **46 Checks, 0 Fehler** —
+  neu darin: `/files -> 303 /login`, also „Route ist im installierten Build und
+  die Sitzungsprüfung steht davor“. `dpkg --verify kodimans-panel` ist bis auf
+  die bewusst geänderte `/etc/kodimans/panel.toml` still; die handkopierte Binär
+  aus dem ersten Deploy-Versuch ist weg.
 * **Der `apt-mark hold` ist aufgehoben.** 0.3.5 kam über ein echtes
   `apt-get install` aus dem Repository; gehalten war nur die lokal gebaute
   0.3.4. Wer den Stand einfriert, setzt `apt-mark hold kodimans-panel` erneut.
@@ -221,7 +227,7 @@ Wer einen Punkt schließt:
 2. die Welle in [`ROADMAP.md`](ROADMAP.md) um den Punkt ergänzen,
 3. den Abschnitt „Offen“ in [`../README.md`](../README.md) kürzen, falls der
    Punkt dort stand,
-4. den VM-Nachweis im Betriebstagebuch (`docs/WORKLOG.md`) eintragen.
+4. den VM-Nachweis in [`WORKLOG.md`](WORKLOG.md) eintragen.
 
 Ein Punkt gilt erst als geschlossen, wenn er auf der Test-VM gelaufen ist und
 in `docs/WORKLOG.md` steht — dieselbe Regel wie in der Roadmap.

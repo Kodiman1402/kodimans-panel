@@ -4,7 +4,80 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionierung nach
 [SemVer](https://semver.org/lang/de/).
 
-## [Unreleased]
+## [0.3.6] - 5.12.2026
+
+### Hinzugefügt
+
+* **Eigene Upload-Seite mit Menü-Eintrag (`/files`).** Das Upload-Formular gab
+  es nur auf `/sites/<slug>/files` — man musste die Site also erst finden, bevor
+  es etwas zum Anklicken gab (Rückmeldung: „ich finde im Panel keine
+  Möglichkeit, Dateien hochzuladen“). Jetzt gibt es einen Menüpunkt **Dateien**
+  (Gruppe „Websites“, direkt unter „Sites“), eine Karte **Dateien** auf der
+  Statusseite und die Seite selbst: erst die Site wählen, dann die Dateien. Die
+  Wahl steht als `?site=<slug>` in der Adresse — kein JavaScript, kein
+  Sitzungsgedächtnis, die Seite ist als Lesezeichen tauglich; bei genau einer
+  Site entfällt der erste Schritt. Das Formular trägt dasselbe
+  `<input type="file" name="file" multiple>` wie der Dateimanager und postet auf
+  die bestehende Route `/sites/<slug>/files/upload`, also derselbe Jail,
+  dieselben Grenzen (20 Dateien, 256 MiB je Vorgang), dieselbe Audit-Zeile je
+  Datei und derselbe Redirect mit `?ok=<n>`. Ein Zielverzeichnis lässt sich
+  direkt eintippen (leer = Wurzel); es muss existieren, weil der Daemon keins
+  anlegt. Ein veraltetes Lesezeichen (`?site=<gelöscht>`) erklärt die Seite,
+  statt mit `404` zu enden, ein handgeschriebenes `?site=` bleibt der erste
+  Schritt. Wie der Dateimanager nur für `admin` und `operator`: Menüpunkt,
+  Karte und Seite hängen an derselben Prüfung, ein Viewer bekommt weder Link
+  noch Seite. Der Hinweistext unter beiden Formularen kommt jetzt aus einer
+  Funktion (`view::upload_hint`), damit die genannten Zahlen nicht von den
+  Konstanten ablaufen. Tests: `the_upload_page_asks_for_a_site_and_then_offers_the_picker`,
+  `the_upload_page_explains_an_empty_and_a_stale_selection`,
+  `the_menu_links_the_upload_page_for_writers_only`,
+  `the_dashboard_links_the_upload_page_for_writers_only` (View) sowie
+  `the_upload_page_is_reachable_from_the_menu_and_picks_a_site`,
+  `the_upload_page_skips_the_choice_when_there_is_one_site` und
+  `the_upload_page_is_closed_for_viewers_and_strangers` (echter Router).
+
+* **Dateimanager: mehrere Dateien in einem Vorgang hochladen.** Das Formular
+  unter `/sites/<slug>/files` trug genau ein `file`-Feld; ein zweites Feld
+  beantwortete der Server mit „Bitte nur eine Datei pro Upload übertragen“.
+  Jetzt trägt es `multiple` und bis zu 20 Dateien (`view::MAX_UPLOAD_FILES`,
+  im Hinweis genannt), und das Web liest sie der Reihe nach: jede Datei wird
+  gestaged, gestreamt und committet, bevor die nächste geöffnet wird — es lebt
+  also weiterhin nie mehr als eine Staging-Datei unter `<root>/uploads`, und
+  eine abgebrochene Verbindung hinterlässt keine halbe Datei. Scheitert eine
+  Datei (belegter Name, kein Dateiname, Ablehnung des Daemons, Limit), bleibt
+  das bereits Übernommene im Release, und der `422` sagt es („Eine Datei ist
+  bereits im Release (assets/logo.png); der Rest wurde nicht übertragen: …“)
+  statt den Vorgang als „nichts passiert“ zu zeigen. Nach Erfolg trägt der
+  Redirect `?ok=<n>`, und die Seite meldet „3 Dateien hochgeladen.“; die Zahl
+  stammt allein aus dem Redirect, nie aus dem Body. Jede Datei bekommt ihre
+  eigene Audit-Zeile `file_upload` mit Pfad und Größe. Das Gesamtvolumen je
+  Vorgang ist auf 256 MiB gedeckelt (`view::MAX_UPLOAD_BODY_BYTES`, das
+  Body-Limit der Route; vorher 64 MiB für genau eine Datei) — mehr Dateien
+  brauchen mehrere Vorgänge, und der Hinweis am Formular nennt beide Grenzen.
+
+* **`verify-vm.sh` prüft die neue Seite.** Die Prüfliste ruft feste UI-Pfade
+  ohne Anmeldung ab (`/sites/demo/logs`, `/certificates`, `/backups`,
+  `/audit.csv`) und erwartet `303` mit `Location: /login`; `/files` fehlte dort.
+  Der zusätzliche Check ist mehr als Symmetrie: er unterscheidet ein
+  installiertes Paket von einem, dessen Binär von Hand durch einen älteren oder
+  neueren Stand ersetzt wurde — genau der Zustand, der beim ersten Deploy des
+  Menüpunkts entstand (`dpkg-query -W` sagte 0.3.5, `/files` antwortete `404`).
+  45 → 46 Checks.
+
+### Behoben
+
+* **Der Dateimanager war im Panel nicht verlinkt.** Die Seite
+  `/sites/<slug>/files` gibt es seit 0.3.0, aber weder die Site-Liste noch das
+  Site-Formular nannten sie — wer die URL nicht kannte, fand weder Browser noch
+  Upload-Formular. Jetzt steht „Dateien“ in der Aktionsspalte jeder Site (hinter
+  derselben Rollenprüfung wie die Seite: `admin` und `operator`, ein Viewer
+  bekommt keinen Link, der nur zu einem `403` führt) und als erster Eintrag der
+  Werkzeugzeile unter dem Site-Formular. Tests:
+  `site_list_shows_sites_and_escapes_names` und
+  `site_list_handles_an_empty_state_and_a_dead_daemon` (beide in `view::tests`),
+  `the_edit_form_links_the_file_browser` sowie die Routenprüfung
+  `the_file_browser_is_linked_from_the_site_list_and_the_site_page`, die beide
+  echten Seiten abruft.
 
 ## [0.3.5] - 5.12.2026
 
@@ -2474,7 +2547,8 @@ Erster Stand, der als Paket auf Ubuntu 24.04 installierbar ist.
 <!-- Vergleichslinks: nur für Versionen, die im öffentlichen Repository einen
      Tag haben. 0.1.0/0.1.1 liegen als .deb im APT-Repository, aber ohne Tag;
      0.1.3 bis 0.1.7 und 0.1.10 bis 0.1.12 waren interne Stände. -->
-[Unreleased]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.4...HEAD
+[Unreleased]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.6...HEAD
+[0.3.6]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.2...v0.3.3
