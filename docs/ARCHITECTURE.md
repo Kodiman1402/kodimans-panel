@@ -1960,17 +1960,25 @@ Rotation überlebt — und der einzige Zähler, den das Panel selbst führt.
    fremder Paketname in `apt-get` landet. PECL-Pakete (`php-redis`) fehlen
    bewusst: sie folgen einem zweiten Namensschema.
 3. Installieren ist admin-only (`guard_admin`) und auditiert
-   (`php_module_install` mit Modul und Version). `apt-get install -y
-   --no-install-recommends php<version>-<modul>` läuft mit 300 s Timeout,
-   `DEBIAN_FRONTEND=noninteractive` und `NEEDRESTART_MODE=a`; danach
-   `systemctl reload php<version>-fpm`. Der Reload ist Teil der Antwort
-   (`reloaded`): ohne ihn laden die laufenden Worker das Modul nicht, und die
-   Seite sagt das, statt Erfolg zu behaupten.
+   (`php_module_install` mit Modul und Version). Der Lauf geht durch
+   `systemd-run` — transiente Unit `panel-php-ext-<paket>`, `--collect --pipe
+   --wait`, 300 s —, weil `paneld` sandboxed läuft (`ProtectSystem=strict`,
+   `NoNewPrivileges`): `dpkg` kann dort weder `/var/lib/dpkg` schreiben noch auf
+   `_apt` wechseln. `--pipe` gibt apts Ausgabe **und** dessen Exit-Code zurück,
+   `--wait` hält die Antwort synchron, `--setenv DEBIAN_FRONTEND=noninteractive
+   NEEDRESTART_MODE=a` verhindert Rückfragen, `-o DPkg::Lock::Timeout=120` wartet
+   auf einen fremden Paketvorgang. Danach `systemctl reload php<version>-fpm`.
+   Der Reload ist Teil der Antwort (`reloaded`): ohne ihn laden die laufenden
+   Worker das Modul nicht, und die Seite sagt das, statt Erfolg zu behaupten.
 4. Ein bereits installiertes Modul geht nicht erneut an apt. Ein laufender
    Paketvorgang („Could not get lock“) wird als solcher erklärt, nicht als
-   kaputter Host. Beide Aufrufe laufen über [`exec`](#prozesse-mit-timeout),
-   also mit Pipe-Drain und Gruppen-Kill: `apt-get` startet `dpkg` und `http`, und
-   ein Helfer, der einen Timeout überlebt, hielte die Pipe offen.
+   kaputter Host; eine stehengebliebene Unit `panel-php-ext-…` nennt den
+   `systemctl`-Aufruf, der sie auflöst, und ein `Read-only file system` heißt
+   „der Lauf kam nicht aus der Sandbox heraus“. Hosts ohne laufenden Manager
+   (Container, Entwicklungsrechner — dort ist der Daemon nicht eingesperrt)
+   fallen auf `apt-get` im Prozess zurück, über [`exec`](#prozesse-mit-timeout),
+   also mit Pipe-Drain und Gruppen-Kill: apt startet `dpkg` und `http`, und ein
+   Helfer, der einen Timeout überlebt, hielte die Pipe offen.
 
 ### Netz-Diagnose (`NetDiagnose`)
 

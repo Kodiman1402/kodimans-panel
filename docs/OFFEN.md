@@ -1,7 +1,8 @@
 # Offene Punkte
 
-Stand **5.12.2026**, Version **0.3.4** (auf dem Testhost liegt Paketstand 0.3.4;
-der Import eines eigenen Zertifikats und die dns-01-Challenge für Wildcards sind
+Stand **5.12.2026**, Version **0.3.5** (auf dem Testhost liegt Paketstand 0.3.5
+aus dem eigenen APT-Repository; der Import eines eigenen Zertifikats, die
+dns-01-Challenge für Wildcards und die Installation einer PHP-Erweiterung sind
 dort am 5.12.2026 abgenommen —
 [`ABNAHME-ZERTIFIKAT-IMPORT.md`](ABNAHME-ZERTIFIKAT-IMPORT.md) §7,
 [`ABNAHME-DNS01.md`](ABNAHME-DNS01.md) §9). Diese Datei ist die Abhakliste:
@@ -60,7 +61,6 @@ Alle drei brauchen keinen neuen Entwurf, sondern einen VM-Lauf mit Protokoll
 im Betriebstagebuch (`docs/WORKLOG.md`), das zum Arbeitsstand gehört und
 nicht Teil dieses Repositories ist. Der **Import eines eigenen Zertifikats**
 ist am 5.12.2026 durchgelaufen und dort protokolliert
-5.12.2026 durchgelaufen und dort protokolliert
 ([`ABNAHME-ZERTIFIKAT-IMPORT.md`](ABNAHME-ZERTIFIKAT-IMPORT.md) §7); an ihm
 fehlt nur noch ein **gekauftes** Paar, weil das Staging-Zertifikat im Browser
 warnt, und der Punkt „Site speichern, Prüfsummen bleiben gleich“ (Unit-Test).
@@ -157,25 +157,45 @@ Prozessliste, Papierkorb, Java/.NET-Runtimes.
 
 ## 6. Zustand der Installation (für den nächsten Lauf)
 
-* **Version 0.3.4** ist auf dem Testhost installiert (Commit `fdf97c6`), Paket
-  `kodimans-panel 0.3.4`, `paneld` und `panel-web` aktiv, Migration
-  `0012_pg_databases.sql` angewandt (Tabelle `pg_databases`, 0 Zeilen).
-* **Migration `0013_site_tls_imported.sql` ist die nächste beim Update.** Sie
-  baut `sites` neu, weil SQLite eine CHECK-Bedingung nicht ändern kann (neu:
-  `tls = 'imported'`). Sie ist die **einzige** Migration mit `DROP TABLE` und
-  läuft deshalb mit `-- no-transaction`, `PRAGMA foreign_keys = OFF` und
-  explizitem `BEGIN`/`COMMIT` — sonst risse `ON DELETE CASCADE` Domains,
-  Deploys und Datenbankzuordnungen mit. Vor dem Update `panel.db` kopieren
-  (`cp /var/lib/kodimans-panel-web/panel.db ~/panel-$(date +%F).db`); der Test
+* **Version 0.3.5** ist auf dem Testhost installiert (öffentlicher Commit
+  `a78f7ad`, Paket `kodimans-panel 0.3.5` aus dem signierten APT-Repository),
+  `paneld` und `panel-web` aktiv, `/healthz` meldet
+  `{"paneld":"0.3.5","profile":"production","setup":true,"sites":2,"status":"ok"}`,
+  13 Migrationen angewandt (`0013_site_tls_imported.sql` als letzte).
+* **Der `apt-mark hold` ist aufgehoben.** 0.3.5 kam über ein echtes
+  `apt-get install` aus dem Repository; gehalten war nur die lokal gebaute
+  0.3.4. Wer den Stand einfriert, setzt `apt-mark hold kodimans-panel` erneut.
+* **Die Inhaltsprüfung `grep -ac 'name="acme_email"'` ist entfallen.** Sie
+  unterschied die lokal gebaute 0.3.4 vom Repo-Paket gleicher Nummer. Ab 0.3.5
+  trägt das Paket die echte Version, `dpkg-query -W kodimans-panel` genügt.
+* **Migration `0013_site_tls_imported.sql`** ist angewandt (2 Sites, 3 Domains
+  unverändert). Sie baut `sites` neu, weil SQLite eine CHECK-Bedingung nicht
+  ändern kann (neu: `tls = 'imported'`). Sie ist die **einzige** Migration mit
+  `DROP TABLE` und läuft deshalb mit `-- no-transaction`,
+  `PRAGMA foreign_keys = OFF` und explizitem `BEGIN`/`COMMIT` — sonst risse
+  `ON DELETE CASCADE` Domains, Deploys und Datenbankzuordnungen mit. Vor jedem
+  Update `panel.db` kopieren (`cp /var/lib/kodimans-panel-web/panel.db
+  ~/panel-$(date +%F).db`); der Test
   `migration_0013_keeps_domains_deploys_and_databases` spielt den Weg 0012 →
   0013 mit gefüllten Kindtabellen durch.
-* **Die Versionsnummer unterscheidet alt und neu nicht** (beide `0.3.4`). Ob
-  der neue Stand läuft, zeigt nur der Inhalt:
-  `grep -ac 'name="acme_email"' /usr/bin/panel-web` → `1`.
-* **Kein `.git` auf dem Host.** Updates laufen als Archiv-Upload plus
-  `./packaging/build-deb.sh`; ein GitHub-Deploy-Key wäre der sauberere Weg.
-  `build-deb.sh` selbst braucht kein Git.
-* **Rollback** liegt als `~/panel-rollback-10cc681.tar.gz` auf dem Host:
+* **PHP-Erweiterungen laufen (5.12.2026 geprüft).** `php8.3-gd` über `/php`
+  installiert: Audit-Zeile 143 (`DeepSeek`, `php_module_install`, `gd`, `8.3`),
+  im Log `reloaded=true`, `php -m` zeigt `gd`, `php8.3-fpm` blieb aktiv
+  (`NRestarts=0`), keine `panel-php-ext-*`-Unit zurückgeblieben. Der Weg:
+  `paneld` startet `apt-get` über `systemd-run --collect --pipe --wait`, weil
+  die eigene Sandbox (`ProtectSystem=strict`, `NoNewPrivileges`) jedes Schreiben
+  nach `/usr` verbietet; ohne `systemd-run` (oder bei Bus-Fehler) läuft der
+  Vorgang im Prozess.
+* **Testkonto `DeepSeek` (admin)** trägt seit dem 5.12.2026 ein neues Passwort
+  für den Live-Test; es steht in `/root/panel-test-notes.txt` (0600) auf dem
+  Host, **nicht** in diesem Repository. Ändern mit
+  `printf '%s\n' 'NEUES' | panelctl account password DeepSeek --stdin`.
+* **Kein `.git` auf dem Host.** Updates laufen aus dem APT-Repository;
+  `./packaging/build-deb.sh` braucht kein Git, ein GitHub-Deploy-Key wäre der
+  saubere Weg für eigene Builds.
+* **Rollback** ist jetzt ein Paketwechsel:
+  `apt-get install --allow-downgrades kodimans-panel=0.3.4` — der Pool behält
+  jede Version. Zusätzlich liegt `/home/kodiman/panel-rollback-10cc681.tar.gz`:
   entpacken, `./packaging/build-deb.sh`, dann
   `dpkg --force-confold -i dist/kodimans-panel_0.3.4_amd64.deb`.
 * **Installations-Fallstricke** (gekostet: ein abgebrochener `dpkg`-Lauf):

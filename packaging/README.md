@@ -300,7 +300,7 @@ braucht `gpg`, `build-repo-test.sh` nicht.
 ```bash
 ./packaging/apt/verify-published.sh \
   --url https://kodiman1402.github.io/kodimans-panel-apt \
-  --version 0.3.4 --deb dist/kodimans-panel_0.3.4_amd64.deb
+  --version 0.3.5 --deb dist/kodimans-panel_0.3.5_amd64.deb
 ```
 
 Es geht dieselbe Kette, die apt geht, nur ohne apt: `InRelease` gegen den
