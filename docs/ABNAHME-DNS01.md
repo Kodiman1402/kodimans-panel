@@ -322,6 +322,16 @@ Zwei Befunde, die nicht das Zertifikat betreffen, aber beim Betrieb auffallen:
   Zertifikat. Achtung beim Verallgemeinern: `8443` ist **nicht** die VM, dort
   antwortet ein Apache mit der KODIMAN-Startseite und einem
   Cloudflare-Origin-Zertifikat (bis 2040).
+* **443 nach außen bleibt bei der NAS.** Dort hängen 24
+  Reverse-Proxy-Einträge des DSM (Anmeldeportal → Erweitert), 21 davon
+  `*.himself.synology.me` auf Container im LAN — eine Umstellung der
+  Portfreigabe hätte sie von außen gekappt, und für diese Namen kann die VM
+  kein Zertifikat bekommen. Der Apex bekommt stattdessen einen DSM-Eintrag
+  `kodiman-bremen.online → https://192.168.178.120:443`; die NAS holt sich das
+  Zertifikat per http-01 selbst. Damit Audit-Log und Client-Sperre in
+  `panel-web` echt bleiben, vertraut der UI-Vhost `X-Forwarded-For` von
+  `192.168.178.5` (`set_real_ip_from`, `real_ip_recursive`). Details im
+  Betriebstagebuch (`docs/WORKLOG.md`, Stand 5.12.2026).
 * **`panelctl site apply` legt keine Zeile in `sites` an.** `save_site` lebt nur
   in `crates/panel-web/src/db.rs`; der Daemon rendert Vhost und Docroot. `shop`
   stand in `sites-enabled`, fehlte im Panel und wurde nach dem Durchlauf von Hand
@@ -330,8 +340,11 @@ Zwei Befunde, die nicht das Zertifikat betreffen, aber beim Betrieb auffallen:
   gehört. Ein Deploy aus der Oberfläche ruft kein `SiteApply` — der Vhost bleibt
   also, wie er abgenommen wurde. Gilt für jeden CLI-Deploy.
 
-Offen bleiben nur die Punkte mit Browser (`/sites/shop/certificate`, `/audit`)
-und der Inhalt der Site: `shop` liefert weiter den Platzhalter
-(`PLACEHOLDER_HTML` aus `crates/panel-system/src/release.rs:16`), weil auf der VM
-kein Quelltext liegt. `acme_directory` steht seit dem 5.12.2026 wieder auf
-Produktion (`/etc/kodimans/panel.toml`).
+Offen bleiben nur die Punkte mit Browser (`/sites/shop/certificate`, `/audit`),
+der Inhalt der Site und der Handgriff in DSM. `shop` liefert weiter den
+Platzhalter (`PLACEHOLDER_HTML` aus `crates/panel-system/src/release.rs:16`),
+weil auf der VM kein Quelltext liegt. `acme_directory` steht seit dem 5.12.2026
+wieder auf Produktion (`/etc/kodimans/panel.toml`). In DSM fehlen zwei Klicks:
+Reverse-Proxy-Eintrag `https://kodiman-bremen.online:443 →
+https://192.168.178.120:443` und ein Zertifikat für den Apex; beides liegt auf
+der NAS-Seite und ist von der VM aus nicht zu erledigen.
