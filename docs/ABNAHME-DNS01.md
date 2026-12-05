@@ -85,8 +85,12 @@ Erwartet:
 * **Nichts bestätigt:** kein `fullchain.pem` geschrieben, kein Zugriff auf
   `/.well-known/acme-challenge/` im nginx-Log, und der Auftrag steht bei der CA
   noch auf `pending`.
-* Ein zweiter Start **ersetzt** den Auftrag: neue Werte, dieselbe Datei — ein
-  alter Auftrag bleibt nicht liegen.
+* Ein zweiter Start **überschreibt** `acme-pending.json`. Die Werte müssen dabei
+  nicht neu sein: gegen Let's Encrypt staging kam am 4./5.12.2026 die noch offene
+  Order zurück (gleiche `order`-URL, gleiche Werte), weil der Code zwar immer
+  `new_order` ruft, die CA aber eine frische, gleichlautende Anfrage bedient.
+  Ein neuer Lauf ist also kein Erneuerungs-Trick — solange der Auftrag offen ist,
+  bleibt er samt Werten derselbe.
 
 ## 3. Records eintragen und die Verteilung prüfen
 
@@ -216,7 +220,11 @@ Erwartet:
 * Im Panel liegt eine Warnung zum Zertifikat von `shop`: „… wurde über DNS
   bestätigt und läuft bald ab. Bitte im Panel unter ‚Zertifikat‘ neu ausstellen
   (TXT-Records setzen).“ Sie erscheint **einmal** je Bedingung, nicht bei jedem
-  Lauf (Thema `acme-manual:shop`).
+  Lauf (Thema `acme-manual:shop`). Abgelegt wird sie von `alerts::record_event`
+  in `state.events` — im **Speicher** des Daemons, nicht in der Web-Datenbank.
+  Wer in `panel.db` nach ihr sucht, findet nichts; sichtbar wird sie auf der
+  Alarmseite und im Versand. Ein Neustart des Daemons setzt die Bedingung
+  zurück, der nächste Lauf warnt also erneut.
 * Der Abschluss des Laufs zählt `0` erneuerte Zertifikate — die Site wurde
   übersprungen, nicht stillschweigend erneuert.
 * Gegenprobe mit einer **http-01**-Site im selben Zustand (kurze Restlaufzeit,
@@ -233,16 +241,22 @@ sudo systemctl restart paneld
 ```
 
 Nach dem Zurückspielen ist die Warnung erledigt; die Site liefert wieder das
-echte Paar.
+echte Paar. Zwei Beobachtungen aus dem Durchlauf: nginx liest Zertifikate beim
+Austausch der Dateien **nicht** neu — bis `systemctl reload nginx` liefert es
+weiter das alte Paar, geprüft wird also nur, was die Schleife auf der Platte
+sieht; und das kurzlebige Paar braucht `0644`/`0600 root:root` wie das echte,
+sonst scheitert der Lauf am Lesen statt an der Challenge-Art.
 
 ## 7. Rückweg
 
 1. **TXT-Records aus der Zone entfernen.** Sie gelten nur für diesen Auftrag;
    ein liegengebliebener Record ist kein Sicherheitsproblem, aber Ballast.
-2. **Offenen Auftrag verwerfen**, wenn niemand ihn mehr abschließen will: ein
-   neuer `dns-start` ersetzt ihn, ein Zertifikatsimport verwirft ihn
-   (`certificates::import` ruft `discard_dns_order`), oder die Datei von Hand
-   löschen — `acme-pending.json` beschreibt nur den offenen Auftrag, bei der CA
+2. **Offenen Auftrag verwerfen**, wenn niemand ihn mehr abschließen will. Ein
+   eigenes Kommando dafür gibt es **nicht**: `panelctl site` kennt nur
+   `dns-start` und `dns-finish`. Der Weg ist ein neuer `dns-start` (er ersetzt
+   ihn), ein Zertifikatsimport (`certificates::import` ruft
+   `discard_dns_order`), oder die Datei von Hand löschen —
+   `acme-pending.json` beschreibt nur den offenen Auftrag, bei der CA
    verfällt er von selbst:
    `sudo rm /etc/paneld/ssl/shop/acme-pending.json`.
 3. **Paar aus der Sicherung zurückholen**, falls der dns-01-Lauf durch einen
@@ -277,3 +291,34 @@ echte Paar.
   ersetzen sich gegenseitig (der letzte gewinnt); ein Schloss je Site gibt es
   nicht. Für einen Einzelplatzbetrieb ist das hinnehmbar, für mehrere Operatoren
   wäre es ein eigener Punkt.
+
+## 9. Ergebnis des Durchlaufs am 5.12.2026
+
+Zone `kodiman-bremen.online` bei IONOS (`dig NS` → `ui-dns.de/org/com/biz`,
+SOA `hostmaster.1und1.com`), Site `shop`, Testnamen
+`*.dnstest.kodiman-bremen.online` + `dnstest.kodiman-bremen.online`, Staging.
+
+| Punkt | Ergebnis |
+|---|---|
+| 2 Auftrag | `dns-01 order open`, ein Name, zwei Werte, `acme-pending.json`, kein PEM |
+| 3 Verteilung | beide Werte bei Systemresolver, 1.1.1.1, 8.8.8.8, 9.9.9.9 |
+| 4 Ausstellung | `Valid`, SAN = Wildcard + Parent, `"challenge": "dns-01"`, Kette 4, SPKI identisch |
+| 4 Vhost | `server_name *.dnstest… dnstest…`, `nginx -t` ok, Fingerabdruck live = Datei, `200` für Subdomain und Apex |
+| 5 Fehlversuch | `order ended in status Invalid`, PEMs/SANs unverändert, Auftrag bleibt |
+| 6 Erneuerung | `WARN … needs a manual renewal slug=shop`, kein Auftrag, `0` erneuert |
+| 7 Rückweg | kein `dns-abort`; Verwerfen per `dns-start`/Import/`rm` |
+
+Zwei Befunde, die nicht das Zertifikat betreffen, aber beim Betrieb auffallen:
+
+* **Die VM ist von außen nicht erreichbar.** Port 80 und 443 beantwortet eine
+  Synology (`Server: noindex`, `CN=himself.synology.me`), der Router leitet
+  beide dorthin. http-01 wäre auf dieser Maschine also von außen unmöglich;
+  dns-01 ist ohne Portfreigabe der einzige Weg. Für die Abnahme zählt der
+  Nachweis über `127.0.0.1` — er ist erbracht.
+* **`panelctl site apply` legt keine Zeile in `sites` an.** `save_site` lebt nur
+  in `crates/panel-web/src/db.rs`; der Daemon rendert Vhost und Docroot. `shop`
+  steht in `sites-enabled` und fehlt im Panel. Wer die Site in der Oberfläche
+  braucht, legt sie dort an; das gilt für jeden CLI-Deploy.
+
+Offen bleiben nur die Punkte mit Browser (`/sites/shop/certificate`, `/audit`)
+und das Zurückstellen von `acme_directory` auf Produktion.
