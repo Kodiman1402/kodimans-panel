@@ -726,6 +726,15 @@ mitwandern. Das Paket bringt dafür `kodimans-ddns` mit — es liest die aktuell
 nach. Der Timer ist bewusst **nicht** aktiviert: ob der Anschluss überhaupt von
 außen erreichbar sein soll, entscheidet der Betreiber.
 
+Dass eine NAS-Oberfläche wie DSM in ihrer Anbieterliste kein „IONOS“ führt, ist
+kein Hindernis: der Dialog *Anbieter anpassen* setzt nur Variablen in eine
+**Query-URL** (`__HOSTNAME__`, `__MYIP__`, `__USERNAME__`, `__PASSWORD__`), die
+IONOS-DNS-API verlangt dagegen einen `X-API-Key`-Kopf und einen JSON-Body — das
+kann er nicht. Genau dafür gibt es `kodimans-ddns`. Und ein Reverse Proxy auf
+einem NAS braucht für das Panel **keine** eigene DDNS-Zeile: er ordnet nach
+`Host`-Kopfzeile zu, nicht nach DNS (4.5). Zwei Updater stören sich nur, wenn sie
+denselben Record meinen; verschiedene Namen dürfen verschiedene Schreiber haben.
+
 ```bash
 # Einstellungen (der API-Key liegt in /etc/kodimans-panel/acme/ionos.env, siehe 4.1):
 sudo install -m 0600 /dev/null /etc/kodimans-panel/ddns.env

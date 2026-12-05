@@ -347,7 +347,9 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
   Proxy-Adresse sehen — mit Prüfkommando (`tail -1 access.log`, erste Spalte)
   und der Warnung vor `0.0.0.0/0`. Die Vorlagen im Paket bleiben unverändert;
   4.2 und das Fehlerbild „Zertifikat eines anderen Geräts“ in 4.3 verweisen
-  dorthin.
+  dorthin. Ergänzend sagt 4.2, warum die IONOS-Zone nicht im DDNS-Dialog eines
+  NAS landet (Query-URL mit Variablen gegen `X-API-Key`-Kopf der IONOS-API) und
+  dass ein Reverse Proxy keine eigene DDNS-Zeile braucht.
 
 ## [0.3.4] - 3.12.2026
 
