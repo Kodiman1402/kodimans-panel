@@ -21,7 +21,7 @@ Debian-Paket mit zwei gehärteten systemd-Units und getrennten Benutzern.
 
 Die Kurzfassung — **jede Route, jedes Limit und jeder Sonderfall steht in
 [`docs/FUNKTIONEN.md`](docs/FUNKTIONEN.md)**, der ausführlichen Liste mit
-Befehl und Grenzwert je Punkt. Stand 0.3.9:
+Befehl und Grenzwert je Punkt. Stand 0.4.0 (veröffentlicht: 0.3.9):
 
 * **Fundament:** `paneld` (privilegiert, nur Unix-Socket `0600` + Token, kein
   Netzwerk-Listener, typisierte Allowlist-Operationen, ausgehend nur HTTPS zur
