@@ -676,7 +676,7 @@ Datenbank in der Version öffnet, gegen die `panel-web` gebaut ist. Sie beweist,
 dass die Bytes da, vollständig und seit dem Deploy unverändert sind — und genau
 das ist die Frage, die ein Backup beantworten muss.
 
-**Abnahme (6.12.2026).** Der VM-Lauf steht in [`WORKLOG.md`](WORKLOG.md) — und
+**Abnahme (6.12.2026).** Der VM-Lauf steht in `WORKLOG.md` — und
 er hat den Entwurf korrigiert: die Probe wies **jedes** echte `tar`-Archiv ab,
 weil `clean_name` jeden Verzeichniseintrag verbot (`./`, `paneld/`, …; `tar -C …`
 `.`, Punkt am Zeilenanfang, schreibt sie). `clean_name` bekommt jetzt den

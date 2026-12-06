@@ -6,7 +6,7 @@ auf der Prozessliste und den Purge-Fix, der eine laufende Website mit
 Panel-Zertifikat nicht mehr bricht (Abschnitt 1, Punkte 22–24; Abnahme mit
 [`../packaging/proxmox/acceptance-wave26.sh`](../packaging/proxmox/acceptance-wave26.sh)
 41 Prüfungen ohne Fehlschlag, Lifecycle `0.4.0 → 0.4.0+lifecycle.1` grün,
-[`WORKLOG.md`](WORKLOG.md)). Geholt wurde es aus dem eigenen, signierten
+`WORKLOG.md`). Geholt wurde es aus dem eigenen, signierten
 APT-Repository (`apt-get install --allow-downgrades --reinstall …=0.4.0`,
 SHA-256 `4d5abfed…` — derselbe wie im Release-Asset); die Einzelheiten stehen in
 Abschnitt 6. Davor **0.3.9**: die Restore-Probe hält echte `tar`-Backups nicht
@@ -113,7 +113,7 @@ in drei Läufen, zweiter Klick 303 statt 422) |
 
 
 Alle brauchen keinen neuen Entwurf, sondern einen VM-Lauf mit Protokoll
-in [`WORKLOG.md`](WORKLOG.md). Der **Import eines eigenen Zertifikats** ist am
+in `WORKLOG.md`. Der **Import eines eigenen Zertifikats** ist am
 5.12.2026 durchgelaufen und dort protokolliert
 ([`ABNAHME-ZERTIFIKAT-IMPORT.md`](ABNAHME-ZERTIFIKAT-IMPORT.md) §7); an ihm
 fehlt nur noch ein **gekauftes** Paar, weil das Staging-Zertifikat im Browser
@@ -250,7 +250,7 @@ Prozessliste, Papierkorb, Java/.NET-Runtimes.
 
 Nach den Abnahmen steht die **Restore-Probe** vorn — sie ist gebaut und
 abgenommen (5.12.2026, Welle 18; Abnahme am 6.12.2026, siehe
-[`ROADMAP.md`](ROADMAP.md) „Welle 18“ und [`WORKLOG.md`](WORKLOG.md)):
+[`ROADMAP.md`](ROADMAP.md) „Welle 18“ und `WORKLOG.md`):
 `backupprobe` liest die vier Teile ohne zu entpacken, prüft SQLite-Kopf und die
 Manifeste des aktiven Releases, schreibt `<root>/backup-probe.json` und meldet
 `backup-probe`, wenn ein Lauf scheitert oder acht Tage alt ist. Der ursprüngliche
@@ -510,7 +510,7 @@ Wer einen Punkt schließt:
 2. die Welle in [`ROADMAP.md`](ROADMAP.md) um den Punkt ergänzen,
 3. den Abschnitt „Offen“ in [`../README.md`](../README.md) kürzen, falls der
    Punkt dort stand,
-4. den VM-Nachweis in [`WORKLOG.md`](WORKLOG.md) eintragen.
+4. den VM-Nachweis in `WORKLOG.md` eintragen.
 
 Ein Punkt gilt erst als geschlossen, wenn er auf der Test-VM gelaufen ist und
 in `docs/WORKLOG.md` steht — dieselbe Regel wie in der Roadmap.
