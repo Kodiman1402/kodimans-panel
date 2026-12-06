@@ -1,13 +1,18 @@
 # Release-Checkliste
 
-> **0.4.0 ist gebaut, aber nicht veröffentlicht** (6.12.2026): Papierkorb für
-> Dateien (14 Tage, Wiederherstellen), `rlimit`/OOM-Spalten auf `/system` und
-> ein `apt purge`, der `/etc/paneld/ssl` stehen lässt, solange ein Vhost es
-> nennt (Welle 26, [`CHANGELOG.md`](../CHANGELOG.md)). Der nächste Schnitt baut
-> das `.deb` und fährt den Lifecycle mit dem neuen Zertifikatsteil; die
-> Checkliste unten beschreibt den Weg.
+> **0.4.0 ist veröffentlicht** (6.12.2026): Papierkorb für Dateien (14 Tage,
+> Wiederherstellen), `rlimit`/OOM-Spalten auf `/system` und ein `apt purge`, der
+> `/etc/paneld/ssl` stehen lässt, solange ein Vhost es nennt (Welle 26,
+> [`CHANGELOG.md`](../CHANGELOG.md)). Tag-Lauf `47614653363` mit 10 von 10
+> grünen Jobs, `.deb` 11.641.586 Bytes (`4d5abfed…`), `gh-pages` `e322434`
+> (23 Versionen), Release seit 05:55:48 UTC. Auf der Test-VM `verify-vm.sh`
+> 46 Checks, `verify-waves.sh` „all 11 measurement(s) passed“ und das neue
+> [`../packaging/proxmox/acceptance-wave26.sh`](../packaging/proxmox/acceptance-wave26.sh)
+> 41 Prüfungen ohne Fehlschlag; der Lifecycle `0.4.0 → 0.4.0+lifecycle.1` lief
+> mit dem Zertifikatsteil durch. Die Einzelheiten stehen im Arbeitsprotokoll
+> (`docs/WORKLOG.md`, nicht Teil des Exports).
 >
-> **0.3.9 ist veröffentlicht** (6.12.2026): die Restore-Probe hielt jedes echte
+> **0.3.9 ist der Stand davor** (6.12.2026): die Restore-Probe hielt jedes echte
 > `tar`-Backup für einen Angriff (`clean_name` verbot jeden Verzeichniseintrag,
 > also jedes von `panel-backup` erzeugte Archiv), jeder Start der Probe steht
 > jetzt im Journal, und
@@ -16,39 +21,42 @@
 > Knopf, `/audit`) sind am 6.12.2026 auf der VM gefahren. Die Abschnitte unten
 > beschreiben den Weg dorthin und 0.3.8 als den Stand davor.
 
-Stand: **0.4.0 gebaut, 0.3.9 veröffentlicht** (6.12.2026: Welle 26 im
-Arbeitsbaum — Papierkorb, Prozess-Limits, Purge-Fix; davor 0.3.9 als Paket mit
-dem Fix an der Restore-Probe, der Startzeile im Journal und dem Abnahmeskript
-der Welle 18). Das
-APT-Repository führt 22 Versionen, zuletzt `0.3.9`, ausgeliefert als
-`gh-pages`-Commit `0ce14ef` des Repository-Repos (`InRelease` vom 6.12.2026
-04:05:16 UTC, `.deb` mit 11.586.230 Bytes, `71581a12…`);
-`packaging/apt/selftest.sh`
-auf der VM endet mit `OK: signed APT repository verified`, und
-`verify-published.sh --version 0.3.9 --deb …` meldet gegen die echte URL
+Stand: **0.4.0 veröffentlicht** (6.12.2026: Welle 26 als Paket — Papierkorb,
+Prozess-Limits, Purge-Fix; davor 0.3.9 mit dem Fix an der Restore-Probe, der
+Startzeile im Journal und dem Abnahmeskript der Welle 18). Das
+APT-Repository führt 23 Versionen, zuletzt `0.4.0`, ausgeliefert als
+`gh-pages`-Commit `e322434` des Repository-Repos (`InRelease` vom 6.12.2026
+05:53:20 UTC, `.deb` mit 11.641.586 Bytes, `4d5abfed…`);
+`verify-published.sh --version 0.4.0 --deb …` meldet gegen die echte URL
 `OK: published APT repository verified` — Signatur, Fingerprint der Startseite,
 `Packages(.gz)` gegen `InRelease`, Indexeintrag, Pool-Größe und SHA256 sowie
 Byte-Gleichheit mit dem `.deb`. Die Test-VM hat es danach per
-`apt-get install --reinstall` aus dem Repository geholt (`apt-cache policy`:
-Kandidat `0.3.9`, `dpkg-query`: `0.3.9`); das Paket in ihrem apt-Cache trägt
-denselben SHA-256 wie das Release-Artefakt, `verify-vm.sh` meldet **47 Checks,
-0 Fehler** und `verify-waves.sh` „all 9 measurement(s) passed“. Vorher auf
-derselben VM der Lifecycle `0.3.8 → 0.3.9` mit `apt-get install` des
-CI-Pakets: Conffile-Hash, beide Vhosts, `current`, Zahl der Releases und
-`/healthz` unverändert, beide Units aktiv — die Purge-Hälfte bleibt dem CI-Job
-`upgrade + purge`, weil ein Purge die auf der VM abgenommenen Sites und Konten
-löschen würde. Release „Kodimans Server Panel 0.3.9“ ist seit 04:07:06 UTC
+`apt-get install --allow-downgrades --reinstall …=0.4.0` aus dem Repository
+geholt (`apt-cache policy`: Kandidat `0.4.0`, `dpkg-query`: `0.4.0`; der
+Lifecycle-Test hatte `0.4.0+lifecycle.1` hinterlassen, deshalb der Downgrade);
+das Paket in ihrem apt-Cache trägt denselben SHA-256 wie das Release-Artefakt,
+`verify-vm.sh` meldet **46 Checks, 0 Fehler** und `verify-waves.sh` „all 11
+measurement(s) passed“. Vorher auf derselben VM der Lifecycle
+`0.4.0 → 0.4.0+lifecycle.1` mit dem Zertifikatsteil („`/etc/paneld/ssl`
+survived the purge and nginx -t still loads it“); die Purge-Hälfte läuft
+weiterhin nur dort, weil ein Purge die auf der VM abgenommenen Sites und Konten
+löschen würde. Release „Kodimans Server Panel 0.4.0“ ist seit 05:55:48 UTC
 öffentlich (`draft=false`, `make_latest`, kein Prerelease) mit vier Assets —
-Tarball 1.702.474 Bytes (`a0bf5494…`), dessen `.sha256`, `.deb` (`71581a12…`)
+Tarball 1.726.167 Bytes (`09dd86f8…`), dessen `.sha256`, `.deb` (`4d5abfed…`)
 und `SHA256SUMS` (97 Bytes). Das `.deb` ist das CI-Artefakt des Tags (Lauf
-`47605715632`, Job `deb package + smoke test`); der Lauf ist mit **10 von 10
+`47614653363`, Job `deb package + smoke test`); der Lauf ist mit **10 von 10
 Jobs grün** (`rustfmt`, `clippy`, `msrv`, `secret scan (gitleaks)`,
 `cargo audit`, `test`, `deb package + smoke test`, `upgrade + purge`,
-`signed apt repository`, `source tarball`). Der erste Tag-Lauf (`47604874625`)
-war rot: shellcheck 0.9 im CI hält den `cleanup`-Rumpf des neuen
-Abnahmeskripts für unerreichbar (SC2317), lokal meldet 0.11 nur die ungenutzte
-Funktion (SC2329) — beide Codes stehen jetzt in derselben `disable`-Zeile, der
-Tag wurde nach dem Fix neu gesetzt (öffentlicher Stand `0b92e70`). Vorher
+`signed apt repository`, `source tarball`). Vorher **0.3.9** (6.12.2026):
+`gh-pages` `0ce14ef` mit 22 Versionen (`InRelease` 04:05:16 UTC, `.deb`
+11.586.230 Bytes, `71581a12…`); dessen erster Tag-Lauf (`47604874625`) war rot,
+weil shellcheck 0.9 im CI den `cleanup`-Rumpf des neuen Abnahmeskripts für
+unerreichbar hält (SC2317), während 0.11 lokal nur die ungenutzte Funktion
+meldet (SC2329) — beide Codes stehen seither in derselben `disable`-Zeile, der
+Tag wurde nach dem Fix neu gesetzt (öffentlicher Stand `0b92e70`). Die VM
+meldete dazu `verify-vm.sh` 47 Checks und `verify-waves.sh` „all 9
+measurement(s) passed“, das Release stand seit 04:07:06 UTC mit Tarball
+1.702.474 Bytes (`a0bf5494…`). Vorher
 **0.3.8** (5.12.2026: Wellen 24 und 25 als Paket —
 „Datenbank anlegen“ fragt die Engine der **Site** statt der Seite, PostgreSQL
 legt Rolle und Datenbank so an, dass ein zweiter Klick repariert statt mit 422

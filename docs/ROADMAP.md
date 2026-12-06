@@ -1163,6 +1163,17 @@ Kürzen, nicht für jeden Prozess des Hosts. `unlimited` wird als solches
 angezeigt, ein Strich heißt „Prozess inzwischen weg“. Die Zahlen kommen aus
 derselben Quelle wie `top`, ohne neuen Daemon und ohne Timer.
 
+**Abnahme (6.12.2026, Test-VM).** `push-and-test.sh --source` baute `0.4.0` im
+Gast über `0.3.9` (Smoke-Test, `verify-vm.sh` 46 Checks, Uptime-Drill); das neue
+`packaging/proxmox/acceptance-wave26.sh` spielte die sieben Schritte aus
+[`OFFEN.md`](OFFEN.md) §2 dreimal durch (**41 Prüfungen, 0 Fehlschläge** —
+Gastbau, nach dem Lifecycle, gegen das Release-Paket aus dem APT-Repository);
+der Lifecycle `0.4.0 → 0.4.0+lifecycle.1` lief mit dem Zertifikatsteil grün
+(„`/etc/paneld/ssl` survived the purge and nginx -t still loads it“). Der erste
+Lauf des Abnahmeskripts war rot, weil es den Download-Endpunkt nach dem Löschen
+auf `404` prüfte — der antwortet mit `200` und der gerenderten Fehlerseite;
+„weg“ belegt seither der fehlende Inhalt.
+
 *Nicht enthalten:* ein Limit **setzen** (`prlimit` als root über ein Formular)
 und ein rekursives Löschen. Beides ist ein eigener Entwurf; der Papierkorb
 nimmt heute genau das auf, was die alte Regel erlaubte.

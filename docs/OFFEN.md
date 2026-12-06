@@ -1,19 +1,20 @@
 # Offene Punkte
 
-Stand **6.12.2026**: **0.4.0 ist gebaut, aber noch nicht veröffentlicht** —
-Welle 26 bringt den Papierkorb für Dateien, den `rlimit`/OOM-Blick auf der
-Prozessliste und den Purge-Fix, der eine laufende Website mit Panel-Zertifikat
-nicht mehr bricht (Abschnitt 1, Punkte 22–24; [`WORKLOG.md`](WORKLOG.md)).
-Veröffentlicht und auf dem Testhost installiert ist **0.3.9**: die Restore-Probe
-hält echte `tar`-Backups nicht mehr für einen Angriff, jeder Start steht im
-Journal, und
+Stand **6.12.2026**: **0.4.0 ist veröffentlicht und auf dem Testhost
+installiert** — Welle 26 bringt den Papierkorb für Dateien, den `rlimit`/OOM-Blick
+auf der Prozessliste und den Purge-Fix, der eine laufende Website mit
+Panel-Zertifikat nicht mehr bricht (Abschnitt 1, Punkte 22–24; Abnahme mit
+[`../packaging/proxmox/acceptance-wave26.sh`](../packaging/proxmox/acceptance-wave26.sh)
+41 Prüfungen ohne Fehlschlag, Lifecycle `0.4.0 → 0.4.0+lifecycle.1` grün,
+[`WORKLOG.md`](WORKLOG.md)). Geholt wurde es aus dem eigenen, signierten
+APT-Repository (`apt-get install --allow-downgrades --reinstall …=0.4.0`,
+SHA-256 `4d5abfed…` — derselbe wie im Release-Asset); die Einzelheiten stehen in
+Abschnitt 6. Davor **0.3.9**: die Restore-Probe hält echte `tar`-Backups nicht
+mehr für einen Angriff, jeder Start steht im Journal, und
 [`../packaging/proxmox/acceptance-wave18.sh`](../packaging/proxmox/acceptance-wave18.sh)
 fährt die Abnahme der Welle 18, deren Handarbeitsschritte (busy, Alter, Knopf,
 `/audit`) am 6.12.2026 auf der VM gefahren sind
-([`ROADMAP.md`](ROADMAP.md) Welle 18). Geholt wurde es wie 0.3.8 aus dem
-eigenen, signierten APT-Repository (`apt-get install --reinstall`, SHA-256
-`71581a12…` — derselbe wie im Release-Asset); die Einzelheiten stehen in
-Abschnitt 6. Der Import eines
+([`ROADMAP.md`](ROADMAP.md) Welle 18). Der Import eines
 eigenen Zertifikats, die dns-01-Challenge für Wildcards und die
 Installation einer PHP-Erweiterung sind dort am 5.12.2026 abgenommen —
 [`ABNAHME-ZERTIFIKAT-IMPORT.md`](ABNAHME-ZERTIFIKAT-IMPORT.md) §7,
@@ -24,7 +25,7 @@ fehlen** (3), was **bewusst nicht** kommt (4), in welcher **Reihenfolge** es
 weitergeht (5), was die aktuelle Installation ausmacht (6) und wie ein
 geschlossener Punkt nachgetragen wird (7).
 
-Die Herleitung steht in [`ROADMAP.md`](ROADMAP.md) (Wellen 1–24), die
+Die Herleitung steht in [`ROADMAP.md`](ROADMAP.md) (Wellen 1–26), die
 Betriebsanweisungen in [`../README.md`](../README.md) und
 [`ARCHITECTURE.md`](ARCHITECTURE.md). Diese Datei ersetzt die Roadmap nicht: die
 Roadmap erzählt, *wie* etwas gebaut wurde, hier steht, *was heute fehlt*.
@@ -77,9 +78,9 @@ sich zurücknehmen (7) und die Oberfläche hat keine Skript-Angriffsfläche (8).
 | 21 | **PostgreSQL-Anlegen ist wiederholbar** (Welle 25, 5.12.2026) | `pgsql::create_script` legt Rolle und Datenbank nur an, wenn `pg_roles`/`pg_database` den Namen nicht kennen — als `SELECT format(…) WHERE NOT EXISTS (…) \gexec`, weil `CREATE DATABASE` nicht in einem `DO`-Block (Transaktion) laufen darf — und setzt `LOGIN` samt Passwort per `ALTER ROLE` in jedem Fall; `%I`/`%L` zitieren Name und Passwort, das Geheimnis steht weiter nur im Skript auf stdin. Ein zweiter Klick ist damit eine Reparatur (halb angelegtes Paar, `NOLOGIN`) statt eines 422 aus `ON_ERROR_STOP=1`, dieselbe Zusage wie MariaDBs `IF NOT EXISTS` + `ALTER USER`; `pg_databases` schrieb die Zeile ohnehin schon per `ON CONFLICT … DO UPDATE`, nur das Skript war nicht so weit | `cargo test -p panel-system --lib pgsql` → 32 Tests, `-p paneld postgres` → 24, `-p panel-web postgres` → 10; `grep -c 'gexec' crates/panel-system/src/pgsql.rs` → 6 (2 im Skript, 2 im Doc-Kommentar, 2 in den Tests); auf der Test-VM mit
 `acceptance-postgres-idempotent.sh` abgenommen (23 Prüfungen, 0 Fehlschläge
 in drei Läufen, zweiter Klick 303 statt 422) |
-| 22 | **Papierkorb für Dateien** (Welle 26, 6.12.2026) | `panel_system::files::trash` verschiebt eine Datei, einen Link oder ein *leeres* Verzeichnis nach `<site_root>/.trash/<tag>/<seq>/<pfad>` — neben `releases/`, also außerhalb des Docroots — und schreibt den Ursprungspfad in `<tag>/<seq>.path`; `restore` schiebt zurück und lehnt einen wieder belegten Pfad ab, statt ihn zu überschreiben; `prune_trash` räumt nach `TRASH_KEEP_DAYS = 14` Tagen auf und läuft beim nächsten Löschen mit. `Request::{SiteFileTrash,SiteFileTrashList,SiteFileRestore}`, Seite `/sites/{slug}/files/trash` mit Knopf je Zeile, Audit `file_trash`/`file_restore`. Rekursiv gelöscht wird weiterhin nichts | `cargo test -p panel-system --lib -- files::` (5 neue: `deleting_moves…`, `a_restore_puts…`, `a_restore_of_a_missing…`, `the_pruner…`, `a_second_deletion…`), `-p panel-web --bin panel-web -- trash` → 4; `grep -n 'TRASH_KEEP_DAYS' crates/panel-system/src/files.rs` |
-| 23 | **`rlimit`/OOM-Blick auf Prozesse** (Welle 26, 6.12.2026) | `panel_system::processes::Process` trägt `nofile` und `nproc` (hartes Limit aus `/proc/<pid>/limits`, `u64::MAX` = `unlimited`) sowie `oom_score` (`/proc/<pid>/oom_score`, `0–1000`). Gelesen wird **nach** dem Sortieren und Kürzen, also höchstens für die gezeigten Zeilen statt für jeden Prozess des Hosts; die Spalten `Limits` (`Dateien / Prozesse`) und `OOM` stehen auf `/system` | `cargo test -p panel-system --lib -- processes::` (5 neue: `the_hard_limit…`, `an_unlimited_limit…`, `a_broken_limit_line…`, `the_oom_score…`, `the_limits_are_filled…`); `grep -n 'fn limits_of' crates/panel-system/src/processes.rs` |
-| 24 | **Ein Purge bricht keine laufende Website** (0.4.0, 6.12.2026) | `packaging/debian/postrm` prüft vor dem Entfernen von `/etc/paneld`, ob ein Vhost unter `/etc/nginx` noch `/etc/paneld/ssl` nennt: dann bleibt **genau** dieses Verzeichnis stehen, der Rest geht, und stderr nennt Grund und Aufräumbefehl („`nginx -t` scheiterte sonst an `cannot load certificate`“). Ohne Zertifikat aus dem Panel bleibt es beim bisherigen `rm -rf /etc/paneld`. `packaging/lifecycle-test.sh` baut den Fall mit einem selbstsignierten Zertifikat auf und prüft nach dem Purge `nginx -t` (es lädt die Datei, die der Vhost nennt), den Verbleib des Zertifikats und die Warnung im apt-Protokoll; ohne `openssl` überspringt er ihn mit einem Hinweis | `shellcheck -x packaging/debian/postrm packaging/lifecycle-test.sh`; `grep -n 'paneld/ssl' packaging/debian/postrm`; auf der VM `sudo ./packaging/lifecycle-test.sh --upgrade dist/kodimans-panel_*.deb` |
+| 22 | **Papierkorb für Dateien** (Welle 26, 6.12.2026) | `panel_system::files::trash` verschiebt eine Datei, einen Link oder ein *leeres* Verzeichnis nach `<site_root>/.trash/<tag>/<seq>/<pfad>` — neben `releases/`, also außerhalb des Docroots — und schreibt den Ursprungspfad in `<tag>/<seq>.path`; `restore` schiebt zurück und lehnt einen wieder belegten Pfad ab, statt ihn zu überschreiben; `prune_trash` räumt nach `TRASH_KEEP_DAYS = 14` Tagen auf und läuft beim nächsten Löschen mit. `Request::{SiteFileTrash,SiteFileTrashList,SiteFileRestore}`, Seite `/sites/{slug}/files/trash` mit Knopf je Zeile, Audit `file_trash`/`file_restore`. Rekursiv gelöscht wird weiterhin nichts | `cargo test -p panel-system --lib -- files::` (5 neue: `deleting_moves…`, `a_restore_puts…`, `a_restore_of_a_missing…`, `the_pruner…`, `a_second_deletion…`), `-p panel-web --bin panel-web -- trash` → 4; `grep -n 'TRASH_KEEP_DAYS' crates/panel-system/src/files.rs`; auf der Test-VM mit [`acceptance-wave26.sh`](../packaging/proxmox/acceptance-wave26.sh) **41 Prüfungen, 0 Fehlschläge** (6.12.2026, zweimal gegen den Gastbau und einmal gegen das installierte 0.4.0-Paket aus dem Repository) |
+| 23 | **`rlimit`/OOM-Blick auf Prozesse** (Welle 26, 6.12.2026) | `panel_system::processes::Process` trägt `nofile` und `nproc` (hartes Limit aus `/proc/<pid>/limits`, `u64::MAX` = `unlimited`) sowie `oom_score` (`/proc/<pid>/oom_score`, `0–1000`). Gelesen wird **nach** dem Sortieren und Kürzen, also höchstens für die gezeigten Zeilen statt für jeden Prozess des Hosts; die Spalten `Limits` (`Dateien / Prozesse`) und `OOM` stehen auf `/system` | `cargo test -p panel-system --lib -- processes::` (5 neue: `the_hard_limit…`, `an_unlimited_limit…`, `a_broken_limit_line…`, `the_oom_score…`, `the_limits_are_filled…`); `grep -n 'fn limits_of' crates/panel-system/src/processes.rs`; Schritt 7 von `acceptance-wave26.sh` prüft die beiden Spalten und den Hinweis auf `/system` (6.12.2026, grün) |
+| 24 | **Ein Purge bricht keine laufende Website** (0.4.0, 6.12.2026) | `packaging/debian/postrm` prüft vor dem Entfernen von `/etc/paneld`, ob ein Vhost unter `/etc/nginx` noch `/etc/paneld/ssl` nennt: dann bleibt **genau** dieses Verzeichnis stehen, der Rest geht, und stderr nennt Grund und Aufräumbefehl („`nginx -t` scheiterte sonst an `cannot load certificate`“). Ohne Zertifikat aus dem Panel bleibt es beim bisherigen `rm -rf /etc/paneld`. `packaging/lifecycle-test.sh` baut den Fall mit einem selbstsignierten Zertifikat auf und prüft nach dem Purge `nginx -t` (es lädt die Datei, die der Vhost nennt), den Verbleib des Zertifikats und die Warnung im apt-Protokoll; ohne `openssl` überspringt er ihn mit einem Hinweis | `shellcheck -x packaging/debian/postrm packaging/lifecycle-test.sh`; `grep -n 'paneld/ssl' packaging/debian/postrm`; auf der Test-VM lief `sudo ./packaging/lifecycle-test.sh --upgrade "dist/kodimans-panel_0.4.0+lifecycle.1_amd64.deb"` grün — „panel TLS in use“, „passes nginx -t“ und „`/etc/paneld/ssl` survived the purge and nginx -t still loads it“ (6.12.2026) |
 
 
 ## 2. Nachweis offen — Code fertig, Abnahme fehlt
@@ -110,7 +111,6 @@ in drei Läufen, zweiter Klick 303 statt 422) |
 | **Engine-Wahl je Site** (Welle 24) | Code, 9 Tests und die Doku stehen (5.12.2026): `DatabaseEngine` im Spec, Migration 0016, `/databases` entscheidet nach `sites.database_engine`, `pg_databases.site_id`. Auf dem Entwicklungs-Mac gibt es weder `mysql` noch `psql` (dieselbe Grenze wie bei Welle 23) — geprüft sind Formular, Protokollweg, Zeilen und Seiten gegen den Fake-Daemon | Ein Lauf auf der **Test-VM**: (1) `/sites/{slug}` öffnen, „Datenbank-Engine“ auf PostgreSQL, speichern → die Seite zeigt PostgreSQL vorbelegt, `sqlite3 /var/lib/panel/panel.db 'select database_engine from sites where slug=…'` → `postgres`, `/sites/{slug}/changes` nennt „Datenbank-Engine: MariaDB → PostgreSQL“; (2) auf `/databases` „Anlegen“ für diese Site → 303 auf `/databases/postgres?ok=created`, die Tabelle zeigt `site_<stamm>` in der Spalte „Site“ mit Link auf die Site, `runuser -u postgres -- psql -l` listet sie, `/audit` zeigt `postgres_site_create`, `mysql -e 'show databases'` zeigt **kein** `site_<stamm>` und `sqlite3 … 'select * from site_databases'` bleibt leer; (3) Gegenprobe MariaDB: dieselbe Site zurück auf MariaDB, „Anlegen“ → 303 auf `/databases?ok=created`, Zeile in `site_databases`, `pg_databases` unverändert (die PostgreSQL-Datenbank bleibt stehen und löschbar); (4) Gegenprobe Handarbeit: `insert into pg_databases (name, db_role, password, created_at) values ('site_demo','s_demo','x',1)` → Spalte „Site“ zeigt „—“; die Zeile ist weiter löschbar; (5) Gegenprobe gelöschte Site: eine Site mit `pg_databases`-Zeile über `/sites/{slug}/delete` löschen → `sqlite3 … 'select site_id from pg_databases'` → `NULL`, die Datenbank steht weiter auf dem Cluster und auf `/databases/postgres`; (6) `curl -H 'Authorization: Bearer …' /api/v1/sites` nennt `"database_engine"`; (7) Gegenprobe Formular: `database_engine=oracle` per `curl` → 422 mit „Unbekannte Datenbank-Engine“, die Zeile bleibt unverändert |
 | **PostgreSQL-Anlegen ist wiederholbar** (Welle 25) | **Abgenommen am 5.12.2026** auf der Test-VM mit [`acceptance-postgres-idempotent.sh`](../packaging/proxmox/acceptance-postgres-idempotent.sh): 23 Prüfungen, kein Fehlschlag, dreimal gelaufen (erst ohne, dann mit `--keep`, dann wieder ohne — der dritte Lauf räumt den Bestand des `--keep`-Laufs mit ab). Code, 3+1+3 Tests: `create_script` fragt `pg_roles`/`pg_database` vor dem Anlegen (`SELECT format(…) WHERE NOT EXISTS (…) \gexec`), `ALTER ROLE … WITH LOGIN PASSWORD` setzt Login und Passwort in jedem Fall; der Lauf belegt 303 statt 422 beim zweiten Klick, genau eine Datenbank, `rolcanlogin = t` nach der `NOLOGIN`-Reparatur und ein Passwort aus `panel.db`, das über TCP trägt. Der Lauf fand **zwei Fehler außerhalb des Codes dieser Welle**: (a) `paneld.service` fehlte `AmbientCapabilities=CAP_SETUID CAP_SETGID` — systemd nimmt einem Unit mit `User=`, `NoNewPrivileges=` und `PrivateDevices=` den `cap_setuid` aus dem *permitted* Set, obwohl er im Bounding Set bleibt, also antwortete jeder Klick auf `/databases/postgres` mit 422 „runuser: cannot set user id“; Fix in der Unit, Prüfungen in `smoke-test.sh` („postgres wiring“) und im Pre-flight des Skripts. (b) `smoke-test.sh` hängte `audit_keep_days` blind an die Conffile, in der `/settings` ihn am selben Morgen schon gesetzt hatte → `duplicate key`, `panel-web` startete nicht; der Test entfernt eine vorhandene Zeile jetzt vorher | Nichts offen — der Gegenlauf steht (5.12.2026): `push-and-test.sh --source` meldete den neuen Schritt „postgres wiring: CAP_SETUID is effective“, Smoke-Test, `verify-vm.sh` und Uptime-Drill waren grün, und das Abnahme-Skript lief danach dreimal ohne Handarbeit (je 23 Prüfungen, 0 Fehlschläge; danach `db=0`, `role=0`, `row=0`, `user=0`). Mit dem **installierten 0.3.8-Paket** aus dem Gastbau lief die Abnahme ein viertes Mal: wieder 23 Prüfungen ohne Fehlschlag, Aufräumen erneut `db=0`, `role=0`, `row=0`, `user=0`. Einzige Handarbeit: `--web-base https://127.0.0.1 --insecure`, weil die VM inzwischen ein eigenes Zertifikat ausliefert und `/login` deshalb auf `https://` umleitet |
 
-| **Papierkorb und Prozess-Limits** (Welle 26) | Code und Tests stehen (6.12.2026): `trash`/`restore`/`prune_trash` mit `TRASH_KEEP_DAYS = 14`, Seite `/sites/{slug}/files/trash`, `nofile`/`nproc`/`oom_score` auf `/system`. Der Entwicklungs-Mac hat kein `/proc` und keinen nginx; die Unit-Tests prüfen die Parser und den Trash-Baum, der Lifecycle-Test nur den Purge-Teil | Ein Lauf auf der **Test-VM** — die Schritte (1)–(7) spielt jetzt [`acceptance-wave26.sh`](../packaging/proxmox/acceptance-wave26.sh), Schritt (8) bleibt `lifecycle-test.sh`: (1) auf `/sites/<slug>/files` eine Datei löschen → 303, die Datei ist aus `current` weg, `ls -la /var/www/<slug>/.trash/<tag>/` zeigt `<seq>/` und `<seq>.path`, `/audit` nennt `file_trash`; (2) `/sites/<slug>/files/trash` zeigt Pfad, Typ, Größe und Tag, „Wiederherstellen“ → 303 auf `?ok=1`, `curl` liefert die Datei wieder, `/audit` nennt `file_restore`; (3) dieselbe Datei zweimal löschen → zwei Einträge mit verschiedenen `<seq>`, beide wiederherstellbar; (4) Gegenprobe belegt: löschen, neu anlegen, wiederherstellen → 422 mit „gibt es wieder“, die neue Datei bleibt; (5) Gegenprobe Verzeichnis: ein nicht-leeres Verzeichnis → 422 „nicht leer“, ein leeres landet im Papierkorb; (6) Aufbewahrung: `<seq>`/`<seq>.path` eines Eintrags auf einen 15 Tage alten Zeitstempel umbenennen, wieder eine Datei löschen → der alte Eintrag ist weg, der neue da; (7) `/system` zeigt `Limits` und `OOM` mit Zahlen, `unbegrenzt` bei einem Prozess ohne Limit, und `—` in einer Zeile, deren Prozess inzwischen weg ist; (8) `sudo ./packaging/lifecycle-test.sh --upgrade …` läuft mit dem Zertifikatsteil durch („panel TLS in use“, „passes nginx -t“, „/etc/paneld/ssl survived the purge and nginx -t still loads it“) |
 
 Alle brauchen keinen neuen Entwurf, sondern einen VM-Lauf mit Protokoll
 in [`WORKLOG.md`](WORKLOG.md). Der **Import eines eigenen Zertifikats** ist am
@@ -317,14 +317,32 @@ Entwurf eines anderen braucht.
 
 ## 6. Zustand der Installation (für den nächsten Lauf)
 
-* **0.4.0 ist gebaut, aber noch nicht installiert** (6.12.2026): Welle 26
-  (Papierkorb, Prozess-Limits, Purge-Fix) liegt im Arbeitsbaum, `cargo test
-  --workspace`, `clippy -D warnings`, `cargo fmt --check` und `shellcheck` sind
-  grün, die Version steht in `Cargo.toml`, `CHANGELOG.md` und `ROADMAP.md`.
-  Der nächste Lauf baut das `.deb`, fährt `smoke-test.sh` und
-  `lifecycle-test.sh --upgrade` (jetzt mit dem Zertifikatsteil) und trägt die
-  Zahlen hier nach.
-* **Auf dem Testhost läuft 0.3.9** aus dem eigenen Repository
+* **0.4.0 ist veröffentlicht und auf der Test-VM installiert** (6.12.2026): der
+  Lauf `push-and-test.sh --source` baute im Gast und endete mit Smoke-Test,
+  `verify-vm.sh` **46 Checks, 0 Fehler** und Uptime-Drill; `acceptance-wave26.sh`
+  spielte die Abnahme dreimal (Gastbau, nach dem Lifecycle, gegen das
+  Release-Paket) mit **41 Prüfungen und 0 Fehlschlägen**; der Lifecycle
+  `0.4.0 → 0.4.0+lifecycle.1` lief inklusive Zertifikatsteil durch. Danach kam
+  die UI-Datenbank aus `/var/backups/kodimans-panel/panel-2026-12-06.db` zurück
+  (3 Konten, `demo` aktiv, `shop` disabled), die beiden Timer musste ich von Hand
+  **starten**. **Zwei Lehren stehen jetzt in den Skripten:** das Abnahmeskript
+  belegt „Datei weg“ über den fehlenden Inhalt (der Download antwortet mit 200
+  und Fehlerseite, nicht 404), und das zweite Lifecycle-Paket heißt
+  `0.4.0+lifecycle.1` — `PKG_VERSION=0.4.1` allein ändert nur die Metadaten, die
+  Binaries melden weiter die Cargo-Version, und der Test vergleicht `/healthz`
+  damit.
+* **Auf dem Testhost läuft 0.4.0** aus dem eigenen Repository (`apt-get install
+  --allow-downgrades --reinstall kodimans-panel=0.4.0`, weil der Lifecycle
+  `0.4.0+lifecycle.1` hinterließ; SHA-256 `4d5abfed…`, `dpkg-query` und
+  `apt-cache policy` stimmen überein; `verify-vm.sh` **46 Checks, 0 Fehler**,
+  `verify-waves.sh` „all 11 measurement(s) passed“). Der Papierkorb von `demo`
+  trägt die Einträge der Abnahme (`/var/www/demo/.trash/2026-12-06/`), `ct.json`
+  vom 6.12.2026 06:53 nennt `domains: []` — die VM hat seit dem Purge am 5.12.
+  **kein Site-Zertifikat** mehr (`/etc/paneld/ssl` ist leer, `shop` ist
+  `disabled`), deshalb fragt der CT-Monitor nichts ab. Wer den Punkt
+  „CT-Monitor“ aus §2 fahren will, braucht zuerst wieder ein Zertifikat auf
+  einer Site.
+* **Auf dem Testhost lief 0.3.9** aus dem eigenen Repository
   (`apt-get install --reinstall`, SHA-256 `71581a12…`, `dpkg-query` und
   `apt-cache policy` stimmen überein; `verify-vm.sh` **47 Checks, 0 Fehler**,
   `verify-waves.sh` „all 9 measurement(s) passed“). Die Einzelheiten stehen im
