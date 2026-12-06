@@ -23,6 +23,17 @@
 Hier liegen nur Pakete und Index, kein Quellcode.</p>
 
 <h2>Installation</h2>
+<p>Ein Befehl, der die Abhängigkeiten mitbringt, das Repository einträgt und
+durch die offenen Fragen führt (Erreichbarkeit, Domain, Zusatzpakete,
+Firewall):</p>
+<pre><code>curl -fsSL https://kodiman1402.github.io/kodimans-panel-apt/install.sh | sudo bash</code></pre>
+<p>Das Skript prüft vor dem Eintragen den Fingerprint des Schlüssels unten, legt
+den nginx-Vhost an und prüft am Ende <code>/healthz</code>. Ein Konto legt es
+nicht an — das erste entsteht im Browser unter <code>/setup</code>.
+<code>--dry-run</code> zeigt jeden Schritt, ohne etwas zu schreiben;
+<code>--help</code> nennt die Optionen.</p>
+
+<p>Oder Schritt für Schritt mit apt:</p>
 <pre><code>curl -fsSL https://kodiman1402.github.io/kodimans-panel-apt/kodimans-panel-archive.asc \
   | sudo tee /usr/share/keyrings/kodimans-panel-archive.asc >/dev/null
 echo 'deb [signed-by=/usr/share/keyrings/kodimans-panel-archive.asc] https://kodiman1402.github.io/kodimans-panel-apt stable main' \
@@ -45,6 +56,7 @@ Fingerprint heißt: nicht dieses Repository.</p>
   <li><a href="dists/stable/main/binary-amd64/Packages">Packages</a> /
       <a href="dists/stable/main/binary-amd64/Packages.gz">Packages.gz</a> — Paketliste</li>
   <li><a href="kodimans-panel-archive.asc">kodimans-panel-archive.asc</a> — öffentlicher Schlüssel</li>
+  <li><a href="install.sh">install.sh</a> — Ein-Befehl-Installation (Quelltext zum Lesen)</li>
   <li><a href="pool/main/k/kodimans-panel/">pool/main/k/kodimans-panel/</a> — die <code>.deb</code>-Dateien</li>
 </ul>
 

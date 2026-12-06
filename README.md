@@ -465,8 +465,22 @@ Wert schaltet die Prüfung ab.
 
 ## Installation auf Ubuntu 24.04
 
-Wer ein veröffentlichtes Repository hat, installiert und aktualisiert mit apt.
-Das offizielle liegt unter `https://kodiman1402.github.io/kodimans-panel-apt`:
+Ein Befehl, der alles mitbringt (nginx, Repository, Vhost, auf Wunsch TLS,
+Firewall, Timer) und dabei durch die Fragen führt:
+
+```bash
+curl -fsSL https://kodiman1402.github.io/kodimans-panel-apt/install.sh | sudo bash
+```
+
+Das Skript liegt auch im Quellbaum (`./packaging/install.sh`), läuft mit
+`--dry-run` ohne eine einzige Schreiboperation und mit `--yes` plus Angaben
+ganz ohne Rückfragen — was es genau tut und welche Optionen es gibt, steht in
+[`docs/INSTALL-UBUNTU.md`](docs/INSTALL-UBUNTU.md#0-ein-befehl-installation-empfohlen).
+Ein Konto legt es bewusst nicht an: das erste Admin-Konto entsteht im Browser
+unter `/setup`.
+
+Wer lieber Schritt für Schritt installiert, nimmt das veröffentlichte
+Repository (oder eines der anderen Paketwege):
 
 ```bash
 curl -fsSL https://kodiman1402.github.io/kodimans-panel-apt/kodimans-panel-archive.asc \

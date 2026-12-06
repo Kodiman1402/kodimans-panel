@@ -13,6 +13,7 @@
 #   ├── dists/stable/main/binary-<arch>/Packages(.gz)
 #   ├── pool/main/<prefix>/<package>/<file>.deb
 #   ├── kodimans-panel-archive.asc        # public key, served next to dists/
+#   ├── install.sh                        # copy of packaging/install.sh
 #   └── index.html                        # landing page for the published root
 #
 # A signature is not optional: an unsigned repository is worth nothing, because
@@ -330,6 +331,19 @@ fi
 echo "==> writing the landing page"
 install -m 0644 "$landing" "$out/index.html"
 echo "    $out/index.html"
+
+# --- installer -------------------------------------------------------------
+# The one-liner in the docs and on the landing page fetches `install.sh` from
+# this root. It therefore comes from the same origin as the key it verifies -
+# no second trust anchor, no second URL to keep in sync. A partial tree (the
+# isolated fixture build-repo-test.sh assembles) has no installer; then the
+# repository simply ships without one instead of failing.
+installer="$self_dir/../install.sh"
+if [ -f "$installer" ]; then
+  echo "==> copying the installer"
+  install -m 0755 "$installer" "$out/install.sh"
+  echo "    $out/install.sh"
+fi
 
 # --- permissions -----------------------------------------------------------
 # Files written earlier in this run may predate the umask above (an incremental

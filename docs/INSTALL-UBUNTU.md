@@ -22,6 +22,106 @@ freiwillige Unterstützung: <https://ko-fi.com/kodimanhimself> · Telegram:
 [@Kodiman](https://t.me/Kodiman). Dieselben Angaben stehen in der Fußzeile jeder
 Panel-Seite.
 
+## 0. Ein-Befehl-Installation (empfohlen)
+
+Wer Ubuntu 24.04 frisch aufsetzt, braucht die folgenden Abschnitte nicht
+einzeln: `packaging/install.sh` führt durch alle Entscheidungen und macht
+danach die Schritte aus §1 bis §4 selbst.
+
+```bash
+curl -fsSL https://kodiman1402.github.io/kodimans-panel-apt/install.sh | sudo bash
+```
+
+Diese URL liefert `build-repo.sh` mit dem nächsten Repository-Lauf aus — sie
+liegt also erst dann dort, wenn das Repository einmal neu gebaut wurde. Bis
+dahin (und zum Mitlesen) kommt dieselbe Datei aus dem Quellbaum:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Kodiman1402/kodimans-panel/main/packaging/install.sh \
+  | sudo bash
+```
+
+Dieselbe Datei liegt im Quellbaum — zum Lesen und für den Fall, dass etwas
+angepasst werden soll:
+
+```bash
+sudo ./packaging/install.sh                 # fragt jeden Punkt ab
+sudo ./packaging/install.sh --dry-run       # zeigt alles, schreibt nichts
+```
+
+Der Lauf ist in sieben Schritte geteilt und bricht beim ersten Fehler mit
+Exit-Code 3 ab; die Ausgabe nennt den Schritt:
+
+1. **System prüfen** — root, systemd, Ubuntu ≥ 24.04, `amd64`, Terminal.
+2. **Fragen** — Erreichbarkeit, Domain, Zusatzpakete, Firewall, Timer,
+   Zeitzone; am Ende eine Zusammenfassung, die vor dem ersten Schreibzugriff
+   bestätigt wird.
+3. **Repository** — der Archivschlüssel wird geladen und sein Fingerprint mit
+   `84E59B6FC4ABC13A66E6877638D2F1971AF657DF` verglichen; ein anderer bricht ab,
+   bevor etwas eingetragen wird.
+4. **Paket und Zusatzpakete** — `kodimans-panel` (`--force-confold`, damit eine
+   angepasste `panel.toml` stehen bleibt) und was gewählt wurde.
+5. **Vhost** — HTTP- oder TLS-Vorlage aus dem Paket, `nginx -t`, Reload. Ein
+   **angepasster** Vhost (echte Client-IP hinter einem Proxy, eigene Pfade)
+   wird gesichert und nur nach Rückfrage ersetzt.
+6. **TLS** — Let's Encrypt per certbot (Standalone, mit Hooks) inklusive
+   Erneuerungs-Hook nach `/etc/kodimans-panel/tls`, oder ein vorhandenes Paar
+   aus `--cert`/`--key` (Zertifikat und Schlüssel werden auf Zusammengehörigkeit
+   geprüft).
+7. **Abschluss** — ufw-Regeln (OpenSSH zuerst), Timer, Zeitzone, dann `nginx`,
+   `paneld`, `panel-web`, `/healthz` auf `127.0.0.1:8443` und über den Proxy.
+
+Was der Lauf **nicht** tut: kein Konto anlegen, kein Passwort setzen, niemanden
+in die Gruppe `kodimans` schreiben. Das erste Konto entsteht im Browser unter
+`/setup`; `panelctl account password` wird nicht aufgerufen.
+
+### Optionen
+
+```bash
+# unbeaufsichtigt auf einem frischen Server, HTTPS mit Let's Encrypt
+sudo ./packaging/install.sh --mode letsencrypt --domain panel.example.com \
+  --email admin@example.com --extras php,mariadb,fail2ban --yes
+
+# Testkiste ohne Domain, nur HTTP auf Port 80
+sudo ./packaging/install.sh --mode http --timers backup --no-ufw --yes
+
+# Zertifikat liegt schon (certbot, gekauft, intern): nur einspielen
+sudo ./packaging/install.sh --mode cert \
+  --cert /root/fullchain.pem --key /root/privkey.pem --yes
+```
+
+| Option | Bedeutung |
+| --- | --- |
+| `--mode http\|letsencrypt\|cert` | Erreichbarkeit; ohne Angabe erkennt der Lauf, was schon läuft |
+| `--domain NAME` | Domain der Oberfläche (Pflicht bei `letsencrypt`) |
+| `--email ADRESSE` | Let's-Encrypt-Konto; mit `--acme` auch `acme_email` in `panel.toml` |
+| `--cert PFAD` `--key PFAD` | vorhandenes Zertifikat für `--mode cert` |
+| `--extras php,mariadb,docker,fail2ban` | Zusatzpakete (`""` = keine) |
+| `--timers backup,cert` | `panel-backup.timer`, `panel-cert-check.timer` (`""` = keine) |
+| `--timezone Europe/Berlin` | Zeitzone setzen (leer = unverändert) |
+| `--acme` / `--no-acme` | `acme_email` in `/etc/kodimans/panel.toml` setzen oder nicht |
+| `--replace-vhost` | einen angepassten UI-Vhost durch die Vorlage ersetzen (Sicherung wird angelegt) |
+| `--no-ufw` | Firewall nicht anfassen |
+| `--yes`, `-y` | keine Rückfragen; jeder offene Punkt nimmt seine Vorgabe |
+| `--dry-run` | jeden Schritt zeigen, nichts schreiben |
+| `--help`, `-h` | Hilfe |
+
+Zwei Dinge sind Absicht und in der Praxis die häufigsten Stolpersteine:
+
+* **Kein Terminal, kein Schreiben.** Kommt das Skript aus einer Pipe, holt es
+  sich die Fragen von `/dev/tty`. Wer das nicht kann (CI, `cron`), muss `--yes`
+  und die nötigen Angaben mitgeben — sonst endet der Lauf mit Exit-Code 2,
+  bevor irgendetwas angefasst wurde. Dieselbe Regel gilt für
+  `panelctl account password` (siehe `CHANGELOG.md`).
+* **Alte Distributionen werden abgelehnt.** Das `.deb` ist gegen Ubuntu 24.04
+  gebaut und verlangt `GLIBC_2.39` (im Binary als Symbol sichtbar); auf 22.04
+  oder Debian 12 endet der Start mit „GLIBC_2.39 not found“. Der Installer sagt
+  das vorher und verweist auf §2 „Selbst bauen“.
+
+Ein zweiter Lauf ist unproblematisch und der normale Weg für Änderungen: was
+schon da ist, bleibt (Conffile per `--force-confold`, angepasste Vhosts werden
+behalten, Timer bleiben an), der Rest wird ergänzt.
+
 ## 1. Voraussetzungen
 
 * Ubuntu 24.04 (x86_64 oder arm64), systemd, nginx ≥ 1.24

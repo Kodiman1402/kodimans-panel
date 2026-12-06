@@ -6,6 +6,34 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 
 ## [Unveröffentlicht]
 
+### Hinzugefügt
+
+* **Ein-Befehl-Installation (`packaging/install.sh`).** Ein Skript für
+  Betreiber, nicht für den Bau: es prüft das System (root, systemd,
+  Ubuntu ≥ 24.04, `amd64`, Terminal), erfragt Erreichbarkeit (HTTP, Let's
+  Encrypt, eigenes Zertifikat), Zusatzpakete (PHP-FPM, MariaDB, Docker,
+  fail2ban), Firewall, Timer und Zeitzone, zeigt eine Zusammenfassung und
+  arbeitet dann ab: Grundpakete, Repository (Fingerprint des Archivschlüssels
+  wird verglichen, ein anderer bricht vor dem Eintragen ab), `kodimans-panel`
+  mit `--force-confold`, Zusatzpakete, `acme_email` in der Conffile, nginx-Vhost
+  aus der Paketvorlage mit `nginx -t` und automatischem Rückroll auf die
+  Sicherung, Let's Encrypt per certbot inklusive Erneuerungs-Hook nach
+  `/etc/kodimans-panel/tls`, ufw-Regeln (OpenSSH zuerst), Timer, Zeitzone und
+  zum Schluss `panelctl doctor` plus `/healthz` auf 8443 und über den Proxy.
+  Drei Dinge sind Absicht: **kein Konto, kein Passwort** (das erste entsteht im
+  Browser unter `/setup`), `--dry-run` schreibt wirklich nichts (geprüft über
+  ein Tar-Manifest von `/etc/kodimans`, `/etc/nginx/sites-*`,
+  `/etc/letsencrypt/renewal-hooks`, `/etc/apt/sources.list.d`,
+  `/usr/share/keyrings` samt ufw-Regeln, Zeitzone und Timer-Zustand vor und
+  nach dem Lauf), und ein **angepasster** Vhost wird nicht stillschweigend
+  ersetzt — er wird gesichert und nur nach Rückfrage oder mit
+  `--replace-vhost` ausgetauscht. Ohne Terminal (Pipe, `cron`) endet der Lauf
+  mit Exit-Code 2, bevor der erste Schreibzugriff passiert; die Fragen kommen
+  aus `/dev/tty`, sonst gilt `--yes`. Ausgeliefert wird die Datei mit dem
+  Repository (`build-repo.sh` kopiert sie in die Wurzel), damit die
+  Ein-Zeilen-Installation von derselben Herkunft kommt wie der Schlüssel, den
+  sie prüft.
+
 ### Geändert
 
 * **`panelctl account password` setzt kein Passwort mehr nebenbei.** Ein Reset

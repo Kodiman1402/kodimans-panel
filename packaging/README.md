@@ -6,6 +6,8 @@ in [`../docs/INSTALL-UBUNTU.md`](../docs/INSTALL-UBUNTU.md).
 
 ```
 packaging/
+├── install.sh                # Ein-Befehl-Installation: Abhängigkeiten, Repository,
+│                             # Vhost, TLS, Firewall, Timer — führt durch die Fragen
 ├── build-deb.sh              # baut dist/kodimans-panel_<version>_<arch>.deb
 ├── smoke-test.sh             # prüft eine Installation (CI + echter Server)
 ├── lifecycle-test.sh         # prüft Upgrade und purge über einer Installation
@@ -50,6 +52,49 @@ packaging/
     ├── kodimans-ddns.service # oneshot, spricht mit der IONOS-DNS-API
     └── kodimans-ddns.timer   # alle 5 Minuten, wird nicht aktiviert
 ```
+
+## Installation in einem Schritt
+
+`install.sh` ist für den Betreiber gedacht, nicht für den Bau: es trägt das
+Repository ein (mit Fingerprint-Vergleich gegen
+`84E59B6FC4ABC13A66E6877638D2F1971AF657DF`), installiert Paket und gewählte
+Zusatzpakete, legt den UI-Vhost an, holt auf Wunsch ein Let's-Encrypt-Zertifikat
+(certbot, inklusive Erneuerungs-Hook) und prüft am Ende `panelctl doctor` und
+`/healthz`. Anleitung, Optionen und die Grenzen: `docs/INSTALL-UBUNTU.md` §0.
+
+```bash
+sudo ./packaging/install.sh --dry-run          # jeden Schritt zeigen, nichts schreiben
+sudo ./packaging/install.sh                    # führt durch die Fragen
+sudo ./packaging/install.sh --mode http --yes  # unbeaufsichtigt, nur HTTP
+```
+
+Vier Eigenschaften, die es von einem Wegwerf-Skript unterscheiden:
+
+* **`--dry-run` schreibt wirklich nichts.** Ein Testlauf auf einer bestehenden
+  Installation vergleicht ein Tar-Manifest von `/etc/kodimans`,
+  `/etc/nginx/sites-*`, `/etc/letsencrypt/renewal-hooks`, `/etc/apt/sources.list.d`
+  und `/usr/share/keyrings` samt ufw-Regeln, Zeitzone und Timer-Zustand vorher
+  und nachher. Der erste Entwurf fiel dabei durch: der certbot-Hook wurde
+  angelegt, obwohl `--dry-run` gesetzt war.
+* **Kein Konto, kein Passwort.** Das erste Admin-Konto entsteht im Browser unter
+  `/setup`; `panelctl account password` ruft das Skript nie auf.
+* **Ein angepasster Vhost bleibt.** Weicht
+  `/etc/nginx/sites-available/kodimans-panel-ui` von beiden Vorlagen ab (echte
+  Client-IP hinter einem NAS-Proxy, zusätzliche Ports), wird gefragt; ohne
+  Antwort bleibt er stehen, `--replace-vhost` ersetzt ihn und legt vorher eine
+  Sicherung an. Scheitert danach `nginx -t`, wird die Sicherung automatisch
+  zurückgespielt.
+* **Ohne Terminal wird nicht geschrieben.** Kommt das Skript aus einer Pipe,
+  liest es die Fragen von `/dev/tty`; geht auch das nicht, endet es mit
+  Exit-Code 2, bevor der erste Schreibzugriff passiert — dieselbe Regel wie bei
+  `panelctl account password`.
+
+Veröffentlicht wird die Datei mit dem Repository: `build-repo.sh` kopiert
+`install.sh` in die Wurzel des Baums, damit die Ein-Zeilen-Installation
+(`curl … | sudo bash`) von derselben Herkunft kommt wie der Schlüssel, den sie
+prüft. CI prüft, was ohne laufendes Panel prüfbar ist: `shellcheck`, `--help`,
+die Exit-Codes 2 für unbekannte Angaben und ein vollständiger `--dry-run` über
+alle Schritte.
 
 ## Bauen
 

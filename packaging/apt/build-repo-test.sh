@@ -216,6 +216,17 @@ rc=0
 check "a script outside the tree finds its template" test "$rc" -eq 0
 check "an outside tree publishes the page" test -s "$w/r8/index.html"
 
+printf '==> the installer\n'
+# The one-liner the docs advertise fetches install.sh from this root, so it has
+# to be in the published tree and executable - and it must stay out of Release
+# for the same reason as index.html: apt fetches below dists/ only.
+check "the published root gets install.sh" test -s "$w/r2/install.sh"
+check "install.sh is executable" \
+  test -n "$(find "$w/r2/install.sh" -maxdepth 0 -perm -755)"
+check "install.sh stays out of Release" \
+  test -z "$(grep 'install\.sh' "$w/r2/dists/stable/Release" || true)"
+check "a tree without install.sh still builds" test -s "$w/r8/index.html"
+
 printf '==> permissions\n'
 # The tree is served by a webserver as another user. An operator with a strict
 # umask must not end up publishing 0600 files: the signature would verify here
