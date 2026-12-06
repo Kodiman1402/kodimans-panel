@@ -54,7 +54,10 @@ Jobs grün** (`rustfmt`, `clippy`, `msrv`, `secret scan (gitleaks)`,
 weil shellcheck 0.9 im CI den `cleanup`-Rumpf des neuen Abnahmeskripts für
 unerreichbar hält (SC2317), während 0.11 lokal nur die ungenutzte Funktion
 meldet (SC2329) — beide Codes stehen seither in derselben `disable`-Zeile, der
-Tag wurde nach dem Fix neu gesetzt (öffentlicher Stand `0b92e70`). Die VM
+Tag wurde nach dem Fix neu gesetzt (öffentlicher Stand `0b92e70`); der rote
+Lauf ist am 6.12.2026 auf Wunsch des Betreibers gelöscht, weil er sich nicht
+wiederholen lässt (siehe unten) und die Actions-Seite sonst den Tag falsch
+darstellt — gültig ist `47605715632`. Die VM
 meldete dazu `verify-vm.sh` 47 Checks und `verify-waves.sh` „all 9
 measurement(s) passed“, das Release stand seit 04:07:06 UTC mit Tarball
 1.702.474 Bytes (`a0bf5494…`). Vorher
@@ -680,11 +683,12 @@ angestoßen wurde, und verweigert danach den Checkout mit `The ref
 'refs/tags/v0.3.9' does not point to the expected commit 'f45df1a4…'. The ref
 may have been updated after the workflow was triggered.` — der Lauf bleibt rot,
 egal wie oft man ihn wiederholt (so am 6.12.2026 um 06:45 passiert, Lauf
-`47604874625`, Versuch 2). Ein solcher Lauf ist Geschichte: stehen lassen, im
-`docs/WORKLOG.md` den gültigen Lauf daneben nennen, nicht löschen und
-nicht erneut starten. Praktisch heißt das: erst `main` grün (und `shellcheck`
-lokal), dann taggen; ein Fix kommt in den Tag, bevor der Lauf des alten Stands
-überhaupt fertig ist.
+`47604874625`, Versuch 2). Ein solcher Lauf ist Geschichte: nicht erneut
+starten. Er lässt sich löschen (Actions → Lauf → *Delete run*), dann muss der
+Befund hier und im `docs/WORKLOG.md` stehen, weil die Laufnummer nichts mehr
+findet — am 6.12.2026 ist das so gemacht worden. Praktisch heißt das: erst
+`main` grün (und `shellcheck` lokal), dann taggen; ein Fix kommt in den Tag,
+bevor der Lauf des alten Stands überhaupt fertig ist.
 
 Erst danach: Release-Notes aus `CHANGELOG.md`, `.deb` und Tarball anhängen.
 Anhänge nicht aus dem Arbeitsbaum, sondern aus einem sauberen Checkout des Tags
