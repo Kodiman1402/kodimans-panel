@@ -478,7 +478,10 @@ Entwurf eines anderen braucht.
 * **Testkonto `DeepSeek` (admin)** trägt seit dem 5.12.2026 ein neues Passwort
   für den Live-Test; es steht in `/root/panel-test-notes.txt` (0600) auf dem
   Host, **nicht** in diesem Repository. Ändern mit
-  `printf '%s\n' 'NEUES' | panelctl account password DeepSeek --stdin`.
+  `printf '%s\n' 'NEUES' | panelctl account password DeepSeek --stdin --yes`
+  (ohne `--yes` verweigert der Befehl, sobald kein Terminal da ist).
+  `Kodiman` ist das Konto des Betreibers: sein Passwort wird **nicht** gesetzt,
+  ohne dass er es selbst tut.
 * **Kein `.git` auf dem Host.** Updates laufen aus dem APT-Repository;
   `./packaging/build-deb.sh` braucht kein Git, ein GitHub-Deploy-Key wäre der
   saubere Weg für eigene Builds.

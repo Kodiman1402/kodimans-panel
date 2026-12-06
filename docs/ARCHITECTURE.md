@@ -193,6 +193,12 @@ direkt in `panel.db`:
    wiederhergestellt (Modus `0600`). Angelegt wird nie eine Datenbank
    (`create_if_missing(false)`), sonst hinterließe ein falscher `--config`-Pfad
    eine leere Datei, die die UI anschließend migriert.
+6. Vor dem Schreiben steht die Rückfrage: an einem Terminal `Type yes to
+   continue`, in einem Skript `--yes`. Ohne beides verweigert der Befehl
+   (`confirmation()` in `panel-cli/src/main.rs`), denn ein Reset sperrt aus, wer
+   das alte Passwort kennt — er darf nicht als Nebenwirkung eines halb
+   getippten Befehls passieren. Ein unbekannter Kontoname läuft in die
+   Fehlermeldung von `set_password` („no account …“), nicht in die Rückfrage.
 
 ## Zwei-Faktor-Anmeldung
 

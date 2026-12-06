@@ -1,6 +1,7 @@
 //! `panelctl` — administrative CLI (doctor, ping, render, sites, deploys,
 //! updates).
 
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -214,12 +215,18 @@ enum AccountAction {
     ///
     /// Use this when nobody can log in any more: it needs root and the panel
     /// database, not a session. The same password rules as the login form apply.
+    ///
+    /// The reset locks out whoever knows the old password, so a terminal asks
+    /// first and a script has to say `--yes`: a pipe is not consent.
     Password {
         /// Username, as shown by `panelctl account list`
         username: String,
         /// Read the password from stdin instead of prompting (for scripts)
         #[arg(long)]
         stdin: bool,
+        /// Skip the confirmation — for scripts that really mean to reset it
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
 }
 
@@ -1290,7 +1297,12 @@ async fn account(config: Config, action: AccountAction) -> Result<()> {
             }
             println!("\nreset a password: panelctl account password <username>");
         }
-        AccountAction::Password { username, stdin } => {
+        AccountAction::Password {
+            username,
+            stdin,
+            yes,
+        } => {
+            confirm_reset(&config, &username, yes).await?;
             let password = accounts::read_password(stdin)?;
             let revoked = accounts::set_password(&config, &username, &password).await?;
             println!("password for `{username}` changed, {revoked} session(s) revoked");
@@ -1298,6 +1310,72 @@ async fn account(config: Config, action: AccountAction) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `account password` may write, has to ask, or has to refuse.
+#[derive(Debug, PartialEq, Eq)]
+enum Confirmation {
+    /// `--yes` was given: the caller said it wants this.
+    Given,
+    /// No `--yes`, but a terminal is there to ask on.
+    Ask,
+    /// No `--yes` and no terminal: refuse. A pipe is not consent.
+    Refuse,
+}
+
+fn confirmation(yes: bool, stdin_is_terminal: bool) -> Confirmation {
+    match (yes, stdin_is_terminal) {
+        (true, _) => Confirmation::Given,
+        (false, true) => Confirmation::Ask,
+        (false, false) => Confirmation::Refuse,
+    }
+}
+
+/// The answer that lets the reset through: `yes`, `y`, `ja` or `j`.
+fn answer_is_yes(answer: &str) -> bool {
+    matches!(answer.trim(), "yes" | "y" | "ja" | "j")
+}
+
+/// Ask before a reset overwrites a password nobody handed to us.
+///
+/// A reset revokes every session and locks out whoever knows the old password,
+/// so it must never happen as a side effect of a half-typed command: `--yes` in
+/// a script, a typed `yes` on a terminal, nothing otherwise. A name that is not
+/// in the account list is left to `set_password`, which reports it.
+async fn confirm_reset(config: &Config, username: &str, yes: bool) -> Result<()> {
+    let role = accounts::list(config)
+        .await?
+        .into_iter()
+        .find(|entry| entry.username == username)
+        .map(|entry| entry.role);
+    let Some(role) = role else {
+        return Ok(());
+    };
+
+    match confirmation(yes, std::io::stdin().is_terminal()) {
+        Confirmation::Given => Ok(()),
+        Confirmation::Refuse => bail!(
+            "refusing to reset the password of `{username}` ({role}) without \
+             confirmation: it revokes its sessions and locks out whoever knows \
+             the old one. Pass --yes when that is what you want — or ask the \
+             account's owner for the password instead of replacing it."
+        ),
+        Confirmation::Ask => {
+            eprint!(
+                "Reset the password of `{username}` ({role}) and revoke its \
+                 sessions? Type `yes` to continue: "
+            );
+            let mut answer = String::new();
+            std::io::stdin()
+                .read_line(&mut answer)
+                .context("cannot read the confirmation")?;
+            if answer_is_yes(&answer) {
+                Ok(())
+            } else {
+                bail!("aborted, nothing changed")
+            }
+        }
+    }
 }
 
 fn build_spec(
@@ -2477,5 +2555,51 @@ mod tests {
         ));
         // A release name is never optional: guessing one would be a rollback.
         assert!(Cli::try_parse_from(["panelctl", "release", "activate", "demo"]).is_err());
+    }
+
+    /// A password reset locks somebody out, so `--yes` has to be typed out; a
+    /// pipe alone is never consent (this is the 6.12.2026 lesson: a script
+    /// reset the owner's password to get a login for a test run).
+    #[test]
+    fn a_reset_without_a_terminal_needs_yes() {
+        assert_eq!(confirmation(false, false), Confirmation::Refuse);
+        assert_eq!(confirmation(true, false), Confirmation::Given);
+        assert_eq!(confirmation(false, true), Confirmation::Ask);
+        assert_eq!(confirmation(true, true), Confirmation::Given);
+    }
+
+    /// Only an explicit yes passes; an empty line, `n` or anything else stops.
+    #[test]
+    fn only_a_typed_yes_confirms_a_reset() {
+        for answer in ["yes", "y", "ja", "j", "yes\n", "  ja \r\n"] {
+            assert!(answer_is_yes(answer), "{answer:?} must confirm");
+        }
+        for answer in ["", "\n", "n", "no", "nein", "yess", "ja bitte", "0"] {
+            assert!(!answer_is_yes(answer), "{answer:?} must not confirm");
+        }
+    }
+
+    /// The flag reaches the parser, and two spellings exist because scripts
+    /// read better with `-y`.
+    #[test]
+    fn account_password_takes_yes_in_both_spellings() {
+        assert!(matches!(
+            parse(&["panelctl", "account", "password", "admin", "--yes"]),
+            Command::Account {
+                action: AccountAction::Password { yes: true, .. },
+            }
+        ));
+        assert!(matches!(
+            parse(&["panelctl", "account", "password", "admin", "-y"]),
+            Command::Account {
+                action: AccountAction::Password { yes: true, .. },
+            }
+        ));
+        assert!(matches!(
+            parse(&["panelctl", "account", "password", "admin"]),
+            Command::Account {
+                action: AccountAction::Password { yes: false, .. },
+            }
+        ));
     }
 }

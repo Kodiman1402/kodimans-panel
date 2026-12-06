@@ -4,6 +4,20 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionierung nach
 [SemVer](https://semver.org/lang/de/).
 
+## [Unveröffentlicht]
+
+### Geändert
+
+* **`panelctl account password` setzt kein Passwort mehr nebenbei.** Ein Reset
+  hebt alle Sitzungen des Kontos auf und sperrt aus, wer das alte Passwort
+  kennt — am Terminal fragt der Befehl deshalb vorher (`Type yes to continue`),
+  und in einem Skript oder einer Pipe verweigert er ohne `--yes` (`-y`). Die
+  Rückfrage steht **vor** der Passworteingabe und **vor** jedem Schreibzugriff;
+  ein unbekannter Kontoname läuft weiter in die bisherige Meldung. Anlass: am
+  6.12.2026 setzte ein Abnahmelauf das Passwort des Betreiberkontos zurück,
+  statt danach zu fragen. Die Tests decken die Wahrheitstabelle
+  (`confirmation()`) und die anerkannten Antworten ab.
+
 ## [0.4.0] - 6.12.2026
 
 ### Hinzugefügt
@@ -3080,7 +3094,8 @@ Erster Stand, der als Paket auf Ubuntu 24.04 installierbar ist.
 <!-- Vergleichslinks: nur für Versionen, die im öffentlichen Repository einen
      Tag haben. 0.1.0/0.1.1 liegen als .deb im APT-Repository, aber ohne Tag;
      0.1.3 bis 0.1.7 und 0.1.10 bis 0.1.12 waren interne Stände. -->
-[Unveröffentlicht]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.9...HEAD
+[Unveröffentlicht]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.9...v0.4.0
 [0.3.9]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.8...v0.3.9
 [0.3.8]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.6...v0.3.7

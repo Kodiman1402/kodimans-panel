@@ -31,6 +31,15 @@ destroy-vm.sh ──qm──▶ VM + Snippet löschen
 | `destroy-vm.sh` | Proxmox-Host (root) | VM inklusive Disks und Snippet entfernen |
 | `cloud-init/user-data.tmpl` | – | Vorlage: User `ubuntu`, SSH-Keys, Pakete, `qemu-guest-agent` |
 
+**Eine Regel für alle Läufe:** ein Kontopasswort auf der Test-VM wird
+**nie** per `panelctl account password` gesetzt, um sich anzumelden. Wer das
+Passwort nicht hat, fragt den Inhaber (die Testkonten `DeepSeek`/`accept-w25`
+stehen in `/root/panel-test-notes.txt`, `0600`); das Betreiberkonto `Kodiman`
+bleibt unangetastet. Ein Reset sperrt den Inhaber aus, hebt alle seine Sitzungen
+auf und ist am 6.12.2026 genau so passiert — seitdem fragt der Befehl nach
+(`--yes` nötig, sobald kein Terminal da ist). Fehlt ein Passwort für einen
+Abnahmelauf, ist das ein Grund anzuhalten, nicht ein Grund, eines zu setzen.
+
 ## 1. Voraussetzungen
 
 * Proxmox VE 8.x mit root-Zugang (die Skripte rufen `qm`, `pvesm`, `sha256sum`)

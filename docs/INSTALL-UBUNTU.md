@@ -1282,13 +1282,17 @@ denselben Regeln wie das Formular:
 
 ```bash
 sudo panelctl account list                          # welcher Kontoname?
-sudo panelctl account password admin                # zweimal, ohne Echo
-printf '%s\n' 'Neues-langes-Passwort' | sudo panelctl account password admin --stdin
+sudo panelctl account password admin                # fragt nach, dann zweimal, ohne Echo
+printf '%s\n' 'Neues-langes-Passwort' | sudo panelctl account password admin --stdin --yes
 ```
 
-Alle Sitzungen dieses Kontos werden dabei aufgehoben (ein offener Browser landet
-auf der Anmeldung), und der Vorgang steht als `account_password_reset` im
-Audit-Log. Ein Neustart von `panel-web` ist nicht nötig.
+Der Befehl setzt niemandem nebenbei ein Passwort: am Terminal fragt er vorher
+nach („Type `yes` to continue“), und ohne Terminal (Skript, Pipe) verweigert er
+ohne `--yes`. Wer das Passwort eines anderen Kontos nicht kennt, fragt den
+Inhaber — er ersetzt es nicht. Alle Sitzungen dieses Kontos werden danach
+aufgehoben (ein offener Browser landet auf der Anmeldung), und der Vorgang steht
+als `account_password_reset` im Audit-Log. Ein Neustart von `panel-web` ist
+nicht nötig.
 
 **Backup** — das Paket sichert nichts von selbst, bringt aber den Helfer mit:
 

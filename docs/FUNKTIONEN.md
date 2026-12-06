@@ -182,7 +182,8 @@ Stand: 0.3.9 (6.12.2026).
 * `panelctl` — CLI: `doctor`, `ping`, `uptime`, `config`, `render`,
   `nginx-test`, `site apply`, `site remove`, `deploy zip`, `deploy git`,
   `release list|activate|remove`, `account list`, `account password`
-  (Passwort zurücksetzen ohne Login, hebt alle Sitzungen des Kontos auf),
+  (Passwort zurücksetzen ohne Login, hebt alle Sitzungen des Kontos auf; fragt am
+  Terminal nach, ohne Terminal nur mit `--yes`),
   `update status`, `update start panel|docker`, `update refresh`,
   `docker list`, `docker create`, `docker remove` (nur gestoppte Container aus
   der Allowlist), `docker images`, `docker pull`, `docker rmi`,
