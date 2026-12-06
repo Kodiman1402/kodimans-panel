@@ -1,11 +1,10 @@
 # Offene Punkte
 
-Stand **5.12.2026**, Arbeitsbaum **0.3.8** (auf dem Testhost liegt derselbe
-Stand als lokaler Bau, darüber das veröffentlichte 0.3.7; die Einzelheiten
-stehen in Abschnitt 6. Der
-Import eines eigenen Zertifikats, die
-dns-01-Challenge für Wildcards und die Installation einer PHP-Erweiterung sind
-dort am 5.12.2026 abgenommen —
+Stand **5.12.2026**, Version **0.3.8 veröffentlicht** (auf dem Testhost liegt
+sie aus dem eigenen, signierten APT-Repository, per `apt-get install
+--reinstall` geholt — die Einzelheiten stehen in Abschnitt 6; der Import eines
+eigenen Zertifikats, die dns-01-Challenge für Wildcards und die Installation
+einer PHP-Erweiterung sind dort am 5.12.2026 abgenommen —
 [`ABNAHME-ZERTIFIKAT-IMPORT.md`](ABNAHME-ZERTIFIKAT-IMPORT.md) §7,
 [`ABNAHME-DNS01.md`](ABNAHME-DNS01.md) §9). Diese Datei ist die Abhakliste:
 was gebaut **und belegt** ist
@@ -305,20 +304,18 @@ Entwurf eines anderen braucht.
 
 ## 6. Zustand der Installation (für den nächsten Lauf)
 
-* **Version 0.3.8 ist auf dem Testhost installiert** — ein lokaler Bau aus dem
-  Arbeitsbaum (`push-and-test.sh --source` gegen `kodiman@203.0.113.120`,
-  installiert um 21:54 Ortszeit): `kodimans-panel_0.3.8_amd64.deb`,
-  11.587.116 Bytes, SHA-256 `fc92a7cc…`, gebaut im Gast mit cargo 1.100.1;
-  das Artefakt liegt als `dist/kodimans-panel_0.3.8_amd64.deb`, das Protokoll
-  als `/tmp/w25-run-038.log`. Der Lauf endet mit `VM test passed.`: Smoke-Test,
-  `verify-vm.sh` (**46 Checks, 0 Fehler**) und der Uptime-Drill
-  (`drill passed`) grün. **Am Paket selbst geprüft:** `paneld.service` trägt
-  `AmbientCapabilities=CAP_SETUID CAP_SETGID` (Zeile 87), die README im Paket
-  hat **0** Treffer für `](docs/` und keinen `docs/ARCHITECTURE.md`-Rest mehr
-  (nur die zwei nackten `ARCHITECTURE.md`, wie gewollt). `dpkg-query` meldet
-  `0.3.8`, `apt-cache policy` führt als Kandidaten weiter `0.3.7` — das Paket
-  ist **nicht** aus dem Repository, so bleibt der nächste
-  `apt-get install --reinstall` eine echte Prüfung des Repo-Stands.
+* **Version 0.3.8 ist veröffentlicht und auf dem Testhost installiert** — erst
+  als lokaler Bau aus dem Arbeitsbaum (Smoke-Test, `verify-vm.sh`, Drill grün,
+  Protokoll `/tmp/w25-run-038.log`), seit dem Release dann **aus dem eigenen
+  Repository**: `apt-get install --reinstall kodimans-panel=0.3.8`,
+  `apt-cache policy` (Kandidat `0.3.8`) und `dpkg-query` (`0.3.8`) stimmen
+  überein, und das Paket im apt-Cache trägt SHA-256 `4b6910fe…` — denselben wie
+  das Release-Artefakt (CI-Lauf `47596876901`, 11.583.934 Bytes); der
+  `gh-pages`-Stand ist `daede03` (21 Versionen im Pool). **Am Paket selbst
+  geprüft:** `paneld.service` trägt `AmbientCapabilities=CAP_SETUID CAP_SETGID`,
+  die README im Paket hat **0** Treffer für `](docs/` und keinen
+  `docs/ARCHITECTURE.md`-Rest mehr (nur die zwei nackten `ARCHITECTURE.md`, wie
+  gewollt); `verify-vm.sh` meldet danach **46 Checks, 0 Fehler**.
 * **Die Test-VM hat am 5.12.2026 den Lifecycle-Test hinter sich**
   (`lifecycle-test.sh --upgrade dist/kodimans-panel_0.3.8_amd64.deb --force`,
   vorher zurück auf 0.3.7): das Upgrade behält Vhost, Releases, `current` und

@@ -1,6 +1,31 @@
 # Release-Checkliste
 
-Stand: **0.3.7 veröffentlicht** (5.12.2026: das README im `.deb` verweist
+Stand: **0.3.8 veröffentlicht** (5.12.2026: Wellen 24 und 25 als Paket —
+„Datenbank anlegen“ fragt die Engine der **Site** statt der Seite, PostgreSQL
+legt Rolle und Datenbank so an, dass ein zweiter Klick repariert statt mit 422
+zu scheitern, und `paneld.service` bringt die fehlenden
+`AmbientCapabilities=CAP_SETUID CAP_SETGID` mit, ohne die jede
+PostgreSQL-Seite im Feld 422 antwortete). Das APT-Repository führt 21
+Versionen, zuletzt `0.3.8`, ausgeliefert als `gh-pages`-Commit `daede03`
+(`InRelease` vom 6.12.2026 02:16:01 UTC, `.deb` mit 11.583.934 Bytes,
+`4b6910fe…`); `packaging/apt/selftest.sh` auf der VM endet mit
+`OK: signed APT repository verified`, und `verify-published.sh --version 0.3.8
+--deb …` meldet gegen die echte URL `OK: published APT repository verified` —
+Signatur, Fingerprint der Startseite, `Packages(.gz)` gegen `InRelease`,
+Indexeintrag, Pool-Größe und SHA256 sowie Byte-Gleichheit mit dem `.deb`. Die
+Test-VM hat es danach per `apt-get install --reinstall` aus dem Repository
+geholt (`apt-cache policy`: Kandidat `0.3.8`, `dpkg-query`: `0.3.8`); das
+Paket in ihrem apt-Cache trägt denselben SHA-256 wie das Release-Artefakt, die
+Unit meldet `AmbientCapabilities=cap_setgid cap_setuid`, und `verify-vm.sh`
+meldet **46 Checks, 0 Fehler**. Release „Kodimans Server Panel 0.3.8“ ist seit
+02:19:00 UTC öffentlich (`draft=false`, `make_latest`, kein Prerelease) mit vier
+Assets — Tarball 1.695.008 Bytes (`93ece2a7…`), dessen `.sha256`, `.deb`
+(`4b6910fe…`) und `SHA256SUMS` (97 Bytes). Das `.deb` ist das CI-Artefakt des
+Tags (Lauf `47596876901`, Job `deb package + smoke test`); der Lauf ist mit
+**10 von 10 Jobs grün** (`rustfmt`, `clippy`, `msrv`,
+`secret scan (gitleaks)`, `cargo audit`, `test`, `deb package + smoke test`,
+`upgrade + purge`, `signed apt repository`, `source tarball`). Vorher **0.3.7**
+(5.12.2026: das README im `.deb` verweist
 nicht mehr auf Handbücher, die es dort nicht gibt — `build-deb.sh` schreibt
 die `docs/`-Verweise beim Stagen zu Code-Text um und bricht ab, wenn einer
 übrig bleibt; daneben zwei Korrekturen aus der zweiten Durchsicht, ein
@@ -79,9 +104,9 @@ noch ein alter Worker gab, und `shellcheck` 0.9 meldete `SC2015` in
 (1. Dezember 2026); die Tags `v0.2.1` (`fe18d9f`) und `v0.2.2` (`cb0812f`) liegen
 im öffentlichen Repository ohne eigene Release-Seite.
 Öffentlich wird je Release der Stand im Repository
-`Kodiman1402/kodimans-panel` abgelegt, getaggt als `v0.3.6` — der Commit
-`1b3d634` (Autor, Committer und Tagger geprüft: `Kodiman Himself
-<Kodiman1402@users.noreply.github.com>`; ein Klon unter dem Tag trägt 243
+`Kodiman1402/kodimans-panel` abgelegt, getaggt als `v0.3.8` — der Commit
+`ff3f9da` (Autor, Committer und Tagger geprüft: `Kodiman Himself
+<Kodiman1402@users.noreply.github.com>`; ein Klon unter dem Tag trägt 259
 Dateien, ohne `AGENTS.md` und ohne `docs/WORKLOG.md`). Commit und Tag brauchen
 **kein** `gh`, nur die Git-Credentials; `gh` ist erst für die Notizen, die Assets
 und das Veröffentlichen des Drafts nötig — und seit 0.3.4 auch, um das
@@ -90,7 +115,8 @@ an die Stelle von `build-deb.sh` tritt. Entwicklungshistorie und Betriebstagebuc
 bleiben im internen Repository. Doku-Commits auf dem öffentlichen `main` über dem
 Tag korrigieren nur den ausgelieferten Text; der Tag selbst bleibt stehen, damit
 Tag und Tarball unverändert bleiben (bei 0.3.4 war das `878c601`, bei 0.3.5
-`a78f7ad`, bei 0.3.6 der Commit mit dieser Checkliste).
+`a78f7ad`, bei 0.3.6 der Commit mit dieser Checkliste; 0.3.8 bekommt seinen
+Release-Absatz in einem Doku-Commit über dem Tag `ff3f9da`).
 Das `.deb` liegt im
 signierten APT-Repository
 (`https://kodiman1402.github.io/kodimans-panel-apt`, Fingerprint
