@@ -670,8 +670,19 @@ für denselben Zustand nur beide ungelesen lassen.
 installierte nginx akzeptiert, daß ein Paket installiert ist, oder daß die
 Datenbank in der Version öffnet, gegen die `panel-web` gebaut ist. Sie beweist,
 dass die Bytes da, vollständig und seit dem Deploy unverändert sind — und genau
-das ist die Frage, die ein Backup beantworten muss. Der VM-Lauf mit einem echten
-`www`-Archiv steht in [`OFFEN.md`](OFFEN.md) §2.
+das ist die Frage, die ein Backup beantworten muss.
+
+**Abnahme (6.12.2026).** Der VM-Lauf steht in [`WORKLOG.md`](WORKLOG.md) — und
+er hat den Entwurf korrigiert: die Probe wies **jedes** echte `tar`-Archiv ab,
+weil `clean_name` jeden Verzeichniseintrag verbot (`./`, `paneld/`, …; `tar -C …`
+`.`, Punkt am Zeilenanfang, schreibt sie). `clean_name` bekommt jetzt den
+Eintragstyp, drei Tests decken den Fall, und gegen die Archive der VM meldet die
+Probe vier Mal `Ok` — der Fix selbst ist 0.3.9 (Detail:
+[`../CHANGELOG.md`](../CHANGELOG.md) `[0.3.9]` „Behoben“). Die acht Abnahmeschritte
+((1) erster Lauf, (2) Journalzeile, (3) `busy` bei parallelen Läufen, (4)–(5)
+Befunde, (6) Warnung ab acht Tagen, (7) Knopf während eines Laufs, (8)
+`probe_busy` und `/audit`) sind am 6.12.2026 gefahren;
+`packaging/proxmox/acceptance-wave18.sh` wiederholt sie.
 
 ## Welle 19 — Remote-Kopien verschlüsseln (`age`) (5.12.2026) — **fertig**
 

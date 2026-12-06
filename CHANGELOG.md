@@ -20,8 +20,9 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
   Zeile `restore probe started` schrieb allein der wöchentliche Loop. Jetzt
   schreibt `backups::probe_start` sie für jeden Start (mit dem geprüften
   Verzeichnis), sodass `journalctl -u paneld` auch bei einem großen Archiv
-  zeigt, dass gerade geprüft wird — genau das verlangt die Abnahme in
-  [`docs/OFFEN.md`](docs/OFFEN.md) §2.
+  zeigt, dass gerade geprüft wird — genau das verlangt die Abnahme
+  ([`docs/ROADMAP.md`](docs/ROADMAP.md) § „Welle 18“, am 6.12.2026 gefahren;
+  damals `docs/OFFEN.md` §2).
 
 ### Behoben
 
@@ -32,7 +33,8 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
   erzeugte Archiv. Auf der Test-VM stand `backup-probe.json` deshalb seit dem
   5.12.2026 auf `ok: false` mit vier „unsicherer Pfad“-Zeilen, `sites: 0`,
   `releases: 0`, und der wöchentliche Loop verschickte den Alarm
-  `backup-probe`; die Abnahme aus [`docs/OFFEN.md`](docs/OFFEN.md) §2 („vier
+  `backup-probe`; die Abnahme (heute [`docs/ROADMAP.md`](docs/ROADMAP.md)
+  § „Welle 18“, damals `docs/OFFEN.md` §2: „vier
   Zeilen `ok`, danach `passed“) war so nicht erreichbar. Gefunden am 6.12.2026
   mit `verify-waves.sh`, also **nach** dem Release — der Unit-Test hatte die
   Lücke nicht, weil seine Fixtures nur Datei- und Symlink-Einträge schrieben
@@ -45,6 +47,15 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
   Verzeichniseintrag von Hand; ohne den Fix sind drei Tests rot. Gegen die
   echten Archive der Test-VM vom 6.12.2026 (`nginx-sites`, `paneld-etc`, `www`
   und `panel-*.db`) meldet die Probe danach vier Mal `Ok`.
+* **Der CI-Job `deb package + smoke test` scheiterte an shellcheck 0.9.** Er
+  prüft `packaging/proxmox/*.sh` mit dem shellcheck aus Ubuntu 24.04 (0.9),
+  lokal stand 0.11, und die beiden sind sich über `cleanup()` in
+  `acceptance-wave18.sh` uneinig: 0.9 kann dem `trap` nicht folgen und meldet
+  den Rumpf als unerreichbar (SC2317), 0.11 sieht die Referenz und meldet nur
+  die ungenutzte Funktion (SC2329). Die Zeile schaltet jetzt beide ab
+  (`# shellcheck disable=SC2317,SC2329`), damit das Skript mit beiden
+  Versionen grün ist; der Tag `v0.3.9` war mit dem ersten Lauf rot und wurde
+  nach dem Fix neu gesetzt.
 
 ## [0.3.8] - 5.12.2026
 

@@ -726,7 +726,7 @@ mitbringt. Was sich geändert hat, steht in [`CHANGELOG.md`](CHANGELOG.md):
 | 15 | Domain-Ampel und CAA-Präflight (`/sites/{slug}/check`) | fertig (Code); VM-Abnahme gegen echtes DNS offen |
 | 16 | Cron-Gesundheit je Job (`flock`, Start-/Endmarker, Alarm) | fertig (Code); VM-Abnahme mit echtem cron offen |
 | 17 | Traffic-Kontingent je Site (Monatssumme, Warnung bei 80 %/100 %) | fertig (Code); VM-Abnahme mit echtem Traffic offen |
-| 18 | Restore-Probe (wöchentlich, Prüfsummen des aktiven Releases, Alarm) | fertig (Code); VM-Abnahme mit echtem Backup offen |
+| 18 | Restore-Probe (wöchentlich, Prüfsummen des aktiven Releases, Alarm) | fertig; auf der Test-VM abgenommen (`acceptance-wave18.sh`, `verify-waves.sh`) |
 | 19 | Remote-Kopien verschlüsseln (`age`, `[backup] age_recipient`) | fertig (Code); VM-Abnahme mit echtem Ziel offen |
 | 20 | Zweiter Faktor als Pflicht für Admins (`require_2fa_for_admins`) | fertig (Code); VM-Abnahme offen |
 | 21 | Certificate-Transparency-Monitor (`crt.sh`, Karte auf `/certificates`) | fertig (Code); VM-Abnahme mit Netz offen |

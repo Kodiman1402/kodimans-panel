@@ -1,15 +1,45 @@
 # Release-Checkliste
 
-> **0.3.9 ist im Arbeitsbaum vorbereitet, nicht veröffentlicht** (6.12.2026):
-> die Restore-Probe hielt jedes echte `tar`-Backup für einen Angriff
-> (`clean_name` verbot jeden Verzeichniseintrag, also jedes von `panel-backup`
-> erzeugte Archiv), jeder Start der Probe steht jetzt im Journal, und
+> **0.3.9 ist veröffentlicht** (6.12.2026): die Restore-Probe hielt jedes echte
+> `tar`-Backup für einen Angriff (`clean_name` verbot jeden Verzeichniseintrag,
+> also jedes von `panel-backup` erzeugte Archiv), jeder Start der Probe steht
+> jetzt im Journal, und
 > [`../packaging/proxmox/acceptance-wave18.sh`](../packaging/proxmox/acceptance-wave18.sh)
-> fährt die Abnahme der Welle 18. Tag, CI-Paket und signiertes Repository folgen
-> nach dieser Checkliste; die Abschnitte unten beschreiben weiter **0.3.8** als
-> den ausgelieferten Stand.
+> fährt die Abnahme der Welle 18 — deren Handarbeitsschritte (busy, Alter,
+> Knopf, `/audit`) sind am 6.12.2026 auf der VM gefahren. Die Abschnitte unten
+> beschreiben den Weg dorthin und 0.3.8 als den Stand davor.
 
-Stand: **0.3.8 veröffentlicht** (5.12.2026: Wellen 24 und 25 als Paket —
+Stand: **0.3.9 veröffentlicht** (6.12.2026: der Fix an der Restore-Probe als
+Paket, dazu die Startzeile im Journal und das Abnahmeskript der Welle 18). Das
+APT-Repository führt 22 Versionen, zuletzt `0.3.9`, ausgeliefert als
+`gh-pages`-Commit `0ce14ef` des Repository-Repos (`InRelease` vom 6.12.2026
+04:05:16 UTC, `.deb` mit 11.586.230 Bytes, `71581a12…`); `packaging/apt/selftest.sh`
+auf der VM endet mit `OK: signed APT repository verified`, und
+`verify-published.sh --version 0.3.9 --deb …` meldet gegen die echte URL
+`OK: published APT repository verified` — Signatur, Fingerprint der Startseite,
+`Packages(.gz)` gegen `InRelease`, Indexeintrag, Pool-Größe und SHA256 sowie
+Byte-Gleichheit mit dem `.deb`. Die Test-VM hat es danach per
+`apt-get install --reinstall` aus dem Repository geholt (`apt-cache policy`:
+Kandidat `0.3.9`, `dpkg-query`: `0.3.9`); das Paket in ihrem apt-Cache trägt
+denselben SHA-256 wie das Release-Artefakt, `verify-vm.sh` meldet **47 Checks,
+0 Fehler** und `verify-waves.sh` „all 9 measurement(s) passed“. Vorher auf
+derselben VM der Lifecycle `0.3.8 → 0.3.9` mit `apt-get install` des
+CI-Pakets: Conffile-Hash, beide Vhosts, `current`, Zahl der Releases und
+`/healthz` unverändert, beide Units aktiv — die Purge-Hälfte bleibt dem CI-Job
+`upgrade + purge`, weil ein Purge die auf der VM abgenommenen Sites und Konten
+löschen würde. Release „Kodimans Server Panel 0.3.9“ ist seit 04:07:06 UTC
+öffentlich (`draft=false`, `make_latest`, kein Prerelease) mit vier Assets —
+Tarball 1.702.474 Bytes (`a0bf5494…`), dessen `.sha256`, `.deb` (`71581a12…`)
+und `SHA256SUMS` (97 Bytes). Das `.deb` ist das CI-Artefakt des Tags (Lauf
+`47605715632`, Job `deb package + smoke test`); der Lauf ist mit **10 von 10
+Jobs grün** (`rustfmt`, `clippy`, `msrv`, `secret scan (gitleaks)`,
+`cargo audit`, `test`, `deb package + smoke test`, `upgrade + purge`,
+`signed apt repository`, `source tarball`). Der erste Tag-Lauf (`47604874625`)
+war rot: shellcheck 0.9 im CI hält den `cleanup`-Rumpf des neuen
+Abnahmeskripts für unerreichbar (SC2317), lokal meldet 0.11 nur die ungenutzte
+Funktion (SC2329) — beide Codes stehen jetzt in derselben `disable`-Zeile, der
+Tag wurde nach dem Fix neu gesetzt (öffentlicher Stand `0b92e70`). Vorher
+**0.3.8** (5.12.2026: Wellen 24 und 25 als Paket —
 „Datenbank anlegen“ fragt die Engine der **Site** statt der Seite, PostgreSQL
 legt Rolle und Datenbank so an, dass ein zweiter Klick repariert statt mit 422
 zu scheitern, und `paneld.service` bringt die fehlenden

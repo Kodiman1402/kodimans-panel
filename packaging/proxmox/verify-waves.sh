@@ -7,7 +7,8 @@
 # `verify-vm.sh` answers "did the machine come back the way it went down" —
 # units, sockets, firewall, nginx. This answers a different question: do the
 # things that were only ever tested with `cargo test` actually exist on this
-# host? Each section is one entry of `docs/OFFEN.md` §2, and each line is a
+# host? Each section is one entry of `docs/OFFEN.md` — §2 while it waits for
+# acceptance, §1 and `docs/ROADMAP.md` once it has been accepted — and each line is a
 # statement that is either true or not:
 #
 #   ok    measured and right
