@@ -838,6 +838,36 @@ git log -1 --format='%an <%ae>%n%cn <%ce>'
 Der annotierte Tag trägt dieselbe Identität als Tagger — vor dem Tag also
 dieselbe Kontrolle.
 
+Die Kontrolle oben deckt nur Commits ab, die **lokal** entstehen. Ein
+Squash-Merge über die Weboberfläche oder `gh pr merge --squash` legt den Commit
+bei GitHub an, und dort zählt die **primäre** Adresse des Kontos: sie wird
+`%ae`, `%ce` wird `GitHub <noreply@github.com>`, und der Commit gilt als
+*Verified*, weil GitHub ihn signiert — die `git config` im Checkout greift
+dabei nicht. Am 6.12.2026 stand so `ungatonga@t-online.de` in `main`
+(`99d359c`, der Squash des Lockfile-PR), während die acht Commits davor
+`…@users.noreply.github.com` trugen.
+
+```bash
+git config user.name "Kodiman Himself"
+git config user.email "Kodiman1402@users.noreply.github.com"
+git rev-parse HEAD^{tree}                                  # vor dem Amend
+git commit --amend --no-edit \
+  --author='Kodiman Himself <Kodiman1402@users.noreply.github.com>'
+git log -1 --format='%an <%ae>%n%cn <%ce>%n%T'             # Baum vergleichen
+git push --force-with-lease=main:99d359c origin HEAD:main
+```
+
+Das geht nur, solange nichts auf dem Commit steht (kein Tag, kein Release):
+Baum und Parent bleiben beim Amend gleich, das Ergebnis war `cf5f523`, und der
+CI-Lauf auf dem alten SHA bricht per `concurrency` ab und lässt sich löschen.
+Auf der PR-Seite bleibt `99d359c` trotzdem als „merged commit“ stehen — das Feld
+ist eingefroren und zeigt danach ins Leere. Ein Commit unter einem
+veröffentlichten Tag ist so **nicht** zu reparieren. Vorsorge: im Konto
+*Settings → Emails* „Keep my email addresses private“ und „Block command line
+pushes that expose my email“ setzen, dann nehmen auch Merges über die
+Oberfläche die noreply-Adresse; oder lokal `git merge --squash` und selbst
+pushen, dann greift die Prüfung oben.
+
 Getaggt wird also im öffentlichen Checkout, nicht im Arbeitsstand — ein Tag im
 internen Repository zeigt auf Commits, die niemand außerhalb sehen kann.
 
