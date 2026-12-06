@@ -871,7 +871,11 @@ sieht nach einem Netzfehler aus, ist aber ein vergessener Lock. Am 6.12.2026
 traf es den ersten `v0.4.1`-Lauf (`47623370241`). `cargo check --offline
 --workspace` (oder `cargo metadata`) schreibt die sechs Workspace-Einträge neu;
 danach `git status` und der Blick ins Commit: der Lock gehört in dasselbe
-Commit wie die Version.
+Commit wie die Version. Der CI-Job `lockfile` prüft das jetzt bei jedem Push mit
+`cargo metadata --locked --format-version 1` und schlägt mit derselben Meldung
+fehl — auf `main`, also vor dem Tag. Er ist der einzige, der es merkt: `fmt` und
+`installer` bauen gar nicht, und `clippy`, `test` und `msrv` bauen ohne
+`--locked` und schreiben den Lock im Wegwerf-Checkout still um.
 
 Erst danach: Release-Notes aus `CHANGELOG.md`, `.deb` und Tarball anhängen.
 Anhänge nicht aus dem Arbeitsbaum, sondern aus einem sauberen Checkout des Tags
