@@ -674,6 +674,18 @@ Löschen löst auf GitHub die Verknüpfung zum Release, der Eintrag heißt danac
 unbedenklich, solange das Release ein Draft ist; ein veröffentlichtes Release
 sollte auf dem Tag bleiben, den die Clients gesehen haben.
 
+Was **nicht** geht: einen Lauf des alten Stands nach dem Verschieben neu
+starten. GitHub checkt einen Tag-Lauf gegen den Commit aus, für den er
+angestoßen wurde, und verweigert danach den Checkout mit `The ref
+'refs/tags/v0.3.9' does not point to the expected commit 'f45df1a4…'. The ref
+may have been updated after the workflow was triggered.` — der Lauf bleibt rot,
+egal wie oft man ihn wiederholt (so am 6.12.2026 um 06:45 passiert, Lauf
+`47604874625`, Versuch 2). Ein solcher Lauf ist Geschichte: stehen lassen, im
+[`WORKLOG.md`](WORKLOG.md) den gültigen Lauf daneben nennen, nicht löschen und
+nicht erneut starten. Praktisch heißt das: erst `main` grün (und `shellcheck`
+lokal), dann taggen; ein Fix kommt in den Tag, bevor der Lauf des alten Stands
+überhaupt fertig ist.
+
 Erst danach: Release-Notes aus `CHANGELOG.md`, `.deb` und Tarball anhängen.
 Anhänge nicht aus dem Arbeitsbaum, sondern aus einem sauberen Checkout des Tags
 bauen (`git archive` + `cargo build --release --locked`).
