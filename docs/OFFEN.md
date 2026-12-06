@@ -7,9 +7,14 @@ PNG-Konstante im Binary (`include_bytes!`, `GET /brand/icon.png`), damit keine
 Datei neben dem Programm fehlen kann und das Paket eine Datei je Unit bleibt
 (Tag-Lauf `47634813146`, 11 von 11 Jobs grün, `.deb` 11.699.852 Bytes
 `c4c09c67…`, `gh-pages` `beeb4c4` mit 26 Versionen, `verify-published.sh` grün,
-Release seit 09:56:03 UTC). Der Upgrade-Pfad lief im CI-Job `upgrade + purge`
-mit `0.4.3+lifecycle.1`; auf der Test-VM liegt weiter 0.4.2, ein Lauf dort steht
-noch aus. Davor **0.4.2**: die Vorlagen liegen unter
+Release seit 09:56:03 UTC). Der Upgrade lief auf der Test-VM von 0.4.2 aus dem
+eigenen Repository (`apt-get install kodimans-panel` → `0.4.3`): `paneld`,
+`panel-web` und `nginx` sind `active`, `verify-vm.sh --require
+ufw,panel-backup.timer` meldet **47 Prüfungen ohne Fehler**, und
+`/brand/icon.png` antwortet dort mit `200`, `image/png`,
+`private, max-age=86400` und 50.916 Bytes (SHA-256 `6ea043ae…`, bytegleich zum
+Baum). Offen ist an 0.4.3 nur noch ein Erstlauf von `install.sh` gegen die echte
+URL. Davor **0.4.2**: die Vorlagen liegen unter
 `/usr/share/kodimans-panel/examples` (der alte Pfad ist ein relativer Symlink,
 den `postinst` beim Upgrade nachzieht), und `paneld` startet auch dort, wo
 `/etc/mysql`, `/etc/php` und `/var/log/mysql` fehlen (Tag-Lauf `47629692778`,
