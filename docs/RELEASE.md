@@ -115,7 +115,7 @@ an die Stelle von `build-deb.sh` tritt. Entwicklungshistorie und Betriebstagebuc
 bleiben im internen Repository. Doku-Commits auf dem öffentlichen `main` über dem
 Tag korrigieren nur den ausgelieferten Text; der Tag selbst bleibt stehen, damit
 Tag und Tarball unverändert bleiben (bei 0.3.4 war das `878c601`, bei 0.3.5
-`a78f7ad`, bei 0.3.6 der Commit mit dieser Checkliste; 0.3.8 bekommt seinen
+`a78f7ad`, bei 0.3.6 der Commit mit dieser Checkliste; 0.3.8 bekam seinen
 Release-Absatz in einem Doku-Commit über dem Tag `ff3f9da`).
 Das `.deb` liegt im
 signierten APT-Repository
