@@ -4,6 +4,26 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionierung nach
 [SemVer](https://semver.org/lang/de/).
 
+## [0.4.4] - 6.12.2026
+
+### Behoben
+
+* **Die README im Paket nannte noch `0.4.2` als aktuellen Stand.** Beim Schnitt
+  auf 0.4.3 war die Doku im Baum schon nachgezogen, das `.deb` aber nicht neu
+  gebaut — im Feld las man also im Roadmap-Abschnitt der mitgelieferten
+  `/usr/share/doc/kodimans-panel/README.md` den alten Satz, während die
+  installierten Binaries `0.4.3` meldeten. Genau davor warnt `docs/RELEASE.md`
+  („Was tatsächlich ausgeliefert wurde, war dieses Artefakt bisher nicht“): alle
+  inhaltlichen Änderungen **vor** dem Paketbau committen. Dieser Schnitt holt es
+  nach und bringt deshalb außer der Doku nichts mit — kein Code, keine Unit,
+  keine Route.
+
+### Geändert
+
+* `docs/RELEASE.md` führt die 0.4.4 mit ihren Zahlen und die 0.4.3 als „Stand
+  davor“, `README.md` und `docs/OFFEN.md` nennen 0.4.4, und die Checkliste hält
+  den Lifecycle-Lauf 0.4.3 → 0.4.4 samt `verify-vm.sh` fest.
+
 ## [0.4.3] - 6.12.2026
 
 ### Neu
@@ -3191,6 +3211,7 @@ Erster Stand, der als Paket auf Ubuntu 24.04 installierbar ist.
 <!-- Vergleichslinks: nur für Versionen, die im öffentlichen Repository einen
      Tag haben. 0.1.0/0.1.1 liegen als .deb im APT-Repository, aber ohne Tag;
      0.1.3 bis 0.1.7 und 0.1.10 bis 0.1.12 waren interne Stände. -->
+[0.4.4]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.0...v0.4.1

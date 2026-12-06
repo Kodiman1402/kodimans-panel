@@ -1,18 +1,19 @@
 # Release-Checkliste
 
-> **0.4.3 ist veröffentlicht** (6.12.2026): das Panel trägt sein Maskottchen im
-> Kopf der Seitenleiste — als PNG-Konstante im Binary
-> (`crates/panel-web/src/brand.rs`, `include_bytes!`), ausgeliefert unter
-> `/brand/icon.png` auch ohne Sitzung (`image/png`,
-> `Cache-Control: private, max-age=86400`), darunter der Spendenlink zu Ko-fi;
-> das Paket bleibt eine Datei pro Unit, ein fehlendes Bild kann es nicht geben.
-> Tag-Lauf `47634813146` mit 11 von 11 grünen Jobs, `.deb` 11.699.852 Bytes
-> (`c4c09c67…`), `gh-pages` `beeb4c4` (26 Versionen), Release seit 09:56:03 UTC.
-> Belegt auf der Test-VM (Upgrade 0.4.2 → 0.4.3 aus dem eigenen Repository,
-> `verify-vm.sh` 47 Checks, `smoke-test.sh` und `lifecycle-test.sh` grün,
-> `/brand/icon.png` bytegleich zum Baum) und gegen die echte URL
-> (`verify-published.sh` grün, `install.sh` `31e7a86f…`, `--dry-run --yes`
-> Exit 0).
+> **0.4.4 ist geschnitten** (6.12.2026): ein reiner Doku-Schnitt ohne
+> Codeänderung. Die `README.md` im ausgelieferten 0.4.3-`.deb` nannte im
+> Roadmap-Abschnitt noch `0.4.2` als aktuellen Stand, weil der Nachzug damals
+> erst nach dem Paketbau in den Baum kam; 0.4.4 baut denselben Code mit
+> korrigierter Doku und belegt damit die Regel aus §4 („Was tatsächlich
+> ausgeliefert wurde, war dieses Artefakt bisher nicht“) am Artefakt selbst.
+>
+> **0.4.3 ist der Stand davor** (6.12.2026): das Panel trägt sein Maskottchen im
+> Kopf der Seitenleiste — eine PNG-Konstante im Binary (`include_bytes!` in
+> `crates/panel-web/src/brand.rs`), ausgeliefert unter `/brand/icon.png` auch
+> ohne Sitzung (`image/png`, `Cache-Control: private, max-age=86400`), darunter
+> der Spendenlink zu Ko-fi; Tag-Lauf `47634813146` mit 11 von 11 grünen Jobs,
+> `.deb` 11.699.852 Bytes (`c4c09c67…`), `gh-pages` `beeb4c4` (26 Versionen),
+> auf der Test-VM `verify-vm.sh` 47 Checks ohne Fehler.
 >
 > **0.4.2 ist der Stand davor** (6.12.2026): die Betriebsvorlagen (nginx-Vhost,
 > TLS-Vhost, fail2ban) liegen unter `/usr/share/kodimans-panel/examples` statt
@@ -57,7 +58,12 @@
 > Knopf, `/audit`) sind am 6.12.2026 auf der VM gefahren. Die Abschnitte unten
 > beschreiben den Weg dorthin und 0.3.8 als den Stand davor.
 
-Stand: **0.4.3 veröffentlicht** (6.12.2026: das Maskottchen im Kopf der
+Stand: **0.4.4 geschnitten** (6.12.2026: reine Doku — die mitgelieferte
+`README.md` nennt wieder den veröffentlichten Stand, nachdem die 0.4.3 im Paket
+noch `0.4.2` als aktuell auswies; der Lifecycle-Lauf geht von 0.4.3 auf 0.4.4).
+Lauf-Nummer, `.deb`-Größe und Hash, `gh-pages`-Commit sowie die VM-Messungen
+stehen hier, sobald der Tag-Lauf durch ist; der APT-Pool führt danach
+**27 Versionen**. Davor **0.4.3** (6.12.2026: das Maskottchen im Kopf der
 Seitenleiste — eine PNG-Konstante im Binary (`include_bytes!` in
 `crates/panel-web/src/brand.rs`, 50.916 Bytes, 147 × 192 Pixel), ausgeliefert
 unter `/brand/icon.png` mit `image/png`, `Cache-Control: private, max-age=86400`
@@ -88,9 +94,8 @@ Prerelease) mit vier Assets — Tarball 1.813.055 Bytes (`3617e12d…`), dessen
 Job `deb package + smoke test`); der Lauf ist mit **11 von 11 Jobs grün**
 (`rustfmt`, `clippy`, `msrv`, `secret scan (gitleaks)`, `cargo audit`, `test`,
 `deb package + smoke test`, `upgrade + purge`, `signed apt repository`,
-`installer`, `source tarball`). Die `README.md` **im Paket** trägt im
-Roadmap-Abschnitt noch den Satz von 0.4.2; der Baum ist korrigiert, das Paket
-aber nicht neu gebaut — das holt der nächste Schnitt nach.
+`installer`, `source tarball`). Die `README.md` **im Paket** trug im
+Roadmap-Abschnitt noch den Satz von 0.4.2; genau das holt 0.4.4 nach.
 
 Davor **0.4.2** (6.12.2026: die Betriebsvorlagen liegen unter
 `/usr/share/kodimans-panel/examples` statt unter `/usr/share/doc` — die

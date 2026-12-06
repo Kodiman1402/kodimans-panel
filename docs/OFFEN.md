@@ -1,24 +1,22 @@
 # Offene Punkte
 
-Stand **6.12.2026**: **0.4.3 ist veröffentlicht** — das Panel trägt sein
-Maskottchen im Kopf der Seitenleiste, direkt unter dem Namen und über dem
-Spendenlink (`https://ko-fi.com/kodimanhimself`); das Bild steckt als
-PNG-Konstante im Binary (`include_bytes!`, `GET /brand/icon.png`), damit keine
-Datei neben dem Programm fehlen kann und das Paket eine Datei je Unit bleibt
-(Tag-Lauf `47634813146`, 11 von 11 Jobs grün, `.deb` 11.699.852 Bytes
-`c4c09c67…`, `gh-pages` `beeb4c4` mit 26 Versionen, `verify-published.sh` grün,
-Release seit 09:56:03 UTC). Der Upgrade lief auf der Test-VM von 0.4.2 aus dem
-eigenen Repository (`apt-get install kodimans-panel` → `0.4.3`): `paneld`,
-`panel-web` und `nginx` sind `active`, `verify-vm.sh --require
-ufw,panel-backup.timer` meldet **47 Prüfungen ohne Fehler**, und
-`/brand/icon.png` antwortet dort mit `200`, `image/png`,
-`private, max-age=86400` und 50.916 Bytes (SHA-256 `6ea043ae…`, bytegleich zum
-Baum); `lifecycle-test.sh` fuhr 0.4.2 → 0.4.3 mit dem Release-Asset (State
-unverändert), der Purge ließ die Websites stehen, der Reinstall adoptierte sie
-zurück. Offen ist an 0.4.3 nur noch ein Erstlauf von `install.sh` gegen die echte
-URL (als `--dry-run --yes` lief er dort mit Exit 0 durch), und der Roadmap-Satz
-in der **Paket**-README nennt noch 0.4.2: der Baum ist korrigiert, das `.deb`
-nicht neu gebaut. Davor **0.4.2**: die Vorlagen liegen unter
+Stand **6.12.2026**: **0.4.4 ist der aktuelle Schnitt** — ein reiner
+Doku-Schnitt ohne Codeänderung. Er holt nach, was bei 0.4.3 liegen blieb: die im
+Paket mitgelieferte `README.md` nannte im ausgelieferten `.deb` weiter `0.4.2` als
+aktuellen Stand, weil die Doku erst nach dem Paketbau nachgezogen wurde. Genau
+davor warnt `docs/RELEASE.md` („Was tatsächlich ausgeliefert wurde, war dieses
+Artefakt bisher nicht“); 0.4.4 belegt die Regel am Paket selbst. Zahlen, Hashes
+und der Lifecycle-Lauf 0.4.3 → 0.4.4 stehen in Abschnitt 6.
+
+Davor **0.4.3**: das Panel trägt sein Maskottchen im Kopf der Seitenleiste, als
+PNG-Konstante im Binary (`include_bytes!`, `GET /brand/icon.png`), darunter der
+Spendenlink zu Ko-fi (Tag-Lauf `47634813146`, 11 von 11 Jobs grün, `.deb`
+11.699.852 Bytes `c4c09c67…`, `gh-pages` `beeb4c4` mit 26 Versionen,
+`verify-vm.sh` **47 Prüfungen ohne Fehler**, `lifecycle-test.sh` 0.4.2 → 0.4.3
+grün). Offen ist an 0.4.3 nur noch ein Erstlauf von `install.sh` gegen die echte
+URL — als `--dry-run --yes` lief er dort mit Exit 0 durch.
+
+Davor **0.4.2**: die Vorlagen liegen unter
 `/usr/share/kodimans-panel/examples` (der alte Pfad ist ein relativer Symlink,
 den `postinst` beim Upgrade nachzieht), und `paneld` startet auch dort, wo
 `/etc/mysql`, `/etc/php` und `/var/log/mysql` fehlen (Tag-Lauf `47629692778`,
@@ -352,6 +350,13 @@ Entwurf eines anderen braucht.
 
 ## 6. Zustand der Installation (für den nächsten Lauf)
 
+* **0.4.4 ist der aktuelle Schnitt** (6.12.2026): reine Doku. Die `README.md`
+  im ausgelieferten 0.4.3-`.deb` nannte im Roadmap-Abschnitt noch `0.4.2` als
+  aktuellen Stand, weil der README-Nachzug erst nach dem Paketbau in den Baum
+  kam; 0.4.4 baut denselben Code mit korrigierter Doku und belegt damit die
+  Regel „alle inhaltlichen Änderungen vor dem Paketbau committen“ am Artefakt
+  selbst. Am Code ändert sich nichts: dieselben Binaries, dieselben Units, keine
+  neue Route, keine Migration.
 * **0.4.3 ist veröffentlicht und auf der Test-VM installiert** (6.12.2026): Der
   Tag-Lauf `47634813146` ist mit **11 von 11 Jobs grün** durch; das `.deb` ist
   das CI-Artefakt des Jobs `deb package + smoke test` (11.699.852 Bytes,
@@ -369,9 +374,9 @@ Entwurf eines anderen braucht.
   `lifecycle-test.sh --upgrade` mit dem Release-Asset von 0.4.2 auf 0.4.3
   (Vhost, Releases, `current`, `panel.db` und Conffile unverändert; der Purge
   ließ die Websites stehen, der Reinstall adoptierte sie zurück). Der Vhost ist
-  weiter der angepasste NAS-Vhost. Offen ist an der veröffentlichten Fassung nur
-  der Roadmap-Satz in der **Paket**-README, der noch 0.4.2 nennt: der Baum ist
-  korrigiert, das `.deb` nicht neu gebaut.
+  weiter der angepasste NAS-Vhost. Der Roadmap-Satz in der **Paket**-README
+  nannte noch 0.4.2 — der Baum war korrigiert, das `.deb` nicht neu gebaut; das
+  holt 0.4.4 nach.
 
 
 * **0.4.2 ist veröffentlicht und auf der Test-VM installiert** (6.12.2026): Der
