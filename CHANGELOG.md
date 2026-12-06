@@ -4,6 +4,33 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionierung nach
 [SemVer](https://semver.org/lang/de/).
 
+## [0.4.3] - 6.12.2026
+
+### Neu
+
+* **Das Panel trägt sein Maskottchen im Kopf der Seitenleiste** — direkt unter
+  dem Namen, darunter der Spendenlink
+  (`https://ko-fi.com/kodimanhimself`). Das Bild ist eine PNG-Konstante **im
+  Binary** (`crates/panel-web/src/brand.rs`, `include_bytes!`), keine Datei
+  neben dem Programm: eine vergessene Datei wäre sonst ein kaputtes Bild statt
+  eines Compile-Fehlers, und das Paket bleibt eine Datei je Unit. Ausgeliefert
+  wird es unter `/brand/icon.png`; dieselbe Adresse steht als Favicon im
+  `<head>`. In schmalen Fenstern stehen Name, Bild und Link nebeneinander in
+  der Kopfzeile.
+
+### Geändert
+
+* **Die CSP der Panel-Seiten nennt `img-src 'self'`.** Ohne diese Quelle
+  blockiert `default-src 'none'` das Maskottchen; `'self'` hält Bilder bei der
+  eigenen Herkunft — kein `data:`, kein fremder Host. Das Bild ist außerdem die
+  einzige Antwort mit `Cache-Control: private, max-age=86400` statt `no-store`,
+  weil seine Bytes sich nur mit einem neuen Build ändern (siehe
+  `docs/SECURITY.md`, „Antwort-Header des Panels“).
+* `/brand/` liegt außerhalb des Adressfilters und der 2FA-Pflicht: die Seiten,
+  die dort erreichbar bleiben (Anmeldung, `/setup`, die Hinweisseite des
+  Filters, die Erklärung zur Pflicht), tragen das Bild im Kopf, und eine
+  Umleitung würde dort nur ein kaputtes Bild hinterlassen.
+
 ## [0.4.2] - 6.12.2026
 
 ### Behoben
@@ -3164,7 +3191,7 @@ Erster Stand, der als Paket auf Ubuntu 24.04 installierbar ist.
 <!-- Vergleichslinks: nur für Versionen, die im öffentlichen Repository einen
      Tag haben. 0.1.0/0.1.1 liegen als .deb im APT-Repository, aber ohne Tag;
      0.1.3 bis 0.1.7 und 0.1.10 bis 0.1.12 waren interne Stände. -->
-[Unveröffentlicht]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.1...HEAD
+[0.4.3]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.9...v0.4.0

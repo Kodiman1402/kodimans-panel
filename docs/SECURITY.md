@@ -286,6 +286,36 @@ dennoch — aber **nicht** dort: `paneld` legt die Zonen in eine eigene Datei
 verweigert das Speichern mit Pfad im Fehler, wenn die Installation `conf.d`
 nicht einbindet. Eine fremde Datei in `nginx.conf` wird nie angefasst.
 
+## Antwort-Header des Panels
+
+Jede HTML-Antwort geht durch `http::html` (`crates/panel-web/src/http.rs`) und
+trägt deshalb immer dieselben vier Köpfe: `Cache-Control: no-store` (Seiten
+zeigen Hostnamen, Pfade und Sitzungsdaten), `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: same-origin` und eine CSP:
+
+```text
+default-src 'none'; img-src 'self'; style-src 'unsafe-inline';
+form-action 'self'; frame-ancestors 'none'; base-uri 'none'
+```
+
+`img-src 'self'` ist die einzige Bildquelle der Oberfläche: das Maskottchen im
+Kopf der Seitenleiste unter `/brand/icon.png` (ein PNG als Konstante im Binary,
+`crates/panel-web/src/brand.rs`). Ohne diese Quelle würde `default-src 'none'`
+das Bild blockieren; `'self'` hält es bei der eigenen Herkunft — kein `data:`,
+kein fremder Host. `style-src 'unsafe-inline'` bleibt nötig, weil das
+Stylesheet inline im Dokument steht; Skripte gibt es keine (`default-src
+'none'` lässt sie ohnehin nicht zu).
+
+Die eine Ausnahme von `no-store` ist dieses Bild: `private, max-age=86400`,
+weil die Bytes aus dem Binary kommen und sich nur mit einem neuen Build ändern.
+`private` verhindert, dass ein gemeinsamer Proxy das Bild an einen Browser
+ausliefert, der an diesem Panel nicht angemeldet ist. Aus demselben Grund liegt
+`/brand/` außerhalb des Adressfilters und der 2FA-Pflicht: die Seiten, die dort
+erreichbar bleiben (Anmeldung, `/setup`, die Hinweisseite des Filters, die
+2FA-Erklärung), tragen das Bild im Kopf, und eine Umleitung würde dort nur ein
+kaputtes Bild hinterlassen. Das Bild verrät nichts, was diese Seiten nicht
+ohnehin im Klartext sagen.
+
 ## Bekannte, bewusste Einschränkungen
 
 * Der Webhook-Token steht im Pfad; ein Body-Secret ist optional

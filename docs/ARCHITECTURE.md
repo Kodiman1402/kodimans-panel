@@ -62,11 +62,12 @@ Innerhalb des Crates:
 | --- | --- |
 | `routes/` | Router-Tabelle, gemeinsame Guards (`guard_session`/`guard_write`/`guard_admin`), `account` (Wizard, Login, Logout, Passwort, Sitzungen), `status` (Dashboard, `/healthz`), `api` (JSON v1: `/api/v1/sites`, `/api/v1/monitoring`, `/api/v1/certificates` und das ältere `/api/diagnose` — lesend, `Scope::Read`, eine Prüfung in `allow_read`), `sites` (CRUD), `deploy` (ZIP, Rollback, Release löschen), `git` (Git-Quelle, Webhook), `audit`, `users` (Konten/Rollen) |
 | `state.rs` | `AppState`, `Session` (inkl. `can_write`/`is_admin`), `client_ip` (Proxy-Adresse nur bei `trust_proxy` und Loopback-Peer, sonst der Peer), ein einziger IPC-Aufrufpfad (`call`/`diagnose`) mit `DaemonError` |
-| `http.rs` | Antwort-Helfer: Security-Header, Cookies, CSRF-Prüfung, Fehlerseiten, JSON-Antworten (`json`, `api_error` — auch für `/api/`-Ablehnungen aus den Middlewares), Anhang-Downloads (`/audit.csv`) |
+| `http.rs` | Antwort-Helfer: Security-Header (auch die CSP mit `img-src 'self'`), Cookies, CSRF-Prüfung, Fehlerseiten, JSON-Antworten (`json`, `api_error` — auch für `/api/`-Ablehnungen aus den Middlewares), Anhang-Downloads (`/audit.csv`), das eine Bild (`image`) |
 | `csv.rs` | RFC-4180-Ausgabe des Audit-Logs: Quoting, CRLF, Formel-Schutz (`'` vor `=`, `+`, `-`, `@`) |
 | `siteform.rs` | Formular → `SiteSpec` inkl. deutscher Feldmeldungen; `tls` kennt `plain`, `self_signed`, `acme` und `imported` |
 | `db.rs` | SQLite-Zugriffe (Users, Sessions, Settings, Audit, Sites + Domains, Deploys, Rollen-/Sitzungsverwaltung) |
-| `view.rs` | HTML-Rendering, `esc()` für alle Fremdstrings, UTC-Zeitstempel ohne Datums-Crate |
+| `brand.rs` | Das Maskottchen der Seitenleiste als PNG-Konstante im Binary (`include_bytes!`), ausgeliefert unter `/brand/icon.png` — ohne Sitzung, ohne Zustand |
+| `view.rs` | HTML-Rendering (auch der Kopf der Seitenleiste mit Maskottchen und Spendenlink), `esc()` für alle Fremdstrings, UTC-Zeitstempel ohne Datums-Crate |
 | `auth.rs` | Argon2id, Token, CSRF-Ableitung, Login-Throttle (Schlüssel pro Konto+Client und pro Client) |
 
 ## Site-CRUD (Browser)
@@ -227,8 +228,9 @@ Bedingung. Durchgesetzt wird sie von `two_factor_gate` in
 `panel-web/src/routes/mod.rs`, das *innen* neben `network_gate` liegt (erst die
 Adresse, dann der Faktor) und deshalb auch die Seiten ohne Rollen-Guard erfasst —
 `/sites`, `/monitoring`, `/backups` fragen nur „ist da eine Sitzung". Erlaubt
-bleiben `/account*` (dort steht die Einrichtung), `/login*`, `/logout`, `/setup`
-und `/healthz`; alles andere antwortet mit `303 /account`, ein Bearer-Token mit
+bleiben `/account*` (dort steht die Einrichtung), `/login*`, `/logout`, `/setup`,
+`/healthz` und `/brand/` (das Maskottchen im Kopf genau dieser Seiten); alles
+andere antwortet mit `303 /account`, ein Bearer-Token mit
 `403`. Der Zustand wird nicht in der Sitzung zwischengespeichert: `user_by_id`
 liest `totp_confirmed_at` bei jeder Anfrage, damit endet die Sperre ohne neue
 Anmeldung. `two_factor_disable` verweigert mit `422` und
@@ -623,7 +625,11 @@ Der **Adressfilter** ist eine Middleware, keine Prüfung in `guard_*`: auch
 erlaubt alles; ist eine gesetzt, wird eine unbekannte Peer-Adresse abgelehnt
 („konnte ich nicht lesen“ darf nicht „erlaubt“ heißen). `/healthz` bleibt offen,
 weil ein Proxy auf demselben Host aus Loopback prüft — genau der Adresse, die
-ein externer Filter ausschließt.
+ein externer Filter ausschließt. `/brand/` (das Maskottchen) bleibt aus dem
+umgekehrten Grund offen: die Hinweisseite des Filters trägt es im Kopf, und ein
+abgewiesenes Bild würde dort nur als kaputtes Bild erscheinen; das Bild selbst
+ist eine Konstante im Binary und sagt nichts, was die Seite nicht im Klartext
+sagt (siehe [`SECURITY.md`](SECURITY.md), „Antwort-Header des Panels“).
 
 ## API-Tokens
 

@@ -17,7 +17,8 @@ Stand: 0.3.9 (6.12.2026).
   `/sites/{slug}`), Logs je Site (`/sites/{slug}/logs`), Zertifikatsstatus
   (`/certificates`, `/sites/{slug}/certificate`), PHP-Erweiterungen (`/php`),
   Netz-Diagnose (`/net`), Backups (`/backups`), Konten-Verwaltung (`/account`,
-  `/users`), `/healthz`, `/api/diagnose` sowie die lesende JSON-API
+  `/users`), `/healthz`, das Maskottchen der Seitenleiste
+  (`/brand/icon.png`), `/api/diagnose` sowie die lesende JSON-API
   `/api/v1/{sites,monitoring,certificates}` (dieselben Zahlen wie die Seiten,
   `Bearer`-Token mit Scope `read`, keine Schreibwege). Bindet nur Loopback, TLS
   gehört vor einen Reverse-Proxy.

@@ -3595,6 +3595,32 @@ async fn healthz_is_public_and_reports_the_setup_state() {
     assert!(body.contains("degraded"));
 }
 
+/// The one picture of the panel: a constant from the binary, reachable without
+/// a session (it stands on `/login` and on the notice pages) and the single
+/// answer that may be cached.
+#[tokio::test]
+async fn the_brand_icon_is_public_and_cacheable() {
+    let (_dir, _state, app) = test_app().await;
+
+    let response = send(&app, get("/brand/icon.png")).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "private, max-age=86400"
+    );
+    assert_eq!(
+        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "not a PNG");
+    assert!(bytes.len() > 10_000, "{} bytes", bytes.len());
+}
+
 #[tokio::test]
 async fn unknown_paths_answer_with_a_notice() {
     let (_dir, _state, app) = test_app().await;
@@ -3618,6 +3644,12 @@ async fn html_responses_carry_security_headers() {
         .to_str()
         .unwrap()
         .contains("default-src 'none'"));
+    // The mascot is the one picture a page loads; without this source the CSP
+    // would block it and every header would show a broken image.
+    assert!(response.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .contains("img-src 'self'"));
 }
 
 #[tokio::test]
@@ -11778,6 +11810,11 @@ async fn a_required_second_factor_keeps_the_admin_on_the_account_pages() {
     // no daemon it answers 503, but it never redirects.
     let health = send(&app, get("/healthz")).await;
     assert_ne!(health.status(), 303, "healthz stays outside the gate");
+
+    // The mascot in the header of those pages stays reachable as well; a
+    // redirect here would leave a broken image next to the explanation.
+    let icon = send(&app, get_with("/brand/icon.png", &cookie)).await;
+    assert_eq!(icon.status(), 200, "the brand icon stays outside the gate");
 }
 
 /// Confirming the factor (through the real forms) opens the panel again at
@@ -16033,6 +16070,12 @@ async fn the_address_filter_refuses_unknown_peers() {
     // handler (which reports the missing daemon as 503), not the filter.
     let response = send(&app, request("/healthz", [198, 51, 100, 9])).await;
     assert_ne!(response.status(), 403);
+
+    // The mascot does too: the notice above names the panel in words, so the
+    // picture it stands on adds nothing a refused caller could use — and a
+    // filter that blocks it would only paint a broken image on that notice.
+    let response = send(&app, request("/brand/icon.png", [198, 51, 100, 9])).await;
+    assert_eq!(response.status(), 200);
 
     // A request without a peer (a test or a unix socket) is not silently
     // allowed once a filter is configured.

@@ -49,11 +49,15 @@ pub fn secure_request(state: &AppState, headers: &HeaderMap) -> bool {
 fn harden(response: &mut Response) {
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // `img-src 'self'`: die Seiten laden genau ein Bild, das Maskottchen aus
+    // `/brand/icon.png` (siehe [`image`]). Ohne diese Quelle blockiert
+    // `default-src 'none'` es, und `'self'` hält es bei der eigenen Herkunft —
+    // kein `data:`, kein fremder Host.
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; \
-             frame-ancestors 'none'; base-uri 'none'",
+            "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; \
+             form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
         ),
     );
     headers.insert(
@@ -204,6 +208,32 @@ pub fn download(bytes: Vec<u8>, content_type: &'static str, filename: &str) -> R
     if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
+    response
+}
+
+/// The one picture of the panel: the mascot in the sidebar header.
+///
+/// Unlike every page this may be cached — the bytes come from the binary and
+/// change only with a new build, so `max-age=86400` saves a request per page
+/// view. `private` keeps a shared proxy from handing the picture to a browser
+/// that is not signed in to this panel; see `docs/SECURITY.md` for why this is
+/// the single exception to `no-store`.
+pub fn image(bytes: &'static [u8], content_type: &'static str) -> Response {
+    let mut response = (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, content_type)],
+        bytes,
+    )
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=86400"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     response
 }
 

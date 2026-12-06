@@ -21,7 +21,7 @@ Debian-Paket mit zwei gehärteten systemd-Units und getrennten Benutzern.
 
 Die Kurzfassung — **jede Route, jedes Limit und jeder Sonderfall steht in
 [`docs/FUNKTIONEN.md`](docs/FUNKTIONEN.md)**, der ausführlichen Liste mit
-Befehl und Grenzwert je Punkt. Stand 0.4.2 (veröffentlicht: 0.4.2):
+Befehl und Grenzwert je Punkt. Stand 0.4.3 (veröffentlicht: 0.4.3):
 
 * **Fundament:** `paneld` (privilegiert, nur Unix-Socket `0600` + Token, kein
   Netzwerk-Listener, typisierte Allowlist-Operationen, ausgehend nur HTTPS zur
@@ -602,7 +602,9 @@ ist das bisherige Verhalten):
   Socket mit `paneld`. Passwort-Hashes (Argon2id) und Sessions liegen in
   `panel.db` (`0600`); der Server-Secret für CSRF-Tokens steht in `settings`.
 * Alle HTML-Antworten tragen `Cache-Control: no-store`, `Content-Security-Policy`
-  (`default-src 'none'`), `X-Content-Type-Options` und `Referrer-Policy`.
+  (`default-src 'none'; img-src 'self'` — die einzige Bildquelle ist das
+  Maskottchen unter `/brand/icon.png`), `X-Content-Type-Options` und
+  `Referrer-Policy`.
 
 Details: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 

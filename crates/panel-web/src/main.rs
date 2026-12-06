@@ -14,9 +14,11 @@
 //! TLS termination is the job of the reverse proxy in front of it.
 //!
 //! Handlers live in `routes`, shared state in `state`, response helpers in
-//! `http`, routing hardening in `hook` and rendering in `view`.
+//! `http`, routing hardening in `hook`, the mascot in `brand` and rendering in
+//! `view`.
 
 mod auth;
+mod brand;
 mod csv;
 mod db;
 mod hook;

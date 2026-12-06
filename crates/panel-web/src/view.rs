@@ -335,14 +335,22 @@ const CSS: &str = r#"
   .app { display: grid; grid-template-columns: 15rem minmax(0, 1fr); min-height: 100vh; }
   .sidebar { display: flex; flex-direction: column; background: var(--side);
              border-right: 1px solid var(--line); position: sticky; top: 0; height: 100vh; }
-  .brand { display: flex; align-items: center; gap: .6rem; padding: .85rem .9rem;
-           border-bottom: 1px solid var(--line-soft); }
-  .logo { width: 1.8rem; height: 1.8rem; border-radius: .5rem; flex: 0 0 auto;
-          display: grid; place-items: center; font-weight: 700; font-size: .85rem; color: #fff;
-          background: linear-gradient(135deg, var(--accent), #0f7a2b); }
+  .brand { display: grid; justify-items: center; gap: .5rem; text-align: center;
+           padding: .9rem .9rem .8rem; border-bottom: 1px solid var(--line-soft); }
   .brand-text { font-size: .875rem; font-weight: 600; line-height: 1.2; }
   .brand-text small { display: block; font-size: .65rem; font-weight: 500; color: var(--muted);
                       text-transform: uppercase; letter-spacing: .07em; margin-top: .15rem; }
+  /* Das Maskottchen steht unter dem Namen: ein Bild ohne Kanten, an denen es
+     sich ausrichten könnte, also zentriert. Feste Höhe, freie Breite — 147 ×
+     192 im Original, damit bleibt nichts verzerrt. */
+  .brand-logo { display: block; height: 4.5rem; width: auto;
+                filter: drop-shadow(0 .3rem .55rem rgba(0, 0, 0, .5)); }
+  /* Der Spendenlink: eine ruhige Kapsel, die erst beim Zeigen grün wird. */
+  .brand-kofi { font-size: .7rem; font-weight: 600; letter-spacing: .04em;
+                color: var(--muted); text-decoration: none; padding: .15rem .65rem;
+                border: 1px solid var(--line); border-radius: 999px;
+                background: rgba(255, 255, 255, .02); }
+  .brand-kofi:hover { color: #fff; border-color: var(--accent); }
   .sidenav { flex: 1; overflow-y: auto; padding: .4rem .55rem .8rem; }
   .nav-group { font-size: .65rem; text-transform: uppercase; letter-spacing: .09em;
                color: #6f7987; padding: .85rem .55rem .3rem; }
@@ -512,6 +520,12 @@ const CSS: &str = r#"
                border-bottom: 1px solid var(--line); }
     .sidenav { display: flex; flex-wrap: wrap; gap: .15rem; }
     .nav-group { display: none; }
+    /* Der Kopf wird zur Kopfzeile: Name, Bild und Spendenlink stehen nebenein-
+       ander, statt die halbe Fensterhöhe zu belegen. */
+    .brand { grid-auto-flow: column; justify-content: start; justify-items: start;
+             align-items: center; column-gap: .6rem; row-gap: 0; text-align: left;
+             padding: .55rem .9rem; }
+    .brand-logo { height: 2.4rem; }
     .content { padding: 0 .9rem .9rem; }
   }
 "#;
@@ -519,8 +533,14 @@ const CSS: &str = r#"
 fn shell(page: &Page<'_>, body: &str) -> String {
     let title = esc(page.title);
     let profile = esc(page.profile);
+    // Kopf der Seitenleiste (und der zentrierten Karte auf `/login`): Name und
+    // Profil oben, darunter das Maskottchen, darunter der Weg zur Spendendose —
+    // in dieser Reihenfolge bestellt. Das Bild ist eine Konstante aus dem
+    // Binary (`brand`), `noreferrer` verrät Ko-fi nicht, woher der Besuch kam.
     let brand = format!(
-        r#"<span class="logo" aria-hidden="true">K</span><span class="brand-text">Kodimans Server Panel<small>Profil {profile}</small></span>"#
+        r#"<span class="brand-text">Kodimans Server Panel<small>Profil {profile}</small></span>
+<img class="brand-logo" src="/brand/icon.png" alt="Kodiman, das Maskottchen des Panels" width="147" height="192">
+<a class="brand-kofi" href="https://ko-fi.com/kodimanhimself" rel="noopener noreferrer">Auf Ko-fi unterstützen</a>"#
     );
     let footer = format!(
         r#"<footer>Kodimans Server Panel {version} · Profil {profile}<br>
@@ -570,6 +590,7 @@ Telegram: <a href="https://t.me/Kodiman" rel="noopener">@Kodiman</a></footer>"#,
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Kodimans Server Panel — {title}</title>
+<link rel="icon" type="image/png" href="/brand/icon.png">
 <style>{CSS}</style>
 </head>
 <body{body_class}>
@@ -13557,6 +13578,47 @@ mod tests {
             "&lt;script&gt;&quot;x&quot;&amp;&#39;"
         );
         assert_eq!(esc("demo"), "demo");
+    }
+
+    #[test]
+    fn the_brand_shows_the_mascot_and_the_donation_link() {
+        let html = dashboard(
+            &report(vec!["demo"], vec![]),
+            &page(),
+            "127.0.0.1:8444",
+            0,
+            &DashboardExtra::default(),
+        );
+
+        // Name, then the picture, then the tip jar — the order in the sidebar.
+        assert!(html.contains(
+            r#"<img class="brand-logo" src="/brand/icon.png" alt="Kodiman, das Maskottchen des Panels""#
+        ));
+        assert!(html.contains(
+            r#"<a class="brand-kofi" href="https://ko-fi.com/kodimanhimself" rel="noopener noreferrer">"#
+        ));
+        // The tab carries the same picture; the old letter box is gone.
+        assert!(html.contains(r#"<link rel="icon" type="image/png" href="/brand/icon.png">"#));
+        assert!(!html.contains(r#"class="logo""#));
+    }
+
+    /// The anonymous layout (login, setup, notices) uses the same header, so the
+    /// picture must not depend on a session.
+    #[test]
+    fn the_anonymous_header_shows_the_mascot_too() {
+        let page = Page {
+            title: "Anmeldung",
+            profile: "panel",
+            user: None,
+            role: None,
+            csrf: None,
+            nav: Nav::None,
+        };
+        let html = shell(&page, "");
+
+        assert!(html.contains(r#"src="/brand/icon.png""#));
+        assert!(html.contains("Kodimans Server Panel<small>Profil panel</small>"));
+        assert!(html.contains(r#"href="https://ko-fi.com/kodimanhimself""#));
     }
 
     #[test]

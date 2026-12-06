@@ -230,6 +230,10 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(status::index))
         .route("/healthz", get(status::healthz))
+        // The mascot in the sidebar header. A constant from the binary, no
+        // session and no state: it also has to load on `/login`, `/setup` and
+        // on the notice page of the address filter.
+        .route("/brand/icon.png", get(crate::brand::icon))
         .route("/api/diagnose", get(status::api_diagnose))
         // Read-only JSON API v1: the numbers the pages show, for a dashboard or
         // a cron job. Deliberately no `POST` — writing would need CSRF, audit
@@ -749,8 +753,10 @@ pub fn router(state: Arc<AppState>) -> Router {
 ///
 /// Reachable stays the way out of the state and nothing else: `/account*`
 /// (the setup lives there), the login and logout routes, `/setup` (before the
-/// first account exists) and `/healthz` (a proxy's probe must not fail because
-/// of a missing second factor). Everything else answers with a redirect — or,
+/// first account exists), `/healthz` (a proxy's probe must not fail because
+/// of a missing second factor) and `/brand/` (the mascot — it stands in the
+/// header of exactly these pages, and a redirect there would only produce a
+/// broken image). Everything else answers with a redirect — or,
 /// for a bearer token that no browser sent and no page can redirect, with a
 /// `403` and a sentence the operator can act on.
 ///
@@ -774,6 +780,7 @@ async fn two_factor_gate(
     let is_api = path.starts_with("/api/");
     let open = path == "/healthz"
         || path == "/logout"
+        || path.starts_with("/brand/")
         || path == "/account"
         || path.starts_with("/account/")
         || path.starts_with("/login")
@@ -817,13 +824,22 @@ async fn two_factor_gate(
 /// and every read-only page are reachable without a session. `/healthz` stays
 /// open: a proxy on the same host probes it from loopback, which is exactly the
 /// address an external filter excludes — a health check that reports the panel
-/// as down because of the panel's own filter would be a trap.
+/// as down because of the panel's own filter would be a trap. `/brand/` stays
+/// open for the same sort of reason turned around: the notice page that
+/// reports the filter names the panel in words and would only add a broken
+/// image, while the picture itself is a constant from the binary and says
+/// nothing that page does not.
 async fn network_gate(
     State(state): State<Arc<AppState>>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if request.uri().path() == "/healthz" {
+    // `/healthz` and the mascot are the only answers outside the filter: a
+    // probe from loopback must not fail because of the filter, and the picture
+    // is a constant from the binary — the notice page it appears on already
+    // says which panel answered. Everything else stays unanswered.
+    let path = request.uri().path();
+    if path == "/healthz" || path.starts_with("/brand/") {
         return next.run(request).await;
     }
 
@@ -842,7 +858,7 @@ async fn network_gate(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .allows(parsed);
     if !allowed {
-        if request.uri().path().starts_with("/api/") {
+        if path.starts_with("/api/") {
             return crate::http::api_error(
                 StatusCode::FORBIDDEN,
                 "diese Adresse ist nicht im Adressfilter der Einstellungen — \
