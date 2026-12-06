@@ -1,6 +1,19 @@
 # Release-Checkliste
 
-> **0.4.1 ist veröffentlicht** (6.12.2026): die Ein-Befehl-Installation als
+> **0.4.2 ist veröffentlicht** (6.12.2026): die Betriebsvorlagen (nginx-Vhost,
+> TLS-Vhost, fail2ban) liegen unter `/usr/share/kodimans-panel/examples` statt
+> unter `/usr/share/doc`, das `postinst` zieht den alten Pfad beim Upgrade als
+> relativen Symlink nach, und `paneld.service` verträgt fehlende
+> `ReadWritePaths` (`-`-Präfix) — vorher brach der Erstlauf in jedem Basisimage
+> mit „Vorlage fehlt“ ab, und `paneld` startete dort mit `226/NAMESPACE` nicht.
+> Tag-Lauf `47629692778` mit 11 von 11 grünen Jobs, `.deb` 11.643.750 Bytes
+> (`f735fed2…`), `gh-pages` `f41bd5a` (25 Versionen), Release seit 08:56:01 UTC.
+> Belegt auf der Test-VM (Upgrade mit **gefülltem** `examples/`, `verify-vm.sh`
+> 47 Checks, `smoke-test.sh` grün) und in einem `systemd`-Container mit
+> `path-exclude=/usr/share/doc/*` (Erstlauf `install.sh --yes --mode http`,
+> Exit 0, `paneld` active).
+>
+> **0.4.1 ist der Stand davor** (6.12.2026): die Ein-Befehl-Installation als
 > Paket-Begleiter — [`../packaging/install.sh`](../packaging/install.sh) liegt
 > im Repository (`https://kodiman1402.github.io/kodimans-panel-apt/install.sh`,
 > bytegleich mit dem Tag), führt auf einem frischen Ubuntu 24.04 durch alle
@@ -30,13 +43,48 @@
 > Knopf, `/audit`) sind am 6.12.2026 auf der VM gefahren. Die Abschnitte unten
 > beschreiben den Weg dorthin und 0.3.8 als den Stand davor.
 
-Stand: **0.4.1 veröffentlicht** (6.12.2026: die Ein-Befehl-Installation als
-Paket-Begleiter — `install.sh` im Repository, `panelctl account password` mit
-Rückfrage; davor 0.4.0 mit Welle 26: Papierkorb, Prozess-Limits, Purge-Fix;
-davor 0.3.9 mit dem Fix an der Restore-Probe, der Startzeile im Journal und dem
-Abnahmeskript der Welle 18). Das APT-Repository führt **24 Versionen**, zuletzt
-`0.4.1`, ausgeliefert als `gh-pages`-Commit `bce8218` (`InRelease` vom 6.12.2026
-07:39:27 UTC, `.deb` mit 11.642.456 Bytes, `77a0e87b…`);
+Stand: **0.4.2 veröffentlicht** (6.12.2026: die Betriebsvorlagen liegen unter
+`/usr/share/kodimans-panel/examples` statt unter `/usr/share/doc` — die
+Basisimages blenden das Verzeichnis per `dpkg.cfg.d/excludes`
+(`path-exclude=/usr/share/doc/*`) aus, dort kam das Paket ohne `examples/` an
+und `install.sh` brach im Schritt „nginx-Vhost“ mit Exit 3 ab; `postinst` zieht
+den alten Pfad beim Upgrade als relativen Symlink nach, und `paneld.service`
+verträgt fehlende `ReadWritePaths`). Das APT-Repository führt **25 Versionen**,
+zuletzt `0.4.2`, ausgeliefert als `gh-pages`-Commit `f41bd5a` (`InRelease` vom
+6.12.2026 09:53:19 UTC, `.deb` mit 11.643.750 Bytes, `f735fed2…`);
+`verify-published.sh --version 0.4.2 --deb …` meldet gegen die echte URL
+`OK: published APT repository verified` — Signatur, Fingerprint der Startseite,
+`Packages(.gz)` gegen `InRelease`, Indexeintrag, Pool-Größe und SHA256 sowie
+Byte-Gleichheit mit dem `.deb`. `install.sh` liegt unter derselben Adresse und
+ist bytegleich mit `packaging/install.sh` aus dem Tag (39.282 Bytes,
+`31e7a86f…`). Die Test-VM hat es per `apt-get download` aus dem Repository
+geholt (`apt-cache policy`: Kandidat `0.4.2`, Paket-Hash `f735fed2…` wie das
+Release-Artefakt) und danach gemeldet: `apt-get install --reinstall` grün,
+`dpkg-query` `0.4.2`, `paneld` `active`, `/usr/share/doc/kodimans-panel/examples`
+der Symlink `-> ../../kodimans-panel/examples`, `smoke-test.sh` endet mit
+`smoke test passed`, `verify-vm.sh --require ufw,panel-backup.timer` meldet
+**47 Checks, 0 Fehler**. Vorher auf derselben VM das **Upgrade** von 0.4.1 mit
+*gefülltem* `examples/` gemessen (leeres Verzeichnis geräumt, Symlink gesetzt,
+Vorlagen im neuen Pfad) und im `systemd`-Container mit
+`path-exclude=/usr/share/doc/*`, aber ohne `/etc/mysql`, der **Erstlauf**
+(`install.sh --yes --mode http`): Exit 0, Vhost bytegleich zur Vorlage,
+`nginx -t` grün, `/healthz` 200 — genau dieser Schritt scheiterte vorher.
+Release „Kodimans Server Panel 0.4.2“ ist seit 08:56:01 UTC öffentlich
+(`draft=false`, `make_latest`, kein Prerelease) mit vier Assets — Tarball
+1.753.203 Bytes (`89d2d693…`, 303 Einträge), dessen `.sha256`, `.deb`
+(`f735fed2…`) und `SHA256SUMS` (97 Bytes). Das `.deb` ist das CI-Artefakt des
+Tags (Lauf `47629692778`, Job `deb package + smoke test`); der Lauf ist mit
+**11 von 11 Jobs grün** (`rustfmt`, `clippy`, `msrv`, `secret scan (gitleaks)`,
+`cargo audit`, `test`, `deb package + smoke test`, `upgrade + purge`,
+`signed apt repository`, `installer`, `source tarball`).
+
+Davor **0.4.1** (6.12.2026: die Ein-Befehl-Installation als Paket-Begleiter —
+`install.sh` im Repository, `panelctl account password` mit Rückfrage; davor
+0.4.0 mit Welle 26: Papierkorb, Prozess-Limits, Purge-Fix; davor 0.3.9 mit dem
+Fix an der Restore-Probe, der Startzeile im Journal und dem Abnahmeskript der
+Welle 18). 24 Versionen im APT-Repository, zuletzt `0.4.1`, ausgeliefert als
+`gh-pages`-Commit `bce8218` (`InRelease` vom 6.12.2026 07:39:27 UTC, `.deb` mit
+11.642.456 Bytes, `77a0e87b…`);
 `verify-published.sh --version 0.4.1 --deb …` meldet gegen die echte URL
 `OK: published APT repository verified` — Signatur, Fingerprint der Startseite,
 `Packages(.gz)` gegen `InRelease`, Indexeintrag, Pool-Größe und SHA256 sowie
