@@ -1,0 +1,42 @@
+# Rechtschreibprüfung für Editor und CLI (cSpell).
+#
+# Die Erweiterung "Code Spell Checker" prüft mit `language: en`. Das Projekt
+# ist deutsch kommentiert und dokumentiert, also meldet sie im Bestand rund
+# 6900 verschiedene "unbekannte" Wörter — jedes deutsche Wort eines. Dagegen
+# hilft nur ein deutsches Wörterbuch: `de` kommt aus dem Add-on
+# "Code Spell Checker - German" (in der Erweiterungsliste von VS Code). Ohne
+# dieses Add-on bleibt `de` wirkungslos, die Datei schadet dann aber auch nicht.
+#
+# Was auch das deutsche Wörterbuch nicht kennt, steht in `spell/words.txt`:
+# Fachbegriffe (RUSTFLAGS, postinst, paneld), deutsche Komposita
+# (Signaturkette, Abhakliste) und Platzhalter aus den Tests. Im Editor
+# markierte Wörter über "Add to Workspace Dictionary" dorthin übernehmen —
+# `addWords: true` schreibt in genau diese Datei.
+version: "0.2"
+language: en,de
+
+dictionaryDefinitions:
+  - name: projekt
+    path: ./spell/words.txt
+    addWords: true
+
+dictionaries:
+  - projekt
+
+# Erzeugnisse und Binärdateien: dort stehen keine Sätze, die man prüfen kann.
+# `Cargo.lock` trägt Crate-Namen aus fremden Federn (mit Prüfsummen).
+ignorePaths:
+  - target/**
+  - dist/**
+  - Cargo.lock
+  - "**/*.png"
+  - "**/*.zip"
+  - "**/*.deb"
+  - "**/*.tar.gz"
+  - "**/*.sha256"
+  - packaging/apt/pool/**
+
+# Commit-Kürzel, SHA-256-Summen und GPG-Fingerabdrücke in der Doku sind
+# sechzehn bis vierundsechzig Hexzeichen am Stück — Wörter sind das nicht.
+ignoreRegExpList:
+  - '/\b[0-9a-f]{7,64}\b/g'
