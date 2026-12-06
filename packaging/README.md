@@ -68,7 +68,7 @@ sudo ./packaging/install.sh                    # führt durch die Fragen
 sudo ./packaging/install.sh --mode http --yes  # unbeaufsichtigt, nur HTTP
 ```
 
-Vier Eigenschaften, die es von einem Wegwerf-Skript unterscheiden:
+Fünf Eigenschaften, die es von einem Wegwerf-Skript unterscheiden:
 
 * **`--dry-run` schreibt wirklich nichts.** Ein Testlauf auf einer bestehenden
   Installation vergleicht ein Tar-Manifest von `/etc/kodimans`,
@@ -78,6 +78,14 @@ Vier Eigenschaften, die es von einem Wegwerf-Skript unterscheiden:
   angelegt, obwohl `--dry-run` gesetzt war.
 * **Kein Konto, kein Passwort.** Das erste Admin-Konto entsteht im Browser unter
   `/setup`; `panelctl account password` ruft das Skript nie auf.
+* **Der Archivschlüssel wird bei jedem Lauf geladen und geprüft** — auch wenn
+  schon einer unter `/usr/share/keyrings` liegt. Die erste Fassung übersprang
+  den Download in diesem Fall und trug eine andere `PANEL_REPO_URL` mit dem
+  alten, richtigen Schlüssel ein; ein Testlauf mit einem Wegwerf-Repository
+  (`PANEL_REPO_URL=file:///tmp/fakerepo`) hat das gezeigt. Jetzt entscheidet
+  der Vergleich, geschrieben wird erst danach: erst Schlüssel prüfen, dann
+  Keyring und Sources-Datei — in dieser Reihenfolge, damit ein Tippfehler in
+  der URL nichts hinterlässt.
 * **Ein angepasster Vhost bleibt.** Weicht
   `/etc/nginx/sites-available/kodimans-panel-ui` von beiden Vorlagen ab (echte
   Client-IP hinter einem NAS-Proxy, zusätzliche Ports), wird gefragt; ohne

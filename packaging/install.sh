@@ -435,8 +435,9 @@ collect() {
         valid_domain "$domain" || die "'$domain' ist keine gültige Domain"
       fi
       if [ -n "$cert_file" ] || [ -n "$key_file" ]; then
-        [ -n "$cert_file" ] && [ -n "$key_file" ] \
-          || die "--cert und --key gehören zusammen"
+        if [ -z "$cert_file" ] || [ -z "$key_file" ]; then
+          die "--cert und --key gehören zusammen"
+        fi
         [ -r "$cert_file" ] || die "Zertifikat '$cert_file' ist nicht lesbar"
         [ -r "$key_file" ] || die "Schlüssel '$key_file' ist nicht lesbar"
       elif ! tls_files_present; then
@@ -630,25 +631,29 @@ step_repo() {
   # shellcheck disable=SC2064  # $tmp ist hier schon gesetzt; es soll genau dieser Pfad weg
   trap "rm -rf '$tmp'" EXIT
 
-  if [ -s "$keyring" ]; then
-    fpr=$(gpg --batch --show-keys --with-colons "$keyring" 2>/dev/null \
-      | awk -F: '/^fpr:/ {print $10; exit}')
-  fi
-  if [ "$fpr" = "$key_fpr_expected" ]; then
-    note "Archivschlüssel liegt schon unter $keyring (Fingerprint stimmt)"
-  else
-    note "lade $key_url"
-    curl -fsSL "$key_url" -o "$tmp/archive.asc" \
-      || die "Schlüssel nicht erreichbar ($key_url) — Netz oder URL prüfen"
-    fpr=$(gpg --batch --show-keys --with-colons "$tmp/archive.asc" 2>/dev/null \
-      | awk -F: '/^fpr:/ {print $10; exit}')
-    if [ "$fpr" != "$key_fpr_expected" ]; then
-      die "der Schlüssel unter $key_url hat den Fingerprint ${fpr:-unbekannt},
+  # Immer laden und prüfen, auch wenn schon ein Schlüssel liegt: sonst würde
+  # eine andere Repository-URL (Spiegel, Tippfehler, PANEL_REPO_URL) mit dem
+  # alten, richtigen Schlüssel eingetragen, ohne dass jemand den neuen
+  # Schlüssel je gesehen hat. Erst nach dem Vergleich wird geschrieben.
+  note "lade $key_url"
+  curl -fsSL "$key_url" -o "$tmp/archive.asc" \
+    || die "Schlüssel nicht erreichbar ($key_url) — Netz oder URL prüfen
+   (ohne Netz käme auch apt-get update nicht durch)"
+  fpr=$(gpg --batch --show-keys --with-colons "$tmp/archive.asc" 2>/dev/null \
+    | awk -F: '/^fpr:/ {print $10; exit}')
+  if [ "$fpr" != "$key_fpr_expected" ]; then
+    die "der Schlüssel unter $key_url hat den Fingerprint ${fpr:-unbekannt},
    erwartet $key_fpr_expected. Das ist nicht dieses Repository (oder ein
    ersetzter Schlüssel) — es wurde nichts eingetragen."
-    fi
+  fi
+
+  if [ -s "$keyring" ] \
+    && [ "$(gpg --batch --show-keys --with-colons "$keyring" 2>/dev/null \
+      | awk -F: '/^fpr:/ {print $10; exit}')" = "$key_fpr_expected" ]; then
+    note "Archivschlüssel liegt schon unter $keyring (Fingerprint stimmt)"
+  else
     install -m 0644 "$tmp/archive.asc" "$keyring"
-    note "Schlüssel nach $keyring (Fingerprint stimmt)"
+    note "Schlüssel nach $keyring (Fingerprint $fpr)"
   fi
 
   printf 'deb [signed-by=%s] %s stable main\n' "$keyring" "$repo_url" >"$tmp/sources.list"
@@ -686,9 +691,6 @@ step_package() {
    danach dieses Skript erneut starten."
   fi
 }
-
-
-
 
 step_extras() {
   if [ -z "$extras" ]; then

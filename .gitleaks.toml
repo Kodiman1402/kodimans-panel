@@ -38,6 +38,11 @@ regexTarget = "line"
 regexes = ['''APT_GPG_KEY=''']
 
 [[allowlists]]
+description = '''`key_fpr_expected=` in packaging/install.sh: the fingerprint of the archive key — the public identifier printed by `gpg --fingerprint`, shipped on the APT landing page and in docs/INSTALL-UBUNTU.md. The private half exists only on the build host. The needle is the variable name together with that exact 40-hex value, so a *different* fingerprint written into the same file would still be reported. Same reason as the `APT_GPG_KEY=` entry above, found by the secret scan of commit 8dd056b, where the assignment shape tripped `generic-api-key`.'''
+regexTarget = "line"
+regexes = ['''key_fpr_expected=84E59B6FC4ABC13A66E6877638D2F1971AF657DF''']
+
+[[allowlists]]
 description = '''PEM marker without a body: two tests in `crates/panel-system/src/certs.rs` prove that an import with an empty chain and one into a symlinked target are refused *before* openssl runs, so they pass the bare key marker of a PEM block and no body. The needle below needs the marker, the escaped newline and the closing quote of the Rust literal; a real key (marker, escaped newline, base64) never matches it. Deliberately no `paths`: gitleaks 8.30.1 allows a finding when *any* condition of an entry matches (measured), so a path condition would silence every private-key finding in that file.'''
 regexTarget = "line"
 regexes = ['''"-----BEGIN PRIVATE KEY-----\\n"''']

@@ -13,8 +13,11 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
   Ubuntu ≥ 24.04, `amd64`, Terminal), erfragt Erreichbarkeit (HTTP, Let's
   Encrypt, eigenes Zertifikat), Zusatzpakete (PHP-FPM, MariaDB, Docker,
   fail2ban), Firewall, Timer und Zeitzone, zeigt eine Zusammenfassung und
-  arbeitet dann ab: Grundpakete, Repository (Fingerprint des Archivschlüssels
-  wird verglichen, ein anderer bricht vor dem Eintragen ab), `kodimans-panel`
+  arbeitet dann ab: Grundpakete, Repository (der Archivschlüssel wird bei jedem
+  Lauf geladen und sein Fingerprint verglichen — auch wenn schon einer liegt;
+  erst nach dem Vergleich wird Keyring und Sources-Datei geschrieben, ein
+  anderer Schlüssel bricht also ab, ohne eine Spur zu hinterlassen),
+  `kodimans-panel`
   mit `--force-confold`, Zusatzpakete, `acme_email` in der Conffile, nginx-Vhost
   aus der Paketvorlage mit `nginx -t` und automatischem Rückroll auf die
   Sicherung, Let's Encrypt per certbot inklusive Erneuerungs-Hook nach
