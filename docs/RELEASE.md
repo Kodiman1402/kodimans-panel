@@ -1,6 +1,20 @@
 # Release-Checkliste
 
-> **0.4.2 ist veröffentlicht** (6.12.2026): die Betriebsvorlagen (nginx-Vhost,
+> **0.4.3 ist veröffentlicht** (6.12.2026): das Panel trägt sein Maskottchen im
+> Kopf der Seitenleiste — als PNG-Konstante im Binary
+> (`crates/panel-web/src/brand.rs`, `include_bytes!`), ausgeliefert unter
+> `/brand/icon.png` auch ohne Sitzung (`image/png`,
+> `Cache-Control: private, max-age=86400`), darunter der Spendenlink zu Ko-fi;
+> das Paket bleibt eine Datei pro Unit, ein fehlendes Bild kann es nicht geben.
+> Tag-Lauf `47634813146` mit 11 von 11 grünen Jobs, `.deb` 11.699.852 Bytes
+> (`c4c09c67…`), `gh-pages` `beeb4c4` (26 Versionen), Release seit 09:56:03 UTC.
+> Belegt auf der Test-VM (Upgrade 0.4.2 → 0.4.3 aus dem eigenen Repository,
+> `verify-vm.sh` 47 Checks, `smoke-test.sh` und `lifecycle-test.sh` grün,
+> `/brand/icon.png` bytegleich zum Baum) und gegen die echte URL
+> (`verify-published.sh` grün, `install.sh` `31e7a86f…`, `--dry-run --yes`
+> Exit 0).
+>
+> **0.4.2 ist der Stand davor** (6.12.2026): die Betriebsvorlagen (nginx-Vhost,
 > TLS-Vhost, fail2ban) liegen unter `/usr/share/kodimans-panel/examples` statt
 > unter `/usr/share/doc`, das `postinst` zieht den alten Pfad beim Upgrade als
 > relativen Symlink nach, und `paneld.service` verträgt fehlende
@@ -43,7 +57,42 @@
 > Knopf, `/audit`) sind am 6.12.2026 auf der VM gefahren. Die Abschnitte unten
 > beschreiben den Weg dorthin und 0.3.8 als den Stand davor.
 
-Stand: **0.4.2 veröffentlicht** (6.12.2026: die Betriebsvorlagen liegen unter
+Stand: **0.4.3 veröffentlicht** (6.12.2026: das Maskottchen im Kopf der
+Seitenleiste — eine PNG-Konstante im Binary (`include_bytes!` in
+`crates/panel-web/src/brand.rs`, 50.916 Bytes, 147 × 192 Pixel), ausgeliefert
+unter `/brand/icon.png` mit `image/png`, `Cache-Control: private, max-age=86400`
+und `X-Content-Type-Options: nosniff`; die Adresse steht auf Anmeldung, `/setup`,
+Hinweisseite und als Favicon, also auch ohne Sitzung, darunter der Spendenlink zu
+Ko-fi). Das APT-Repository führt **26 Versionen**, zuletzt `0.4.3`, ausgeliefert
+als `gh-pages`-Commit `beeb4c4` (`InRelease` vom 6.12.2026 09:53:08 UTC, `.deb`
+mit 11.699.852 Bytes, `c4c09c67…`); `verify-published.sh --version 0.4.3 --deb …`
+meldet gegen die echte URL `OK: published APT repository verified` — Signatur,
+Fingerprint der Startseite, `Packages(.gz)` gegen `InRelease`, Indexeintrag,
+Pool-Größe und SHA256 sowie Byte-Gleichheit mit dem `.deb`. `install.sh` liegt
+unter derselben Adresse und ist bytegleich mit `packaging/install.sh` aus dem Tag
+(39.282 Bytes, `31e7a86f…`); auf der Test-VM lief er als
+`install.sh --dry-run --yes --mode http --no-ufw` mit Exit 0 durch. Die Test-VM
+hat 0.4.3 per `apt-get install kodimans-panel` aus dem eigenen Repository geholt
+(`apt-cache policy`: installiert = Kandidat = `0.4.3`), `dpkg -s` meldet
+`Version: 0.4.3`, `nginx`, `paneld` und `panel-web` sind `active`,
+`/brand/icon.png` antwortet mit 200 und ist bytegleich zum Baum (`6ea043ae…`),
+`/login` liefert 200, `smoke-test.sh` endet mit `smoke test passed`,
+`verify-vm.sh --require ufw,panel-backup.timer` meldet **47 Checks, 0 Fehler**,
+und `lifecycle-test.sh --upgrade` fährt 0.4.2 → 0.4.3 über die laufende
+Installation (Vhost, Releases, `current`, `panel.db` und Conffile unverändert),
+purged und adoptiert die Website danach wieder. Release „Kodimans Server Panel
+0.4.3“ ist seit 09:56:03 UTC öffentlich (`draft=false`, `make_latest`, kein
+Prerelease) mit vier Assets — Tarball 1.813.055 Bytes (`3617e12d…`), dessen
+`.sha256`, `.deb` (`c4c09c67…`) und `SHA256SUMS` (97 Bytes, bytegleich mit
+`dist/SHA256SUMS`). Das `.deb` ist das CI-Artefakt des Tags (Lauf `47634813146`,
+Job `deb package + smoke test`); der Lauf ist mit **11 von 11 Jobs grün**
+(`rustfmt`, `clippy`, `msrv`, `secret scan (gitleaks)`, `cargo audit`, `test`,
+`deb package + smoke test`, `upgrade + purge`, `signed apt repository`,
+`installer`, `source tarball`). Die `README.md` **im Paket** trägt im
+Roadmap-Abschnitt noch den Satz von 0.4.2; der Baum ist korrigiert, das Paket
+aber nicht neu gebaut — das holt der nächste Schnitt nach.
+
+Davor **0.4.2** (6.12.2026: die Betriebsvorlagen liegen unter
 `/usr/share/kodimans-panel/examples` statt unter `/usr/share/doc` — die
 Basisimages blenden das Verzeichnis per `dpkg.cfg.d/excludes`
 (`path-exclude=/usr/share/doc/*`) aus, dort kam das Paket ohne `examples/` an

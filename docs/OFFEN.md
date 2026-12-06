@@ -13,8 +13,12 @@ eigenen Repository (`apt-get install kodimans-panel` → `0.4.3`): `paneld`,
 ufw,panel-backup.timer` meldet **47 Prüfungen ohne Fehler**, und
 `/brand/icon.png` antwortet dort mit `200`, `image/png`,
 `private, max-age=86400` und 50.916 Bytes (SHA-256 `6ea043ae…`, bytegleich zum
-Baum). Offen ist an 0.4.3 nur noch ein Erstlauf von `install.sh` gegen die echte
-URL. Davor **0.4.2**: die Vorlagen liegen unter
+Baum); `lifecycle-test.sh` fuhr 0.4.2 → 0.4.3 mit dem Release-Asset (State
+unverändert), der Purge ließ die Websites stehen, der Reinstall adoptierte sie
+zurück. Offen ist an 0.4.3 nur noch ein Erstlauf von `install.sh` gegen die echte
+URL (als `--dry-run --yes` lief er dort mit Exit 0 durch), und der Roadmap-Satz
+in der **Paket**-README nennt noch 0.4.2: der Baum ist korrigiert, das `.deb`
+nicht neu gebaut. Davor **0.4.2**: die Vorlagen liegen unter
 `/usr/share/kodimans-panel/examples` (der alte Pfad ist ein relativer Symlink,
 den `postinst` beim Upgrade nachzieht), und `paneld` startet auch dort, wo
 `/etc/mysql`, `/etc/php` und `/var/log/mysql` fehlen (Tag-Lauf `47629692778`,
@@ -347,6 +351,28 @@ Reihenfolge, weil jedes davon eine Seite und ein Testpaar ist und keines den
 Entwurf eines anderen braucht.
 
 ## 6. Zustand der Installation (für den nächsten Lauf)
+
+* **0.4.3 ist veröffentlicht und auf der Test-VM installiert** (6.12.2026): Der
+  Tag-Lauf `47634813146` ist mit **11 von 11 Jobs grün** durch; das `.deb` ist
+  das CI-Artefakt des Jobs `deb package + smoke test` (11.699.852 Bytes,
+  `c4c09c67…`) und liegt so im Pool (`gh-pages` `beeb4c4`, 26 Versionen,
+  `InRelease` vom 6.12.2026 09:53:08 UTC); `verify-published.sh --version 0.4.3
+  --deb …` meldet gegen die echte URL `OK: published APT repository verified`,
+  das Release-Asset ist bytegleich. `install.sh` unter der echten URL ist
+  bytegleich mit dem Tag (39.282 Bytes, `31e7a86f…`) und lief dort als
+  `--dry-run --yes --mode http --no-ufw` mit Exit 0. Auf der VM: `apt-get install
+  kodimans-panel` → `0.4.3` (`apt-cache policy`: installiert = Kandidat),
+  `systemd-analyze verify` über alle acht Units ohne Befund, `dpkg --verify`
+  sauber, `/brand/icon.png` 200 mit `image/png` und `private, max-age=86400`
+  (50.916 Bytes, `6ea043ae…` = Baum), `smoke-test.sh` „smoke test passed“,
+  `verify-vm.sh --require ufw,panel-backup.timer` **47 Prüfungen, 0 Fehler**,
+  `lifecycle-test.sh --upgrade` mit dem Release-Asset von 0.4.2 auf 0.4.3
+  (Vhost, Releases, `current`, `panel.db` und Conffile unverändert; der Purge
+  ließ die Websites stehen, der Reinstall adoptierte sie zurück). Der Vhost ist
+  weiter der angepasste NAS-Vhost. Offen ist an der veröffentlichten Fassung nur
+  der Roadmap-Satz in der **Paket**-README, der noch 0.4.2 nennt: der Baum ist
+  korrigiert, das `.deb` nicht neu gebaut.
+
 
 * **0.4.2 ist veröffentlicht und auf der Test-VM installiert** (6.12.2026): Der
   Tag-Lauf `47629692778` ist mit **11 von 11 Jobs grün** durch; das `.deb` ist

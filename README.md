@@ -711,15 +711,19 @@ fehlen nur noch die bewusst zurückgestellten Punkte 44 und 45; 52 ist in Welle 
 nachgeholt (Code fertig, VM-Abnahme offen). Der Nachzügler 38 aus Welle 8 ist mit
 Welle 10 fertig geworden. Was heute offen ist, steht als Abhakliste mit Aufwand,
 Einstieg und Reihenfolge in [`docs/OFFEN.md`](docs/OFFEN.md). Der aktuelle Stand
-ist **0.4.2**: Die Betriebsvorlagen für Vhost und fail2ban liegen unter
-`/usr/share/kodimans-panel/examples` — dort, wo auch Basisimages sie sehen —, der
-alte Pfad `/usr/share/doc/kodimans-panel/examples` bleibt als relativer Symlink,
-und die `paneld`-Unit verträgt fehlende `ReadWritePaths`, sodass ein Image ohne
-`/etc/mysql` nicht mehr mit `226/NAMESPACE` scheitert. Davor die 0.4.1 mit der
-Ein-Befehl-Installation (`install.sh`), die 0.4.0 mit Welle 26 (Papierkorb für
-Dateien, Prozess-Limits) und die 0.3.8/0.3.9 mit den Wellen 24 und 25 sowie dem
-Fix an der Restore-Probe. Was sich geändert hat, steht in
-[`CHANGELOG.md`](CHANGELOG.md):
+ist **0.4.3**: Das Panel trägt sein Maskottchen im Kopf der Seitenleiste — als
+PNG-Konstante **im Binary** (`crates/panel-web/src/brand.rs`, `include_bytes!`),
+ausgeliefert unter `/brand/icon.png` auch ohne Sitzung, darunter der Spendenlink
+zu Ko-fi; ein fehlendes Bild kann es damit nicht geben. Davor die 0.4.2, die die
+Betriebsvorlagen für Vhost und fail2ban unter
+`/usr/share/kodimans-panel/examples` gelegt hat — dort, wo auch Basisimages sie
+sehen —, den alten Pfad `/usr/share/doc/kodimans-panel/examples` als relativen
+Symlink nachzieht und die `paneld`-Unit fehlende `ReadWritePaths` vertragen
+lässt, sodass ein Image ohne `/etc/mysql` nicht mehr mit `226/NAMESPACE`
+scheitert. Davor die 0.4.1 mit der Ein-Befehl-Installation (`install.sh`), die
+0.4.0 mit Welle 26 (Papierkorb für Dateien, Prozess-Limits) und die 0.3.8/0.3.9
+mit den Wellen 24 und 25 sowie dem Fix an der Restore-Probe. Was sich geändert
+hat, steht in [`CHANGELOG.md`](CHANGELOG.md):
 
 | Welle | Inhalt | Stand |
 |-------|--------|-------|
