@@ -94,14 +94,19 @@ AmbientCapabilities=CAP_SETUID CAP_SETGID
 # /etc/mysql and /var/log/mysql are the slow-query log: paneld drops
 # `conf.d/kodimans-slow.cnf` there and 0.2.1 answered "Read-only file system"
 # on the first save (found live, not by the tests). Both paths only exist with
-# mariadb-server installed; systemd ignores a missing entry here, exactly like
-# /etc/php on a host without PHP.
+# mariadb-server installed, /etc/php only with PHP and /etc/ufw only with ufw,
+# so all four carry a leading `-` ("ignore the entry when the path is missing").
+# Without it systemd fails the start with status 226/NAMESPACE - found on a
+# fresh Ubuntu 24.04 base image (6.12.2026), where /etc/mysql does not exist:
+# `paneld.service: Failed to set up mount namespacing: /etc/mysql: No such file
+# or directory`. `smoke-test.sh` now checks every entry without a `-` against
+# the file system.
 # /etc/kodimans holds `panel.toml`. `/settings` and `/notifications` render that
 # file in `panel-web` (which runs unprivileged and may not write below /etc) and
 # send it over the socket (`ConfigWrite`), so this is the process that writes
 # it. 0.2.x tried the other way round and every save answered "I/O error on
 # /etc/kodimans/panel.toml.tmp: Read-only file system (os error 30)".
-ReadWritePaths=/etc/nginx /etc/paneld /etc/php /var/www /var/lib/paneld /var/lib/nginx /var/log/nginx /run/paneld -/var/backups/kodimans-panel /etc/ufw -/run/ufw.lock -/run/mysqld /etc/cron.d /var/log/kodimans /etc/mysql /var/log/mysql /etc/kodimans /etc/ssh
+ReadWritePaths=/etc/nginx /etc/paneld -/etc/php /var/www /var/lib/paneld /var/lib/nginx /var/log/nginx /run/paneld -/var/backups/kodimans-panel -/etc/ufw -/run/ufw.lock -/run/mysqld /etc/cron.d /var/log/kodimans -/etc/mysql -/var/log/mysql /etc/kodimans /etc/ssh
 
 [Install]
 WantedBy=multi-user.target

@@ -563,12 +563,15 @@ nginx bekommt einen eigenen Vhost für die Panel-Domain. `paneld` verwaltet nur
 eigenen Namen (`kodimans-panel-ui`), damit kein Panel-Deploy ihn anfasst.
 
 Das Paket legt eine fertige Vorlage unter
-`/usr/share/doc/kodimans-panel/examples/kodimans-panel-ui.conf` ab — HTTP auf
+`/usr/share/kodimans-panel/examples/kodimans-panel-ui.conf` ab — HTTP auf
 Port 80 als `default_server`, gedacht für eine Kiste ohne eigene Domain. Sie
-wird **nicht** automatisch aktiviert:
+wird **nicht** automatisch aktiviert (bis 0.4.1 lag der Ordner unter
+`/usr/share/doc/kodimans-panel/examples`; dorthin zeigt ein Symlink weiter,
+damit ältere Verweise aufgehen — beim Upgrade von ≤ 0.4.1 setzt ihn
+`postinst`, weil dpkg ihn dort nicht anlegen kann):
 
 ```bash
-sudo install -m 0644 /usr/share/doc/kodimans-panel/examples/kodimans-panel-ui.conf \
+sudo install -m 0644 /usr/share/kodimans-panel/examples/kodimans-panel-ui.conf \
   /etc/nginx/sites-available/kodimans-panel-ui
 sudo ln -sfn ../sites-available/kodimans-panel-ui /etc/nginx/sites-enabled/
 sudo rm -f /etc/nginx/sites-enabled/default   # sonst gewinnt die Willkommensseite
@@ -578,7 +581,7 @@ curl -s http://<server>/healthz               # {"status":"ok", …}
 
 Für HTTPS mit eigener Domain stattdessen die TLS-Vorlage aktivieren:
 `kodimans-panel-ui-tls.conf` (liegt neben der HTTP-Fassung unter
-`/usr/share/doc/kodimans-panel/examples/`). Sie terminiert TLS auf 443, leitet
+`/usr/share/kodimans-panel/examples/`). Sie terminiert TLS auf 443, leitet
 Port 80 dorthin um und erwartet die Zertifikate unter
 `/etc/kodimans-panel/tls/{fullchain,privkey}.pem` — ein Pfad, der die CA
 offenlässt (siehe 4.1). Solange dort nichts liegt, scheitert `nginx -t` mit
@@ -587,7 +590,7 @@ Zertifikat scharf schalten.
 
 ```bash
 sudo rm -f /etc/nginx/sites-enabled/default
-sudo install -m 0644 /usr/share/doc/kodimans-panel/examples/kodimans-panel-ui-tls.conf \
+sudo install -m 0644 /usr/share/kodimans-panel/examples/kodimans-panel-ui-tls.conf \
   /etc/nginx/sites-available/kodimans-panel-ui
 sudo ln -sfn ../sites-available/kodimans-panel-ui /etc/nginx/sites-enabled/
 sudo nginx -t                     # erst nach 4.1 erfolgreich
@@ -1069,10 +1072,10 @@ liegt es nur als Beispiel bei):
 ```bash
 sudo apt install fail2ban
 sudo install -m 0644 \
-  /usr/share/doc/kodimans-panel/examples/fail2ban/kodimans-panel-login.conf \
+  /usr/share/kodimans-panel/examples/fail2ban/kodimans-panel-login.conf \
   /etc/fail2ban/filter.d/
 sudo install -m 0644 \
-  /usr/share/doc/kodimans-panel/examples/fail2ban/kodimans-panel-login.local \
+  /usr/share/kodimans-panel/examples/fail2ban/kodimans-panel-login.local \
   /etc/fail2ban/jail.d/
 # Eigene öffentliche Adresse ergänzen, BEVOR scharf geschaltet wird
 sudo sed -i "s#^ignoreip = \(.*\)#ignoreip = \1 $(curl -4 -s https://api.ipify.org)#" \
@@ -1316,7 +1319,7 @@ set_real_ip_from ::1;
 real_ip_header CF-Connecting-IP;
 ```
 
-Die Vorlagen unter `/usr/share/doc/kodimans-panel/examples/` bleiben in allen
+Die Vorlagen unter `/usr/share/kodimans-panel/examples/` bleiben in allen
 drei Fällen unverändert: `set_real_ip_from` gehört in die lokale Kopie, weil nur
 der Betreiber weiß, wer davor steht.
 

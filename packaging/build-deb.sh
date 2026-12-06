@@ -136,18 +136,25 @@ install -m 0640 packaging/etc/panel.toml "$stage/etc/kodimans/panel.toml"
 install -m 0644 README.md "$stage/usr/share/doc/$pkg/README.md"
 # Vorlage für den Reverse Proxy der UI. Nur Beispiel, kein Conffile und nicht
 # aktiviert: welcher Port/welche Domain gilt, entscheidet der Betreiber.
-install -d "$stage/usr/share/doc/$pkg/examples"
+# Ablage unter /usr/share/<pkg>, nicht unter /usr/share/doc: Basisimages
+# (ubuntu-base, Docker) blenden /usr/share/doc per dpkg.cfg.d/excludes aus, und
+# der Erstlauf braucht die Vorlage. Der alte Pfad bleibt als Symlink, damit
+# Verweise aus älteren Anleitungen weiter aufgehen; beim Upgrade von <= 0.4.1
+# kann dpkg ihn nicht anlegen (das Verzeichnis der alten Version ist beim
+# Entpacken noch da) - `postinst` setzt ihn dort nach.
+install -d "$stage/usr/share/$pkg/examples"
 install -m 0644 packaging/etc/nginx/kodimans-panel-ui.conf \
   packaging/etc/nginx/kodimans-panel-ui-tls.conf \
-  "$stage/usr/share/doc/$pkg/examples/"
+  "$stage/usr/share/$pkg/examples/"
 # fail2ban-Filter und -Jail für das Login. Ebenfalls nur Beispiel: fail2ban ist
 # eine eigene Entscheidung, muss installiert sein und bannt Adressen, was auf
 # einem fremden Rechner niemand unbeabsichtigt bekommen soll.
-install -d "$stage/usr/share/doc/$pkg/examples/fail2ban"
+install -d "$stage/usr/share/$pkg/examples/fail2ban"
 install -m 0644 packaging/etc/fail2ban/filter.d/kodimans-panel-login.conf \
-  "$stage/usr/share/doc/$pkg/examples/fail2ban/"
+  "$stage/usr/share/$pkg/examples/fail2ban/"
 install -m 0644 packaging/etc/fail2ban/jail.d/kodimans-panel-login.local \
-  "$stage/usr/share/doc/$pkg/examples/fail2ban/"
+  "$stage/usr/share/$pkg/examples/fail2ban/"
+ln -s "../../$pkg/examples" "$stage/usr/share/doc/$pkg/examples"
 # Which manuals end up in the package decides how the README refers to them
 # (see the block below); collected here, used there.
 docs_shipped=""

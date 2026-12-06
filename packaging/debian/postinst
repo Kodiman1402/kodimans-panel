@@ -45,6 +45,31 @@ case "$1" in
       install -d -m 0750 -o mysql -g mysql /var/log/mysql
     fi
 
+    # Templates (nginx vhost, fail2ban) moved from
+    # /usr/share/doc/kodimans-panel/examples to /usr/share/kodimans-panel/examples
+    # in 0.4.2: base images blank out /usr/share/doc via
+    # `path-exclude=/usr/share/doc/*` in dpkg.cfg.d/excludes, and the installer
+    # needs one of those templates for the vhost. The package carries the old
+    # path as a relative symlink - that works on a fresh installation. On an
+    # *upgrade* from <= 0.4.1 dpkg cannot create it: while unpacking, the
+    # directory of the old version is still in the way (dpkg leaves it alone and
+    # only removes the old files afterwards). Measured on the test VM on
+    # 6.12.2026, 0.4.1 -> 0.4.2: an empty directory remained, while `dpkg -L`
+    # lists the symlink. So: an empty leftover directory gives way to the
+    # symlink; a filled one stays (somebody put files there) and is reported.
+    if [ -d /usr/share/kodimans-panel/examples ] \
+       && [ -d /usr/share/doc/kodimans-panel/examples ] \
+       && [ ! -L /usr/share/doc/kodimans-panel/examples ]; then
+      if rmdir /usr/share/doc/kodimans-panel/examples 2>/dev/null; then
+        ln -s ../../kodimans-panel/examples /usr/share/doc/kodimans-panel/examples \
+          || true
+      else
+        echo "kodimans-panel: /usr/share/doc/kodimans-panel/examples is not" >&2
+        echo "  empty and was left as it is - the templates are shipped under" >&2
+        echo "  /usr/share/kodimans-panel/examples since 0.4.2." >&2
+      fi
+    fi
+
     # The UI runs as panelweb: it may read the config, nobody else should.
     if [ -f /etc/kodimans/panel.toml ]; then
       chown root:kodimans /etc/kodimans/panel.toml

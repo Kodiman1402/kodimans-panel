@@ -4,6 +4,45 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionierung nach
 [SemVer](https://semver.org/lang/de/).
 
+## [0.4.2] - 6.12.2026
+
+### Behoben
+
+* **Der Erstlauf scheiterte in Basisimages, weil die Vhost- und
+  fail2ban-Vorlagen unter `/usr/share/doc` lagen.** `ubuntu-base` und die
+  Docker-Basisimages blenden dieses Verzeichnis per
+  `dpkg.cfg.d/excludes` (`path-exclude=/usr/share/doc/*`) aus; das Paket kam
+  dort ohne `examples/` an, und `install.sh` brach im Schritt „nginx-Vhost“ mit
+  `Fehler: Vorlage fehlt: … (Paket vollständig installiert?)` und Exit 3 ab —
+  nachdem Repository und Paket schon installiert waren (gefunden im ersten
+  Lauf auf einer frischen Ubuntu-24.04-Basis, 6.12.2026). Die Vorlagen liegen
+  jetzt unter `/usr/share/kodimans-panel/examples/` (Betriebsmaterial, keine
+  Doku), `install.sh` nimmt weiter den doc-Pfad, wenn ein Paket ≤ 0.4.1
+  installiert ist, und die Meldung nennt die Ursache statt „Paket vollständig
+  installiert?“. Den alten Pfad legt das Paket als relativen Symlink an; beim
+  **Upgrade** von ≤ 0.4.1 kann dpkg ihn nicht anlegen, weil das Verzeichnis der
+  alten Version beim Entpacken noch im Weg steht (auf der Test-VM gemessen:
+  `dpkg -L` nennt den Symlink, auf der Platte blieb ein leeres Verzeichnis).
+  `postinst` räumt deshalb ein leeres Verzeichnis weg und setzt den Symlink; ein
+  gefülltes bleibt stehen und wird auf stderr gemeldet.
+* **`paneld` startete auf einem frischen Basisimage nicht
+  (`status=226/NAMESPACE`).** Die Unit listete `/etc/mysql`, `/var/log/mysql`,
+  `/etc/php` und `/etc/ufw` in `ReadWritePaths` ohne führendes `-`; fehlt ein
+  Pfad, bricht systemd den Start mit `Failed to set up mount namespacing: …:
+  No such file or directory` ab. Auf der Test-VM existierten alle vier, im
+  `ubuntu-base`-Image keiner. Alle vier tragen jetzt `-` („Eintrag ignorieren,
+  wenn der Pfad fehlt"), und `smoke-test.sh` prüft jeden Eintrag ohne `-` gegen
+  das Dateisystem.
+
+### Geändert
+
+* `docs/INSTALL-UBUNTU.md` nennt für Vhost- und fail2ban-Vorlagen den neuen
+  Pfad (`/usr/share/kodimans-panel/examples/`); der Hinweis auf den Symlink
+  steht am Vorlagen-Absatz.
+* `smoke-test.sh` prüft die Vorlagen (neuer Pfad vorhanden, alter Pfad löst
+  auf) — ein Paket im alten Layout fällt damit im Test auf, nicht erst im
+  Erstlauf.
+
 ## [0.4.1] - 6.12.2026
 
 ### Hinzugefügt
@@ -3126,6 +3165,7 @@ Erster Stand, der als Paket auf Ubuntu 24.04 installierbar ist.
      Tag haben. 0.1.0/0.1.1 liegen als .deb im APT-Repository, aber ohne Tag;
      0.1.3 bis 0.1.7 und 0.1.10 bis 0.1.12 waren interne Stände. -->
 [Unveröffentlicht]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.1...HEAD
+[0.4.2]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.9...v0.4.0
 [0.3.9]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.8...v0.3.9

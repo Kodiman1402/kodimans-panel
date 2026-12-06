@@ -58,6 +58,21 @@ for unit in paneld panel-web; do
     || fail "$unit is not enabled — the panel would not come back after a reboot"
 done
 
+# Since 0.4.2 the templates (nginx vhost, fail2ban) live under
+# /usr/share/kodimans-panel/examples, because base images blank out
+# /usr/share/doc via `path-exclude=/usr/share/doc/*` and install.sh needs the
+# vhost template on a first run. Both paths have to resolve to the same file:
+# the old one is a symlink since 0.4.2 and postinst converts the empty
+# directory an upgrade from <= 0.4.1 leaves behind. A package built the old way
+# fails here, not only on an ubuntu-base image.
+step "package templates"
+tmpl=/usr/share/kodimans-panel/examples/kodimans-panel-ui.conf
+[ -f "$tmpl" ] \
+  || fail "$tmpl is missing — templates before 0.4.2 lived under /usr/share/doc only, which base images drop"
+[ -f /usr/share/doc/kodimans-panel/examples/kodimans-panel-ui.conf ] \
+  || fail "/usr/share/doc/kodimans-panel/examples does not resolve — on an upgrade from <= 0.4.1 dpkg leaves an empty directory there and postinst has to replace it with the symlink"
+printf '  templates under /usr/share/kodimans-panel/examples, old path resolves\n'
+
 # The Firewall page talks to the packet filter through the daemon, so the
 # sandbox has to allow it: AF_NETLINK for `iptables`, CAP_NET_ADMIN to change
 # rules, /etc/ufw to persist them and a writable TMPDIR because ufw writes its
@@ -104,8 +119,25 @@ printf '  CAP_SETUID is effective, runuser -u postgres works\n'
 # mentioning the path would satisfy grep and hide the bug.
 step "cron wiring"
 paths=$(systemctl show -p ReadWritePaths --value paneld.service)
+# systemd reports the entries as written in the unit. A leading `-` means
+# "ignore this entry when the path is missing", so comparisons below run on the
+# list without those prefixes.
+paths_plain=$(printf '%s' "$paths" | tr ' ' '\n' | sed 's/^-//' | tr '\n' ' ')
+# The reverse direction: an entry *without* the prefix must exist on this host,
+# otherwise systemd aborts the start with status 226/NAMESPACE
+# ("Failed to set up mount namespacing: /etc/mysql: No such file or directory").
+# 0.4.1 shipped with /etc/mysql, /var/log/mysql, /etc/php and /etc/ufw listed
+# that way - fine on the test VM, fatal on a fresh base image where none of them
+# is installed.
+for entry in $paths; do
+  case "$entry" in
+    -*) continue ;;
+  esac
+  [ -e "$entry" ] \
+    || fail "paneld.service lists $entry without a leading '-' but it does not exist — systemd fails the start with 226/NAMESPACE"
+done
 for dir in /etc/cron.d /var/log/kodimans; do
-  case " $paths " in
+  case " $paths_plain " in
     *" $dir "*) ;;
     *) fail "paneld.service does not list $dir in ReadWritePaths — every cron save would fail" ;;
   esac
@@ -116,7 +148,7 @@ done
 # entry, so every save died with "Read-only file system" and the page could
 # only answer 422 - the setting looked refused, not broken.
 step "ssh wiring"
-case " $paths " in
+case " $paths_plain " in
   *" /etc/ssh "*) ;;
   *) fail "paneld.service does not list /etc/ssh in ReadWritePaths — every SSH save would fail" ;;
 esac
@@ -131,7 +163,7 @@ printf '  /etc/cron.d and /var/log/kodimans are writable for paneld\n'
 if [ -d /etc/mysql ]; then
   step "slow-query log wiring"
   for dir in /etc/mysql /var/log/mysql; do
-    case " $paths " in
+    case " $paths_plain " in
       *" $dir "*) ;;
       *) fail "paneld.service does not list $dir in ReadWritePaths — saving the slow-query log would fail" ;;
     esac
@@ -146,7 +178,7 @@ fi
 # on /etc/kodimans/panel.toml.tmp: Read-only file system (os error 30)" — the
 # UI is unprivileged and `ProtectSystem=strict` makes /etc read-only for it.
 step "settings wiring"
-case " $paths " in
+case " $paths_plain " in
   *" /etc/kodimans "*) ;;
   *) fail "paneld.service does not list /etc/kodimans in ReadWritePaths — saving the settings would fail" ;;
 esac

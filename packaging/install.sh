@@ -59,7 +59,12 @@ toml=/etc/kodimans/panel.toml
 vhost=/etc/nginx/sites-available/kodimans-panel-ui
 vhost_link=/etc/nginx/sites-enabled/kodimans-panel-ui
 tls_dir=/etc/kodimans-panel/tls
-examples=/usr/share/doc/kodimans-panel/examples
+examples=/usr/share/kodimans-panel/examples
+# Bis 0.4.1 lagen die Vorlagen unter /usr/share/doc/kodimans-panel/examples.
+# Basisimages (ubuntu-base, Docker) blenden /usr/share/doc per
+# dpkg.cfg.d/excludes aus — dort fehlten sie, und der Erstlauf brach ab.
+# Seit 0.4.2 liegen sie unter /usr/share, der alte Pfad bleibt als Symlink.
+[ -d "$examples" ] || examples=/usr/share/doc/kodimans-panel/examples
 
 mode=""
 domain=""
@@ -790,7 +795,7 @@ step_vhost() { # step_vhost http|tls
   step "nginx-Vhost ($kind)"
   if [ ! -f "$src" ]; then
     if [ "$dry_run" -eq 0 ]; then
-      die "Vorlage fehlt: $src (Paket vollständig installiert?)"
+      die "Vorlage fehlt: $src (Paket installiert? In Basisimages mit path-exclude=/usr/share/doc/* fehlen die Beispiele bis 0.4.1)"
     fi
     # Im Trockenlauf auf einem Host ohne Paket ist das erwartbar: die Vorlage
     # kommt in Schritt 4, der hier nur angekündigt wird.
