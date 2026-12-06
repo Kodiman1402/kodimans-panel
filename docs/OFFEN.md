@@ -1,8 +1,8 @@
 # Offene Punkte
 
-Stand **6.12.2026**: **0.4.4 ist der aktuelle Schnitt** — ein reiner
-Doku-Schnitt ohne Codeänderung. Er holt nach, was bei 0.4.3 liegen blieb: die im
-Paket mitgelieferte `README.md` nannte im ausgelieferten `.deb` weiter `0.4.2` als
+Stand **6.12.2026**: **0.4.4 ist veröffentlicht** — ein reiner Doku-Schnitt ohne
+Codeänderung. Er holt nach, was bei 0.4.3 liegen blieb: die im Paket
+mitgelieferte `README.md` nannte im ausgelieferten `.deb` weiter `0.4.2` als
 aktuellen Stand, weil die Doku erst nach dem Paketbau nachgezogen wurde. Genau
 davor warnt `docs/RELEASE.md` („Was tatsächlich ausgeliefert wurde, war dieses
 Artefakt bisher nicht“); 0.4.4 belegt die Regel am Paket selbst. Zahlen, Hashes
@@ -350,13 +350,18 @@ Entwurf eines anderen braucht.
 
 ## 6. Zustand der Installation (für den nächsten Lauf)
 
-* **0.4.4 ist der aktuelle Schnitt** (6.12.2026): reine Doku. Die `README.md`
-  im ausgelieferten 0.4.3-`.deb` nannte im Roadmap-Abschnitt noch `0.4.2` als
+* **0.4.4 ist veröffentlicht** (6.12.2026): reine Doku. Die `README.md` im
+  ausgelieferten 0.4.3-`.deb` nannte im Roadmap-Abschnitt noch `0.4.2` als
   aktuellen Stand, weil der README-Nachzug erst nach dem Paketbau in den Baum
   kam; 0.4.4 baut denselben Code mit korrigierter Doku und belegt damit die
   Regel „alle inhaltlichen Änderungen vor dem Paketbau committen“ am Artefakt
   selbst. Am Code ändert sich nichts: dieselben Binaries, dieselben Units, keine
-  neue Route, keine Migration.
+  neue Route, keine Migration. Belegt: Tag-Lauf `47637755833` (11 von 11 Jobs
+  grün), `.deb` 11.700.732 Bytes `ade1f697…` (bytegleich als CI-Artefakt,
+  Release-Asset, APT-Pool und `dist/SHA256SUMS`), `gh-pages` `ff97294` mit
+  **27 Versionen**, `verify-published.sh` grün, Lifecycle 0.4.3 → 0.4.4 auf der
+  Test-VM, dort `verify-vm.sh` **47 Checks ohne Fehler**, `smoke-test.sh` grün,
+  und die **Paket**-README sagt wieder „Stand 0.4.4“ — der Punkt, offen war.
 * **0.4.3 ist veröffentlicht und auf der Test-VM installiert** (6.12.2026): Der
   Tag-Lauf `47634813146` ist mit **11 von 11 Jobs grün** durch; das `.deb` ist
   das CI-Artefakt des Jobs `deb package + smoke test` (11.699.852 Bytes,
@@ -375,8 +380,8 @@ Entwurf eines anderen braucht.
   (Vhost, Releases, `current`, `panel.db` und Conffile unverändert; der Purge
   ließ die Websites stehen, der Reinstall adoptierte sie zurück). Der Vhost ist
   weiter der angepasste NAS-Vhost. Der Roadmap-Satz in der **Paket**-README
-  nannte noch 0.4.2 — der Baum war korrigiert, das `.deb` nicht neu gebaut; das
-  holt 0.4.4 nach.
+  nannte noch 0.4.2 — der Baum war korrigiert, das `.deb` nicht neu gebaut; 0.4.4
+  hat das nachgeholt.
 
 
 * **0.4.2 ist veröffentlicht und auf der Test-VM installiert** (6.12.2026): Der

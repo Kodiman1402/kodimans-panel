@@ -1,11 +1,14 @@
 # Release-Checkliste
 
-> **0.4.4 ist geschnitten** (6.12.2026): ein reiner Doku-Schnitt ohne
+> **0.4.4 ist veröffentlicht** (6.12.2026): ein reiner Doku-Schnitt ohne
 > Codeänderung. Die `README.md` im ausgelieferten 0.4.3-`.deb` nannte im
 > Roadmap-Abschnitt noch `0.4.2` als aktuellen Stand, weil der Nachzug damals
 > erst nach dem Paketbau in den Baum kam; 0.4.4 baut denselben Code mit
 > korrigierter Doku und belegt damit die Regel aus §4 („Was tatsächlich
-> ausgeliefert wurde, war dieses Artefakt bisher nicht“) am Artefakt selbst.
+> ausgeliefert wurde, war dieses Artefakt bisher nicht“) am Artefakt selbst:
+> Tag-Lauf `47637755833` mit 11 von 11 grünen Jobs, `.deb` 11.700.732 Bytes
+> (`ade1f697…`), `gh-pages` `ff97294` (27 Versionen), Lifecycle 0.4.3 → 0.4.4
+> und `verify-vm.sh` 47 Checks auf der Test-VM.
 >
 > **0.4.3 ist der Stand davor** (6.12.2026): das Panel trägt sein Maskottchen im
 > Kopf der Seitenleiste — eine PNG-Konstante im Binary (`include_bytes!` in
@@ -58,12 +61,38 @@
 > Knopf, `/audit`) sind am 6.12.2026 auf der VM gefahren. Die Abschnitte unten
 > beschreiben den Weg dorthin und 0.3.8 als den Stand davor.
 
-Stand: **0.4.4 geschnitten** (6.12.2026: reine Doku — die mitgelieferte
+Stand: **0.4.4 veröffentlicht** (6.12.2026: reine Doku — die mitgelieferte
 `README.md` nennt wieder den veröffentlichten Stand, nachdem die 0.4.3 im Paket
-noch `0.4.2` als aktuell auswies; der Lifecycle-Lauf geht von 0.4.3 auf 0.4.4).
-Lauf-Nummer, `.deb`-Größe und Hash, `gh-pages`-Commit sowie die VM-Messungen
-stehen hier, sobald der Tag-Lauf durch ist; der APT-Pool führt danach
-**27 Versionen**. Davor **0.4.3** (6.12.2026: das Maskottchen im Kopf der
+noch `0.4.2` als aktuell auswies). Der Tag-Lauf `47637755833` ist mit **11 von
+11 Jobs grün** (`rustfmt`, `clippy`, `msrv`, `secret scan (gitleaks)`,
+`cargo audit`, `test`, `deb package + smoke test`, `upgrade + purge`,
+`signed apt repository`, `installer`, `source tarball`). Das `.deb` ist das
+CI-Artefakt des Tags: 11.700.732 Bytes, `ade1f697…` — bytegleich mit der Datei
+auf der Release-Seite, im APT-Pool und in `dist/SHA256SUMS` (97 Bytes). Das
+APT-Repository führt **27 Versionen**, zuletzt `0.4.4`, ausgeliefert als
+`gh-pages`-Commit `ff97294` (`InRelease` vom 6.12.2026 10:23:54 UTC);
+`verify-published.sh --version 0.4.4 --deb …` meldet `OK: published APT
+repository verified` (Signatur, Fingerprint der Startseite, `Packages(.gz)`
+gegen `InRelease`, Indexeintrag, Pool-Größe, SHA256, Byte-Gleichheit), und
+`selftest.sh` prüfte den signierten Index auf der Test-VM (apt-get update,
+Auflösung, abgelehnte Manipulation, abgelehnter fremder Schlüssel). `install.sh`
+ist unverändert (`31e7a86f…`, 39.282 Bytes) und liegt bytegleich unter derselben
+Adresse. Release „Kodimans Server Panel 0.4.4“ ist seit 10:31:15 UTC öffentlich
+(`draft=false`, `make_latest`, kein Prerelease) mit vier Assets — Tarball
+1.815.976 Bytes (`50d6be5e…`), dessen `.sha256`, `.deb` (`ade1f697…`) und
+`SHA256SUMS`. Im Paket: `Version: 0.4.4`, alle drei Binaries melden `0.4.4`, die
+README darin „Stand 0.4.4 (veröffentlicht: 0.4.4)“, im README kein
+`](docs/`-Verweis mehr (der Bau schreibt ihn auf `OFFEN.md` um), und die
+PNG-Signatur steckt weiter genau einmal in `usr/bin/panel-web`. Auf der Test-VM
+holte `apt-get install kodimans-panel` die 0.4.4 aus dem eigenen Repository
+(`apt-cache policy`: installiert = Kandidat = `0.4.4`); `nginx`, `paneld` und
+`panel-web` sind `active`, `/healthz` meldet `0.4.4`, die README unter
+`/usr/share/doc/kodimans-panel` trägt den neuen Stand,
+`verify-vm.sh --require ufw,panel-backup.timer` gibt **47 Checks, 0 Fehler**,
+`smoke-test.sh` endet mit `smoke test passed`, und `lifecycle-test.sh --upgrade`
+fährt 0.4.3 → 0.4.4 über die laufende Installation (Vhost, Releases, `current`,
+`panel.db` und Conffile unverändert), purged und adoptiert die Website danach
+wieder. Davor **0.4.3** (6.12.2026: das Maskottchen im Kopf der
 Seitenleiste — eine PNG-Konstante im Binary (`include_bytes!` in
 `crates/panel-web/src/brand.rs`, 50.916 Bytes, 147 × 192 Pixel), ausgeliefert
 unter `/brand/icon.png` mit `image/png`, `Cache-Control: private, max-age=86400`
@@ -876,6 +905,21 @@ antwortet `release not found` (gh will dort einen Tag), und ein `POST` auf
 `GET /releases/tags/<tag>` (das für Drafts `404` liefert). Alles andere
 (PATCH, Freigeben) läuft weiter über die Id; am 6.12.2026 bei `0.4.3` genau so
 gegangen.
+
+Zwei Stolpersteine von `0.4.4` (6.12.2026), beide ohne Schaden, aber mit einem
+zweiten Anlauf:
+
+* **`gh release upload` sucht den Draft im aktuellen Repository.** Im internen
+  Baum (anderer Remote, dort gibt es kein Release) antwortet es
+  `release not found`, obwohl der Draft im öffentlichen Repository liegt —
+  richtig ist `gh release upload <tag> <dateien> --repo <owner>/<repo>` oder der
+  Aufruf aus dem öffentlichen Checkout. Das gilt auch für
+  `gh release download`.
+* **`make_latest` verträgt sich nicht mit einem Draft.** Ein `PATCH` mit
+  `draft=true` **und** `make_latest=true` endet mit `422 Validation Failed:
+  Latest release cannot be draft or prerelease.` Also erst `name`/`body`/
+  `tag_name` patchen und die Assets hochladen, dann beim Veröffentlichen
+  `-F draft=false -F make_latest=true -f tag_name=<tag>` zusammen schicken.
 
 `tag_name` gehört in jeden `PATCH`; ohne das Feld heißt der Eintrag danach
 `untagged-…`. Gibt es nach einem versehentlichen zweiten Eintrag zwei Releases
