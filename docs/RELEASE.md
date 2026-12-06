@@ -38,9 +38,10 @@ das Paket in ihrem apt-Cache trägt denselben SHA-256 wie das Release-Artefakt,
 `verify-vm.sh` meldet **46 Checks, 0 Fehler** und `verify-waves.sh` „all 11
 measurement(s) passed“. Vorher auf derselben VM der Lifecycle
 `0.4.0 → 0.4.0+lifecycle.1` mit dem Zertifikatsteil („`/etc/paneld/ssl`
-survived the purge and nginx -t still loads it“); die Purge-Hälfte läuft
-weiterhin nur dort, weil ein Purge die auf der VM abgenommenen Sites und Konten
-löschen würde. Release „Kodimans Server Panel 0.4.0“ ist seit 05:55:48 UTC
+survived the purge and nginx -t still loads it“); der Purge nahm dabei die
+UI-Datenbank mit, sie kam anschließend aus der nächtlichen Kopie in
+`/var/backups/kodimans-panel/` zurück. Release „Kodimans Server Panel 0.4.0“
+ist seit 05:55:48 UTC
 öffentlich (`draft=false`, `make_latest`, kein Prerelease) mit vier Assets —
 Tarball 1.726.167 Bytes (`09dd86f8…`), dessen `.sha256`, `.deb` (`4d5abfed…`)
 und `SHA256SUMS` (97 Bytes). Das `.deb` ist das CI-Artefakt des Tags (Lauf
