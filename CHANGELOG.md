@@ -32,8 +32,9 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 * **Der Lifecycle-Test prüft ein Panel-Zertifikat über den Purge hinweg.** Er
   legt ein selbstsigniertes Zertifikat unter `/etc/paneld/ssl/<slug>` an, hängt
   einen Loopback-`server`-Block mit `ssl_certificate` an den Vhost und prüft
-  nach `apt-get purge` dreierlei: `nginx -t` läuft, die TLS-Site antwortet, und
-  das apt-Protokoll nennt den Grund für das liegen gebliebene Verzeichnis. Ohne
+  nach `apt-get purge` dreierlei: `/etc/paneld/ssl` ist noch da, `nginx -t`
+  läuft weiter (es parst und **lädt** die Datei, die der Vhost nennt) und das
+  apt-Protokoll nennt den Grund für das liegen gebliebene Verzeichnis. Ohne
   `openssl` überspringt er den Teil mit einem Hinweis.
 
 ### Behoben

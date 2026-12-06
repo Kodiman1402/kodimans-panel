@@ -158,13 +158,15 @@ und `/etc/nginx`, installiert neu und nimmt die Site per `panelctl site apply`
 wieder auf — mit identischer Historie.
 
 Vor dem Purge baut es außerdem ein Panel-Zertifikat auf: ein selbstsigniertes
-Paar unter `/etc/paneld/ssl/<slug>` und ein Loopback-`server`-Block mit
-`ssl_certificate` im Vhost. Nach dem Purge muss `nginx -t` laufen, die TLS-Site
-antworten und das apt-Protokoll den Grund nennen, warum `/etc/paneld/ssl`
-liegen geblieben ist (siehe `postrm`) — ohne die Dateien scheiterte nginx an
-„cannot load certificate“. Fehlt `openssl`, überspringt der Test diesen Teil mit
-einem Hinweis; danach stellt er den Vhost wieder her und räumt das Zertifikat
-weg.
+Paar unter `/etc/paneld/ssl/<slug>` und einen Loopback-`server`-Block mit
+`ssl_certificate` im Vhost. Nach dem Purge muss `nginx -t` weiterlaufen (es lädt
+das Zertifikat), `/etc/paneld/ssl` noch da sein und das apt-Protokoll den Grund
+nennen, warum es liegen blieb (siehe `postrm`) — ohne die Dateien scheiterte
+nginx an „cannot load certificate“. Fehlt `openssl`, überspringt der Test diesen
+Teil mit einem Hinweis; danach stellt er den Vhost wieder her und räumt das
+Zertifikat weg. Eine echte TLS-Anfrage prüft er bewusst nicht: der zweite
+Listener auf einem freien Port war im CI nicht erreichbar, und `nginx -t` ist
+der Schritt, der ohne die Datei scheitert.
 
 Die `paneld`-Version in `/healthz` ist die **einkompilierte**
 `CARGO_PKG_VERSION` aus `Cargo.toml`; `PKG_VERSION=` im Build ändert nur die

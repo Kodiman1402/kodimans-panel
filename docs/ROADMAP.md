@@ -1142,9 +1142,10 @@ lässt, `ssl_certificate /etc/paneld/ssl/<slug>/fullchain.pem` nennt — nach de
 nächsten Reload stand die Site (`nginx -t`: „cannot load certificate“). Jetzt
 prüft der `postrm` die Referenz: bleibt sie bestehen, überlebt genau `ssl/`,
 der Rest geht, und stderr nennt Grund und Aufräumbefehl. Der Lifecycle-Test
-baut den Fall mit einem selbstsignierten Zertifikat auf und prüft `nginx -t`,
-die Antwort der TLS-Site und die Warnung im apt-Protokoll — vorher war dessen
-Test-Site `plain`, deshalb fiel es nie auf.
+baut den Fall mit einem selbstsignierten Zertifikat auf und prüft nach dem
+Purge `nginx -t` (es lädt das Zertifikat), den Verbleib der Datei und die
+Warnung im apt-Protokoll — vorher war dessen Test-Site `plain`, deshalb fiel
+es nie auf.
 
 **Der Dateibrowser hat einen Papierkorb.** `panel_system::files::trash` legt
 eine Datei, einen Link oder ein *leeres* Verzeichnis unter

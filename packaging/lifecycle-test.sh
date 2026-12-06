@@ -167,23 +167,6 @@ expect_body() {
   done
 }
 
-# The TLS half of the purge check: a self-signed certificate on loopback, so
-# `nginx -t` and the reload really load the file the vhost names - a grep for
-# the path would pass even when nginx cannot read the file.
-expect_tls_body() {
-  local needle=$1 limit=30 deadline body
-  deadline=$((SECONDS + limit))
-  while :; do
-    body=$(curl -fsSk "https://127.0.0.1:8443/" 2>/dev/null || true)
-    case $body in
-      *"$needle"*) return 0 ;;
-    esac
-    [ "$SECONDS" -lt "$deadline" ] \
-      || fail "no '$needle' from https://127.0.0.1:8443/ within ${limit}s (last: ${body:-no body})"
-    sleep 0.2
-  done
-}
-
 step "preflight"
 [ "$(id -u)" = 0 ] || fail "run as root: sudo $0 --upgrade <newer .deb>"
 for tool in panelctl curl awk dpkg dpkg-deb apt-get systemctl sha256sum; do
@@ -364,6 +347,11 @@ printf '  the site still serves its old release\n'
 # `nginx -t` fails with "cannot load certificate" and the website stops. This
 # builds exactly that situation with a real certificate, so the purge check
 # below runs against nginx instead of against a description of nginx.
+#
+# The proof is `nginx -t`, not a request: it parses every `ssl_certificate` and
+# loads the file, which is the step that breaks when the purge removed it. A
+# second TLS listener on a free port was tried and dropped - the port is not
+# reachable in every CI container, while `nginx -t` is the check that matters.
 step "panel TLS in use"
 cert_dir="/etc/paneld/ssl/$slug"
 vhost_without_tls="$vhost.before-tls"
@@ -390,11 +378,9 @@ server {
 }
 EOF
   nginx -t >/dev/null 2>&1 || fail "nginx -t fails with the test certificate in the vhost"
-  systemctl reload nginx
-  expect_tls_body tls-release-one
-  vhost_before=$(sha256sum "$vhost" | awk '{print $1}')
   tls_check=1
-  printf '  %s is named by %s and answers over TLS\n' "$cert_dir" "$vhost"
+  vhost_before=$(sha256sum "$vhost" | awk '{print $1}')
+  printf '  %s is named by %s and passes nginx -t\n' "$cert_dir" "$vhost"
 fi
 
 step "purge"
@@ -436,13 +422,15 @@ if [ "$tls_check" = 1 ]; then
     || fail "nginx -t fails after the purge although the certificate was kept"
   grep -q '/etc/paneld/ssl' "$apt_log" \
     || fail "the purge kept /etc/paneld/ssl without saying why"
-  expect_tls_body tls-release-one
-  printf '  /etc/paneld/ssl survived the purge, nginx -t ok, the TLS site answers\n'
+  printf '  /etc/paneld/ssl survived the purge and nginx -t still loads it\n'
+  # Undo the test setup: original vhost back, reload, then the leftover. The
+  # reload happens before the certificate is removed, so nginx never holds a
+  # configuration that names a file that is already gone.
   mv "$vhost_without_tls" "$vhost"
+  nginx -t >/dev/null 2>&1 || fail "nginx -t fails after restoring the vhost"
+  systemctl reload nginx || fail "nginx did not reload after restoring the vhost"
   rm -rf /etc/paneld/ssl
   rmdir /etc/paneld 2>/dev/null || true
-  nginx -t >/dev/null 2>&1 || fail "nginx -t fails after restoring the vhost"
-  systemctl reload nginx
   vhost_before=$(sha256sum "$vhost" | awk '{print $1}')
 fi
 # postrm does not delete the system user and group. Note it instead of failing,

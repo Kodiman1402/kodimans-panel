@@ -1,5 +1,12 @@
 # Release-Checkliste
 
+> **0.4.0 ist gebaut, aber nicht veröffentlicht** (6.12.2026): Papierkorb für
+> Dateien (14 Tage, Wiederherstellen), `rlimit`/OOM-Spalten auf `/system` und
+> ein `apt purge`, der `/etc/paneld/ssl` stehen lässt, solange ein Vhost es
+> nennt (Welle 26, [`CHANGELOG.md`](../CHANGELOG.md)). Der nächste Schnitt baut
+> das `.deb` und fährt den Lifecycle mit dem neuen Zertifikatsteil; die
+> Checkliste unten beschreibt den Weg.
+>
 > **0.3.9 ist veröffentlicht** (6.12.2026): die Restore-Probe hielt jedes echte
 > `tar`-Backup für einen Angriff (`clean_name` verbot jeden Verzeichniseintrag,
 > also jedes von `panel-backup` erzeugte Archiv), jeder Start der Probe steht
@@ -9,8 +16,10 @@
 > Knopf, `/audit`) sind am 6.12.2026 auf der VM gefahren. Die Abschnitte unten
 > beschreiben den Weg dorthin und 0.3.8 als den Stand davor.
 
-Stand: **0.3.9 veröffentlicht** (6.12.2026: der Fix an der Restore-Probe als
-Paket, dazu die Startzeile im Journal und das Abnahmeskript der Welle 18). Das
+Stand: **0.4.0 gebaut, 0.3.9 veröffentlicht** (6.12.2026: Welle 26 im
+Arbeitsbaum — Papierkorb, Prozess-Limits, Purge-Fix; davor 0.3.9 als Paket mit
+dem Fix an der Restore-Probe, der Startzeile im Journal und dem Abnahmeskript
+der Welle 18). Das
 APT-Repository führt 22 Versionen, zuletzt `0.3.9`, ausgeliefert als
 `gh-pages`-Commit `0ce14ef` des Repository-Repos (`InRelease` vom 6.12.2026
 04:05:16 UTC, `.deb` mit 11.586.230 Bytes, `71581a12…`);
@@ -293,8 +302,9 @@ auf stderr — ohne die Dateien scheiterte `nginx -t` an „cannot load
 certificate“, die Website stünde. Zurück bleiben die Zertifikate als Altlast;
 sie gehören von Hand gelöscht (`rm -rf /etc/paneld`), sobald der Vhost sie
 nicht mehr nennt. Der Test baut den Fall mit einem selbstsignierten Zertifikat
-auf und prüft `nginx -t`, die Antwort der TLS-Site und die Warnung im
-apt-Protokoll; ohne `openssl` überspringt er ihn mit einem Hinweis.
+auf und prüft nach dem Purge `nginx -t` (es lädt das Zertifikat), den Verbleib
+der Datei und die Warnung im apt-Protokoll; ohne `openssl` überspringt er ihn
+mit einem Hinweis.
 
 Er vergleicht die Versionen mit `dpkg --compare-versions` und verweigert
 gleiche Versionen als Reinstall — auf der VM muss also die **0.1.14 schon
