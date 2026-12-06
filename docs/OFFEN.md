@@ -5,8 +5,9 @@ Stand **6.12.2026**: **0.3.9 ist veröffentlicht** und auf dem Testhost installi
 jeder Start der Probe steht im Journal,
 [`../packaging/proxmox/acceptance-wave18.sh`](../packaging/proxmox/acceptance-wave18.sh)
 fährt die Abnahme der Welle 18, und deren Handarbeitsschritte (busy, Alter,
-Knopf, `/audit`) sind am 6.12.2026 auf der VM gefahren (Abschnitt 2, Zeile
-„Restore-Probe“). Geholt wurde es wie 0.3.8 aus dem eigenen, signierten
+Knopf, `/audit`) sind am 6.12.2026 auf der VM gefahren
+([`ROADMAP.md`](ROADMAP.md) Welle 18, [`WORKLOG.md`](WORKLOG.md)). Geholt wurde
+es wie 0.3.8 aus dem eigenen, signierten
 APT-Repository (`apt-get install --reinstall`, SHA-256 `71581a12…` — derselbe
 wie im Release-Asset); die Einzelheiten stehen in Abschnitt 6. Der Import eines
 eigenen Zertifikats, die dns-01-Challenge für Wildcards und die
