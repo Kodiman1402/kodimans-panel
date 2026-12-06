@@ -68,7 +68,11 @@ der Symlink `-> ../../kodimans-panel/examples`, `smoke-test.sh` endet mit
 Vorlagen im neuen Pfad) und im `systemd`-Container mit
 `path-exclude=/usr/share/doc/*`, aber ohne `/etc/mysql`, der **Erstlauf**
 (`install.sh --yes --mode http`): Exit 0, Vhost bytegleich zur Vorlage,
-`nginx -t` grün, `/healthz` 200 — genau dieser Schritt scheiterte vorher.
+`nginx -t` grün, `/healthz` 200 — genau dieser Schritt scheiterte vorher. Nach
+der Veröffentlichung lief derselbe Erstlauf in einem **frischen** Container
+gegen die echte URL: `install.sh` mit SHA-256 `31e7a86f…` (= Tag), Exit 0,
+Paket `f735fed2…` (= Release-Asset), `/healthz` 200 über Proxy und direkt,
+offen bleibt daran nur die echte VM statt des Containers.
 Release „Kodimans Server Panel 0.4.2“ ist seit 08:56:01 UTC öffentlich
 (`draft=false`, `make_latest`, kein Prerelease) mit vier Assets — Tarball
 1.753.203 Bytes (`89d2d693…`, 303 Einträge), dessen `.sha256`, `.deb`
