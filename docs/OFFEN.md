@@ -1,15 +1,18 @@
 # Offene Punkte
 
-Stand **6.12.2026**: **0.4.0 ist veröffentlicht und auf dem Testhost
-installiert** — Welle 26 bringt den Papierkorb für Dateien, den `rlimit`/OOM-Blick
-auf der Prozessliste und den Purge-Fix, der eine laufende Website mit
-Panel-Zertifikat nicht mehr bricht (Abschnitt 1, Punkte 22–24; Abnahme mit
-[`../packaging/proxmox/acceptance-wave26.sh`](../packaging/proxmox/acceptance-wave26.sh)
-41 Prüfungen ohne Fehlschlag, Lifecycle `0.4.0 → 0.4.0+lifecycle.1` grün,
-`WORKLOG.md`). Geholt wurde es aus dem eigenen, signierten
-APT-Repository (`apt-get install --allow-downgrades --reinstall …=0.4.0`,
-SHA-256 `4d5abfed…` — derselbe wie im Release-Asset); die Einzelheiten stehen in
-Abschnitt 6. Davor **0.3.9**: die Restore-Probe hält echte `tar`-Backups nicht
+Stand **6.12.2026**: **0.4.1 ist veröffentlicht und auf dem Testhost
+installiert** — die Ein-Befehl-Installation (`packaging/install.sh`) liegt jetzt
+im Repository (`https://kodiman1402.github.io/kodimans-panel-apt/install.sh`,
+bytegleich mit dem Tag) und `panelctl account password` fragt vor dem Reset
+(Abschnitte 1 und 2; Tag-Lauf `47623505902`, 11 von 11 Jobs grün, `.deb`
+11.642.456 Bytes `77a0e87b…`, `gh-pages` `bce8218` mit 24 Versionen,
+`verify-published.sh` grün, `WORKLOG.md`). Geholt wurde es aus dem eigenen,
+signierten APT-Repository (`apt-get install kodimans-panel`, SHA-256
+`77a0e87b…` — derselbe wie im Release-Asset); die Einzelheiten stehen in
+Abschnitt 6. Davor **0.4.0**: Welle 26 mit dem Papierkorb für Dateien, dem
+`rlimit`/OOM-Blick auf der Prozessliste und dem Purge-Fix, der eine laufende
+Website mit Panel-Zertifikat nicht mehr bricht (Abschnitte 1, 6). Davor
+**0.3.9**: die Restore-Probe hält echte `tar`-Backups nicht
 mehr für einen Angriff, jeder Start steht im Journal, und
 [`../packaging/proxmox/acceptance-wave18.sh`](../packaging/proxmox/acceptance-wave18.sh)
 fährt die Abnahme der Welle 18, deren Handarbeitsschritte (busy, Alter, Knopf,
@@ -88,7 +91,7 @@ in drei Läufen, zweiter Klick 303 statt 422) |
 | Punkt | Stand | Was fehlt |
 |-------|-------|-----------|
 | **ICMP-Schalter und Port-Weiterleitung** (Welle 12, Punkt 52) | **Abgenommen am 5.12.2026** auf der Test-VM: die sieben Schritte aus [`ABNAHME-ICMP-DNAT.md`](ABNAHME-ICMP-DNAT.md) §6a, mit einem Befund — nach dem Entfernen blieb die `DNAT`-Zeile im Kern, und eine neu angelegte Weiterleitung auf denselben Port wurde von der alten Fassung verdeckt (`ufw reload` hängt `*nat`-Zeilen nur an). Fix in `crates/panel-system/src/ufwfiles.rs`: `prune_nat` räumt vor dem Reload DNAT und MASQUERADE im Panel-Muster, Fremdregeln (Docker) bleiben; vier neue Tests, einer davon ohne Fix rot | Nur noch der Gegenlauf mit dem Paket, das den Fix trägt (0.3.8): Weiterleitung anlegen, ändern, entfernen, danach `iptables-save -t nat \| grep -c DNAT` → 0 und die geänderte Weiterleitung trägt auf ihr neues Ziel |
-| **Ein-Befehl-Installation (`packaging/install.sh`)** | Code, `shellcheck`, CI-Trockenlauf **und ein echter Lauf auf der Test-VM am 6.12.2026** (Betriebstagebuch, `WORKLOG.md`): `--mode cert --replace-vhost --yes` tauschte den Vhost gegen die Vorlage (Sicherung angelegt, `nginx -t` ok, `/healthz` 200), danach wurde die NAS-Anpassung zurückgespielt; ohne `--replace-vhost` blieb sie stehen; `--acme --email` schrieb `acme_email` als einzige aktive Zeile in die Conffile (`panelctl doctor` nannte danach die Let's-Encrypt-Directory); `--dry-run` ließ ein Tar-Manifest von `/etc/kodimans`, `/etc/nginx/sites-*`, `/etc/letsencrypt/renewal-hooks`, `/etc/apt/sources.list.d`, `/usr/share/keyrings` samt ufw-Regeln, Zeitzone und Timer-Zustand unverändert | Zwei Läufe fehlen. (1) **Let's Encrypt**: `--mode letsencrypt --domain … --email … --yes` auf einer Maschine, deren A-Record auf den Host zeigt und deren Port 80 von außen ankommt — erwartet: `certbot certonly` bestellt, `/etc/kodimans-panel/tls/{fullchain,privkey}.pem` liegen als `0600 root`, `/etc/letsencrypt/renewal-hooks/deploy/kodimans-panel-tls` existiert, `systemctl list-timers \| grep certbot` zeigt den Timer, `curl https://<domain>/healthz` → 200, und `certbot renew --dry-run` ruft den Hook auf (danach ist `openssl x509 -enddate` am selben Tag wie `/etc/letsencrypt/live/<domain>/fullchain.pem`). (2) Eine **frische** Maschine ohne installiertes Paket, also der Erstlauf statt des Upgrade-Pfads |
+| **Ein-Befehl-Installation (`packaging/install.sh`)** | Code, `shellcheck`, CI-Trockenlauf **und ein echter Lauf auf der Test-VM am 6.12.2026** (Betriebstagebuch, `WORKLOG.md`): seit 0.4.1 liegt das Skript unter `https://kodiman1402.github.io/kodimans-panel-apt/install.sh` (bytegleich mit `packaging/install.sh` aus dem Tag), `--mode cert --replace-vhost --yes` tauschte den Vhost gegen die Vorlage (Sicherung angelegt, `nginx -t` ok, `/healthz` 200), danach wurde die NAS-Anpassung zurückgespielt; ohne `--replace-vhost` blieb sie stehen; `--acme --email` schrieb `acme_email` als einzige aktive Zeile in die Conffile (`panelctl doctor` nannte danach die Let's-Encrypt-Directory); `--dry-run` ließ ein Tar-Manifest von `/etc/kodimans`, `/etc/nginx/sites-*`, `/etc/letsencrypt/renewal-hooks`, `/etc/apt/sources.list.d`, `/usr/share/keyrings` samt ufw-Regeln, Zeitzone und Timer-Zustand unverändert | Zwei Läufe fehlen. (1) **Let's Encrypt**: `--mode letsencrypt --domain … --email … --yes` auf einer Maschine, deren A-Record auf den Host zeigt und deren Port 80 von außen ankommt — erwartet: `certbot certonly` bestellt, `/etc/kodimans-panel/tls/{fullchain,privkey}.pem` liegen als `0600 root`, `/etc/letsencrypt/renewal-hooks/deploy/kodimans-panel-tls` existiert, `systemctl list-timers \| grep certbot` zeigt den Timer, `curl https://<domain>/healthz` → 200, und `certbot renew --dry-run` ruft den Hook auf (danach ist `openssl x509 -enddate` am selben Tag wie `/etc/letsencrypt/live/<domain>/fullchain.pem`). (2) Eine **frische** Maschine ohne installiertes Paket, also der Erstlauf statt des Upgrade-Pfads (am 6.12.2026 gegen die echte URL nur als `--dry-run` geprüft) |
 | **Welle 10 auf der VM** (Punkte 47–51) | `cargo test` deckt die Punkte ab | Ein Durchlauf mit echtem Traffic, einem `sshd`-Reload und einem Browser; die Roadmap sagt das selbst (Zeile 37–39) |
 | **ACME-Kontoadresse eines bestehenden Kontos ändern** | Code, Tests und Doku stehen (`AcmeIssuer::update_account` mit Directory-Vergleich vor dem `POST`, `Request::AcmeAccountUpdate`, Knopf „Konto aktualisieren“ auf `/settings`, Audit-Aktion `acme_account_update`) | Ein Lauf gegen Let's Encrypt **staging**: Adresse in `/settings` ändern, speichern, Knopf drücken, im Konto bei der CA steht die neue Adresse (`journalctl -u paneld` → `updated the ACME account contacts`), `/audit` zeigt `acme_account_update`. Danach `acme_directory` auf Produktion stellen und erneut drücken: die Seite muss ablehnen und beide URLs nennen (das Konto liegt noch bei staging). Ohne `<ssl>/acme-account.json` meldet sie „gibt es noch kein Konto“, nicht einen Fehler |
 | **ACME dns-01 über eine Provider-API (Cloudflare)** | Code, Tests und README stehen (5.12.2026): `panel_system::dns` mit `DnsProvider::present`/`cleanup`, `AcmeIssuer::issue_dns` (Order, Records, Validierung, Aufräumen in einem Lauf), `[dns]` in `panel.toml` (Token, optionale Zone), `acme.json` merkt sich `"provider"`, `pending_renewals` erneuert selbst, wenn derselbe Anbieter konfiguriert ist; 11 Tests gegen einen Fake-API-Client, 5 in `config`, zwei Route-Tests (`certificate_dns_issued`, Vhost im selben Lauf); `cargo check`, `clippy -D warnings` und die Tests grün | Ein Lauf gegen die echte **Cloudflare-API** auf der Test-VM: Zone mit `_acme-challenge`, `[dns]` mit `Zone:Read`+`DNS:Edit`, Wildcard-Site ausstellen. Erwartet: `journalctl -u paneld` → `requesting a certificate over the DNS provider` und `dns-01 order finished over the provider API`; der TXT-Record ist nach dem Lauf wieder weg (`dig TXT _acme-challenge…` oder Dashboard); `acme.json` trägt `"challenge": "dns-01"` **und** `"provider": "cloudflare"`; `/audit` zeigt `certificate_dns_issued`. Danach die **Erneuerung**: `fullchain.pem` aus `<ssl>/<slug>` weglegen (oder ein Paar mit kurzer Restlaufzeit), den 6-Stunden-Lauf abwarten — die Site erneuert ohne Menschen; ohne `[dns]` bleibt es bei `dns-01 certificate needs a manual renewal` |
@@ -318,7 +321,25 @@ Entwurf eines anderen braucht.
 
 ## 6. Zustand der Installation (für den nächsten Lauf)
 
-* **0.4.0 ist veröffentlicht und auf der Test-VM installiert** (6.12.2026): der
+* **0.4.1 ist veröffentlicht und auf der Test-VM installiert** (6.12.2026): Der
+  Tag-Lauf `47623505902` ist mit **11 von 11 Jobs grün** durch — inklusive des
+  neuen `installer`-Jobs und des `signed apt repository`-Jobs. Das `.deb` kam
+  aus dem CI-Artefakt (11.642.456 Bytes, `77a0e87b…`), `build-repo.sh` signierte
+  es mit dem Archivschlüssel (`InRelease` 07:39:27 UTC), `selftest.sh` auf der
+  VM meldete `OK: signed APT repository verified`, der Pages-Build `bce8218`
+  endete mit `built`, und `verify-published.sh --version 0.4.1 --deb …` bestätigt
+  gegen die echte URL Signatur, Landing Page, Index und Pool (24 Versionen).
+  `install.sh` liegt unter derselben Adresse (38.858 Bytes, `1307b646…`,
+  bytegleich mit dem Tag). Auf der VM kam 0.4.1 per
+  `apt-get install kodimans-panel` aus dem Repository (`dpkg-query`: `0.4.1`,
+  Paket-SHA identisch mit dem Release-Asset), `verify-vm.sh` meldet **46 Checks,
+  0 Fehler**, `verify-waves.sh` „all 11 measurement(s) passed“; ein `--dry-run`
+  des Installers gegen die echte URL erkennt den vorhandenen, angepassten Vhost
+  und lässt ihn stehen. **Lehre aus dem ersten Tag-Lauf** (`47623370241`, rot):
+  `Cargo.toml` auf `0.4.1` ohne `Cargo.lock` — `cargo build --locked` bricht
+  dann ab, und die drei bauenden Jobs fallen nach Sekunden. Der Fall steht in
+  `docs/RELEASE.md` §4.
+* **Davor: 0.4.0 auf der Test-VM** (6.12.2026): der
   Lauf `push-and-test.sh --source` baute im Gast und endete mit Smoke-Test,
   `verify-vm.sh` **46 Checks, 0 Fehler** und Uptime-Drill; `acceptance-wave26.sh`
   spielte die Abnahme dreimal (Gastbau, nach dem Lifecycle, gegen das

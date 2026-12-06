@@ -32,14 +32,10 @@ danach die Schritte aus §1 bis §4 selbst.
 curl -fsSL https://kodiman1402.github.io/kodimans-panel-apt/install.sh | sudo bash
 ```
 
-Diese URL liefert `build-repo.sh` mit dem nächsten Repository-Lauf aus — sie
-liegt also erst dann dort, wenn das Repository einmal neu gebaut wurde. Bis
-dahin (und zum Mitlesen) kommt dieselbe Datei aus dem Quellbaum:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Kodiman1402/kodimans-panel/main/packaging/install.sh \
-  | sudo bash
-```
+Die Datei liegt neben Schlüssel und Index im Repository: `build-repo.sh` kopiert
+sie bei jedem Lauf in die Wurzel, damit der Ein-Zeiler von derselben Herkunft
+kommt wie der Schlüssel, den er prüft. Seit 0.4.1 ist sie dort abrufbar
+(38.858 Bytes, `1307b646…` — bytegleich mit `packaging/install.sh` aus dem Tag).
 
 Dieselbe Datei liegt im geklonten Quellbaum — zum Lesen, und für den Fall, dass
 etwas angepasst werden soll:

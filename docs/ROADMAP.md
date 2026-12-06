@@ -15,7 +15,11 @@ Reste, die ohne Architekturbruch gingen (Punkte 32–34: Rate-Limits je Site,
 SQL-Konsole nur lesend, Pfadregeln im Reverse-Proxy). Welle 8 (35–38) schließt
 Sicherheit und Betrieb, Welle 9 (39–43) den zweiten Docker-Abgleich, Welle 10
 (47–51) den Betriebs-Zuschnitt aus Verlauf, Schutz und SSH.
-Der Stand liegt als **0.4.0** vor (6.12.2026): der Dateibrowser hat einen
+Der Stand liegt als **0.4.1** vor (6.12.2026): die Ein-Befehl-Installation
+liegt im Repository (Ein-Zeiler auf der Startseite des APT-Repos, bytegleich mit
+dem Tag: Systemprüfung, Fingerprint-Vergleich, Vhost, TLS, ufw, Timer,
+`/healthz`; ohne Terminal wird nichts geschrieben), und `panelctl account
+password` fragt vor dem Reset nach. Davor **0.4.0**: der Dateibrowser hat einen
 Papierkorb (14 Tage, Wiederherstellen), die Prozessliste auf `/system` zeigt
 die `rlimit`s und den `oom_score`, und ein `apt purge` lässt die Zertifikate
 stehen, die ein Vhost noch nennt, statt die Website zu brechen (Welle 26).

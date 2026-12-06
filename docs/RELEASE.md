@@ -1,6 +1,15 @@
 # Release-Checkliste
 
-> **0.4.0 ist veröffentlicht** (6.12.2026): Papierkorb für Dateien (14 Tage,
+> **0.4.1 ist veröffentlicht** (6.12.2026): die Ein-Befehl-Installation als
+> Paket-Begleiter — [`../packaging/install.sh`](../packaging/install.sh) liegt
+> im Repository (`https://kodiman1402.github.io/kodimans-panel-apt/install.sh`,
+> bytegleich mit dem Tag), führt auf einem frischen Ubuntu 24.04 durch alle
+> Entscheidungen und schreibt nichts ohne Bestätigung und nichts ohne Terminal;
+> dazu `panelctl account password` mit Rückfrage vor dem Reset. Tag-Lauf
+> `47623505902` mit 11 von 11 grünen Jobs, `.deb` 11.642.456 Bytes
+> (`77a0e87b…`), `gh-pages` `bce8218` (24 Versionen), Release seit 07:41:39 UTC.
+>
+> **0.4.0 ist der Stand davor** (6.12.2026): Papierkorb für Dateien (14 Tage,
 > Wiederherstellen), `rlimit`/OOM-Spalten auf `/system` und ein `apt purge`, der
 > `/etc/paneld/ssl` stehen lässt, solange ein Vhost es nennt (Welle 26,
 > [`CHANGELOG.md`](../CHANGELOG.md)). Tag-Lauf `47614653363` mit 10 von 10
@@ -21,21 +30,48 @@
 > Knopf, `/audit`) sind am 6.12.2026 auf der VM gefahren. Die Abschnitte unten
 > beschreiben den Weg dorthin und 0.3.8 als den Stand davor.
 
-Stand: **0.4.0 veröffentlicht** (6.12.2026: Welle 26 als Paket — Papierkorb,
-Prozess-Limits, Purge-Fix; davor 0.3.9 mit dem Fix an der Restore-Probe, der
-Startzeile im Journal und dem Abnahmeskript der Welle 18). Das
-APT-Repository führt 23 Versionen, zuletzt `0.4.0`, ausgeliefert als
-`gh-pages`-Commit `e322434` des Repository-Repos (`InRelease` vom 6.12.2026
-05:53:20 UTC, `.deb` mit 11.641.586 Bytes, `4d5abfed…`);
-`verify-published.sh --version 0.4.0 --deb …` meldet gegen die echte URL
+Stand: **0.4.1 veröffentlicht** (6.12.2026: die Ein-Befehl-Installation als
+Paket-Begleiter — `install.sh` im Repository, `panelctl account password` mit
+Rückfrage; davor 0.4.0 mit Welle 26: Papierkorb, Prozess-Limits, Purge-Fix;
+davor 0.3.9 mit dem Fix an der Restore-Probe, der Startzeile im Journal und dem
+Abnahmeskript der Welle 18). Das APT-Repository führt **24 Versionen**, zuletzt
+`0.4.1`, ausgeliefert als `gh-pages`-Commit `bce8218` (`InRelease` vom 6.12.2026
+07:39:27 UTC, `.deb` mit 11.642.456 Bytes, `77a0e87b…`);
+`verify-published.sh --version 0.4.1 --deb …` meldet gegen die echte URL
 `OK: published APT repository verified` — Signatur, Fingerprint der Startseite,
 `Packages(.gz)` gegen `InRelease`, Indexeintrag, Pool-Größe und SHA256 sowie
-Byte-Gleichheit mit dem `.deb`. Die Test-VM hat es danach per
+Byte-Gleichheit mit dem `.deb`. `install.sh` liegt unter derselben Adresse und
+ist bytegleich mit `packaging/install.sh` aus dem Tag (38.858 Bytes,
+`1307b646…`). Die Test-VM hat es danach per `apt-get install kodimans-panel` aus
+dem Repository geholt (`apt-cache policy`: Kandidat `0.4.1`, `dpkg-query`:
+`0.4.1`); das Paket in ihrem apt-Cache trägt denselben SHA-256 wie das
+Release-Artefakt, `verify-vm.sh` meldet **46 Checks, 0 Fehler**,
+`verify-waves.sh` „all 11 measurement(s) passed“, und ein `--dry-run` des
+Installers gegen die echte URL erkennt den vorhandenen, angepassten Vhost und
+lässt ihn stehen. Release „Kodimans Server Panel 0.4.1“ ist seit 07:41:39 UTC
+öffentlich (`draft=false`, `make_latest`, kein Prerelease) mit vier Assets —
+Tarball 1.748.073 Bytes (`ad07fa44…`), dessen `.sha256`, `.deb` (`77a0e87b…`)
+und `SHA256SUMS` (97 Bytes). Das `.deb` ist das CI-Artefakt des Tags (Lauf
+`47623505902`, Job `deb package + smoke test`); der Lauf ist mit **11 von 11
+Jobs grün** (`rustfmt`, `clippy`, `msrv`, `secret scan (gitleaks)`,
+`cargo audit`, `test`, `deb package + smoke test`, `upgrade + purge`,
+`signed apt repository`, `installer`, `source tarball`) — der erste Anlauf
+(`47623370241`) war rot, weil `Cargo.toml` auf `0.4.1` stand, `Cargo.lock` aber
+noch `0.4.0` trug: `cargo build --locked` verweigert das Nachziehen, und die
+drei bauenden Jobs brachen nach Sekunden ab. Fix: `Cargo.lock` nachgezogen,
+`main` gepusht, Tag neu gesetzt (der rote Lauf wurde beim Überschreiben des
+Tags abgebrochen).
+
+Davor **0.4.0** (6.12.2026, Welle 26 als Paket): 23 Versionen im
+APT-Repository, `gh-pages`-Commit `e322434` (`InRelease` vom 6.12.2026
+05:53:20 UTC, `.deb` mit 11.641.586 Bytes, `4d5abfed…`); `verify-published.sh
+--version 0.4.0 --deb …` meldete gegen die echte URL `OK: published APT
+repository verified`. Die Test-VM hat es damals per
 `apt-get install --allow-downgrades --reinstall …=0.4.0` aus dem Repository
 geholt (`apt-cache policy`: Kandidat `0.4.0`, `dpkg-query`: `0.4.0`; der
 Lifecycle-Test hatte `0.4.0+lifecycle.1` hinterlassen, deshalb der Downgrade);
-das Paket in ihrem apt-Cache trägt denselben SHA-256 wie das Release-Artefakt,
-`verify-vm.sh` meldet **46 Checks, 0 Fehler** und `verify-waves.sh` „all 11
+das Paket in ihrem apt-Cache trug denselben SHA-256 wie das Release-Artefakt,
+`verify-vm.sh` meldete **46 Checks, 0 Fehler** und `verify-waves.sh` „all 11
 measurement(s) passed“. Vorher auf derselben VM der Lifecycle
 `0.4.0 → 0.4.0+lifecycle.1` mit dem Zertifikatsteil („`/etc/paneld/ssl`
 survived the purge and nginx -t still loads it“); der Purge nahm dabei die
@@ -689,6 +725,18 @@ Befund hier und im `docs/WORKLOG.md` stehen, weil die Laufnummer nichts mehr
 findet — am 6.12.2026 ist das so gemacht worden. Praktisch heißt das: erst
 `main` grün (und `shellcheck` lokal), dann taggen; ein Fix kommt in den Tag,
 bevor der Lauf des alten Stands überhaupt fertig ist.
+
+**Beim Versionsbump wandert `Cargo.lock` mit ins Commit.** `build-deb.sh` baut
+mit `cargo build --release --locked`; steht in `Cargo.toml`
+(`[workspace.package]`) eine neue Version und im Lock noch die alte, verweigert
+Cargo das Nachziehen („cannot update the lock file … because `--locked` was
+passed“), und `deb package`, `upgrade + purge` und `signed apt repository`
+brechen nach Sekunden ab, während Lints und `installer` grün bleiben — das Bild
+sieht nach einem Netzfehler aus, ist aber ein vergessener Lock. Am 6.12.2026
+traf es den ersten `v0.4.1`-Lauf (`47623370241`). `cargo check --offline
+--workspace` (oder `cargo metadata`) schreibt die sechs Workspace-Einträge neu;
+danach `git status` und der Blick ins Commit: der Lock gehört in dasselbe
+Commit wie die Version.
 
 Erst danach: Release-Notes aus `CHANGELOG.md`, `.deb` und Tarball anhängen.
 Anhänge nicht aus dem Arbeitsbaum, sondern aus einem sauberen Checkout des Tags
