@@ -92,9 +92,11 @@ Vier Eigenschaften, die es von einem Wegwerf-Skript unterscheiden:
 Veröffentlicht wird die Datei mit dem Repository: `build-repo.sh` kopiert
 `install.sh` in die Wurzel des Baums, damit die Ein-Zeilen-Installation
 (`curl … | sudo bash`) von derselben Herkunft kommt wie der Schlüssel, den sie
-prüft. CI prüft, was ohne laufendes Panel prüfbar ist: `shellcheck`, `--help`,
-die Exit-Codes 2 für unbekannte Angaben und ein vollständiger `--dry-run` über
-alle Schritte.
+prüft. Der CI-Job `installer` läuft bei **jedem** Push (nicht erst beim Release)
+und prüft, was ohne laufendes Panel prüfbar ist: `shellcheck`, `--help`, die
+Exit-Codes 2 für Fehlbedienung und einen vollständigen `--dry-run` über alle
+Schritte — inklusive der Gegenprobe, dass Keyring und Sources-Datei danach
+nicht existieren.
 
 ## Bauen
 

@@ -112,6 +112,48 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
 
+  installer:
+    name: installer (ubuntu 24.04)
+    # Runs on every push: packaging/install.sh is what an operator actually
+    # executes, so its argument handling and its dry-run must not rot between
+    # releases. Nothing here needs root or a panel — --dry-run skips the root
+    # check by design and only prints the plan.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: shellcheck the installer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+          shellcheck packaging/install.sh
+      - name: rejects bad arguments before touching the system
+        # --help, the exit code 2 for unknown flags and for a flag without its
+        # value. All three end in parse_args, before the first command that
+        # could change anything.
+        run: |
+          set -euo pipefail
+          ./packaging/install.sh --help >/dev/null
+          rc=0; ./packaging/install.sh --mode nope || rc=$?
+          test "$rc" -eq 2
+          rc=0; ./packaging/install.sh --bogus || rc=$?
+          test "$rc" -eq 2
+          rc=0; ./packaging/install.sh --timers || rc=$?
+          test "$rc" -eq 2
+      - name: dry-run walks every step
+        # The whole flow (preflight, questions, summary, every step) runs here;
+        # what it prints is the plan an operator gets to read first.
+        run: |
+          set -euo pipefail
+          ./packaging/install.sh --dry-run --mode http --extras "" --timers "" \
+            --no-ufw --no-acme --yes | tee /tmp/install-plan
+          grep -q '== APT-Repository' /tmp/install-plan
+          grep -q '== nginx-Vhost (http)' /tmp/install-plan
+          grep -q 'Trockenlauf' /tmp/install-plan
+          # Nothing may be written: the keyring is the file the run would create
+          # first, and the plan above must not have touched it.
+          test ! -e /usr/share/keyrings/kodimans-panel-archive.asc
+          test ! -e /etc/apt/sources.list.d/kodimans-panel.list
+
   package:
     name: deb package + smoke test (ubuntu 24.04)
     # Tag or manual run: this installs the package into the runner and finishes
@@ -133,35 +175,6 @@ jobs:
         # /usr/lib/<pkg>/), so the glob would miss them; kodimans-ddns is Python
         # and stays out of shellcheck.
         run: shellcheck packaging/*.sh packaging/proxmox/*.sh packaging/debian/postinst packaging/debian/prerm packaging/debian/postrm packaging/bin/panel-backup packaging/bin/panel-cert-check
-      - name: install.sh rejects bad arguments before touching the system
-        # The installer writes to the system, so CI checks what can be checked
-        # without a panel: --help, the exit code 2 for unknown flags and for a
-        # flag without its value. All three end in parse_args, before the first
-        # command that changes anything.
-        run: |
-          set -euo pipefail
-          ./packaging/install.sh --help >/dev/null
-          rc=0; ./packaging/install.sh --mode nope || rc=$?
-          test "$rc" -eq 2
-          rc=0; ./packaging/install.sh --bogus || rc=$?
-          test "$rc" -eq 2
-          rc=0; ./packaging/install.sh --timers || rc=$?
-          test "$rc" -eq 2
-      - name: install.sh dry-run walks every step
-        # No root, no writes: --dry-run skips the root check by design, so the
-        # whole flow (preflight, questions, summary, every step) runs on the
-        # runner. What it prints is the plan an operator gets to read first.
-        run: |
-          set -euo pipefail
-          ./packaging/install.sh --dry-run --mode http --extras "" --timers "" \
-            --no-ufw --no-acme --yes | tee /tmp/install-plan
-          grep -q '== APT-Repository' /tmp/install-plan
-          grep -q '== nginx-Vhost (http)' /tmp/install-plan
-          grep -q 'Trockenlauf' /tmp/install-plan
-          # Nothing may be written: the keyring is the file the run would
-          # create first, and the plans above must not have touched it.
-          test ! -e /usr/share/keyrings/kodimans-panel-archive.asc
-          test ! -e /etc/apt/sources.list.d/kodimans-panel.list
       - name: build .deb
         run: ./packaging/build-deb.sh
       - name: inspect .deb
