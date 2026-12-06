@@ -22,21 +22,22 @@ use panel_ipc::{
     DockerNetworkReport, DockerRegistryEntryReport, DockerRegistryReport, DockerReport,
     DockerStackReport, DockerTemplateReport, DockerVolumeReport, DomainCheckReport,
     DomainStatusReport, FileChunkReport, FileEntryReport, FileListingReport, FilePreviewReport,
-    FirewallForwardReport, FirewallReport, FirewallRuleReport, FirewallUnmanagedReport, GitReport,
-    Handler, HostLogReport, HostLogSource, IntegrityReport, JailReport, JailStatusReport, LogKind,
-    MetricsBucket, MetricsPoint, MetricsReport, MetricsThresholds, NetProbeReport, NotifyReport,
-    NotifyTopicReport, OwnershipReport, PathCheck, PhpExtensionsReport, PhpModuleReport, PhpReport,
-    PhpSettingsReport, PhpVersionModulesReport, PostgresAccessReport, PostgresActivityReport,
-    PostgresDatabaseReport, PostgresDumpReport, PostgresProcessReport, PostgresReport,
-    PostgresTableReport, PostgresTablesReport, ProjectReport, ProtectReport,
-    RemoteBackupFileReport, RemoteBackupReport, Request, Response as IpcResponse, RpcError,
-    ScannedSite, SecurityAdmin, SecurityCheck, SecurityLevel, SecurityReport, Server,
-    ServiceAction, ServiceListReport, ServiceUnitReport, SftpAccountReport, SftpReport,
-    SiteAgentStat, SiteAppliedReport, SiteDayStat, SiteDayVisitors, SiteHistoryDay, SiteLogsReport,
-    SitePathStat, SiteRestoredReport, SiteSourceStat, SiteStatsHistoryReport, SiteStatsReport,
-    SiteUptime, SshKeyReport, SshReport, SshSettingsReport, SystemCronJobReport, SystemCronReport,
-    SystemStatsReport, TemplateSource, UnitHealth, UpdateJobReport, UpdatePackageReport,
-    UpdateReport, UptimeReport, WordPressReport, WordPressUpdateReport, DIRECT_REFERRER,
+    FileTrashEntryReport, FileTrashReport, FirewallForwardReport, FirewallReport,
+    FirewallRuleReport, FirewallUnmanagedReport, GitReport, Handler, HostLogReport, HostLogSource,
+    IntegrityReport, JailReport, JailStatusReport, LogKind, MetricsBucket, MetricsPoint,
+    MetricsReport, MetricsThresholds, NetProbeReport, NotifyReport, NotifyTopicReport,
+    OwnershipReport, PathCheck, PhpExtensionsReport, PhpModuleReport, PhpReport, PhpSettingsReport,
+    PhpVersionModulesReport, PostgresAccessReport, PostgresActivityReport, PostgresDatabaseReport,
+    PostgresDumpReport, PostgresProcessReport, PostgresReport, PostgresTableReport,
+    PostgresTablesReport, ProjectReport, ProtectReport, RemoteBackupFileReport, RemoteBackupReport,
+    Request, Response as IpcResponse, RpcError, ScannedSite, SecurityAdmin, SecurityCheck,
+    SecurityLevel, SecurityReport, Server, ServiceAction, ServiceListReport, ServiceUnitReport,
+    SftpAccountReport, SftpReport, SiteAgentStat, SiteAppliedReport, SiteDayStat, SiteDayVisitors,
+    SiteHistoryDay, SiteLogsReport, SitePathStat, SiteRestoredReport, SiteSourceStat,
+    SiteStatsHistoryReport, SiteStatsReport, SiteUptime, SshKeyReport, SshReport,
+    SshSettingsReport, SystemCronJobReport, SystemCronReport, SystemStatsReport, TemplateSource,
+    UnitHealth, UpdateJobReport, UpdatePackageReport, UpdateReport, UptimeReport, WordPressReport,
+    WordPressUpdateReport, DIRECT_REFERRER,
 };
 use panel_system::{Config, ProfileKind};
 use tower::ServiceExt;
@@ -2703,13 +2704,33 @@ fn fake_handler(recorded: Recorded, mode: FakeMode) -> Handler {
             Request::SiteFileChunk {
                 slug, path, offset, ..
             } => IpcResponse::FileChunk(file_chunk(&slug, &path, offset)),
-            // The three write operations answer with the affected path — the
-            // page only needs to know that it happened.
+            // The write operations answer with the affected path — the page
+            // only needs to know that it happened.
             Request::SiteFileMkdir { path, .. }
             | Request::SiteFileWrite { path, .. }
-            | Request::SiteFileDelete { path, .. }
+            | Request::SiteFileTrash { path, .. }
             | Request::SiteFileMode { path, .. } => IpcResponse::FileChanged { path },
             Request::SiteFileRename { to, .. } => IpcResponse::FileChanged { path: to },
+            Request::SiteFileRestore { .. } if mode == FakeMode::RejectFiles => {
+                IpcResponse::Error(RpcError::new(
+                    "validation",
+                    "`index.html` gibt es wieder — bitte zuerst umbenennen oder löschen.",
+                ))
+            }
+            Request::SiteFileRestore { .. } => IpcResponse::FileChanged {
+                path: "index.html".into(),
+            },
+            Request::SiteFileTrashList { slug } => IpcResponse::FileTrash(FileTrashReport {
+                slug,
+                keep_days: panel_system::files::TRASH_KEEP_DAYS,
+                entries: vec![FileTrashEntryReport {
+                    id: "2026-12-06/1796500000".into(),
+                    day: "2026-12-06".into(),
+                    path: "index.html".into(),
+                    kind: "file".into(),
+                    size: 42,
+                }],
+            }),
             // A staged upload: `Begin` answers the target it validated, and
             // `Commit` repeats that path so the page knows where to redirect.
             Request::SiteFileUploadBegin { .. } if mode == FakeMode::RejectFiles => {
@@ -5126,6 +5147,100 @@ async fn the_files_page_offers_the_mode_form() {
             .any(|action| action == "/sites/demo/files/mode"),
         "{html}"
     );
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn the_trash_page_lists_entries_and_restores_one() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Files).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = csrf_for_session(&state, &session);
+    state
+        .db
+        .save_site(&stored_site("demo", &[]), unix_now())
+        .await
+        .unwrap();
+
+    let response = send(&app, get_with("/sites/demo/files/trash", &cookie)).await;
+    assert_eq!(response.status(), 200);
+    let html = body_text(response).await;
+    assert!(html.contains("Papierkorb — Demo"), "{html}");
+    assert!(html.contains("index.html"), "{html}");
+    assert!(html.contains("2026-12-06"), "{html}");
+    assert!(
+        post_form_actions(&html)
+            .iter()
+            .any(|action| action == "/sites/demo/files/trash/restore"),
+        "{html}"
+    );
+
+    // The form carries the id and the csrf token — nothing else, so the path
+    // comes from the daemon's own record.
+    let body = format!(
+        "csrf={}&id={}",
+        urlencode(&csrf),
+        urlencode("2026-12-06/1796500000")
+    );
+    let response = send(
+        &app,
+        post_form("/sites/demo/files/trash/restore", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/sites/demo/files/trash?ok=1");
+
+    let requests = recorded.requests();
+    assert!(
+        requests.iter().any(|request| matches!(
+            request,
+            Request::SiteFileRestore { id, .. } if id == "2026-12-06/1796500000"
+        )),
+        "{requests:?}"
+    );
+
+    // The redirect target says that it worked.
+    let response = send(&app, get_with("/sites/demo/files/trash?ok=1", &cookie)).await;
+    let html = body_text(response).await;
+    assert!(html.contains("Eintrag wiederhergestellt."), "{html}");
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn a_refused_restore_shows_the_trash_with_the_reason() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let daemon = start_daemon(&state, Recorded::default(), FakeMode::RejectFiles).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = csrf_for_session(&state, &session);
+    state
+        .db
+        .save_site(&stored_site("demo", &[]), unix_now())
+        .await
+        .unwrap();
+
+    let body = format!(
+        "csrf={}&id={}",
+        urlencode(&csrf),
+        urlencode("2026-12-06/1796500000")
+    );
+    let response = send(
+        &app,
+        post_form("/sites/demo/files/trash/restore", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 422);
+    let html = body_text(response).await;
+    // The refusal is shown *with* the list, so the operator can pick another
+    // entry instead of reloading a bare error page.
+    assert!(html.contains("gibt es wieder"), "{html}");
+    assert!(html.contains("index.html"), "{html}");
 
     daemon.abort();
 }
@@ -12495,6 +12610,49 @@ async fn a_viewer_cannot_restore_a_dump() {
     .await;
     assert_eq!(response.status(), 403);
     assert!(recorded.deploy_methods().is_empty());
+    assert!(recorded.requests().is_empty());
+
+    daemon.abort();
+}
+
+/// The trash holds the same data the file browser shows, so reading it is gated
+/// the same way; restoring writes into the release, so that is `guard_write`.
+#[tokio::test]
+async fn a_viewer_neither_opens_the_trash_nor_restores_from_it() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Files).await;
+    let app = routes::router(Arc::clone(&state));
+    bootstrap(&app).await;
+    state
+        .db
+        .save_site(&stored_site("demo", &[]), unix_now())
+        .await
+        .unwrap();
+
+    // `session_for` already returns the complete cookie (`<name>=<token>`).
+    let cookie = session_for(&state, "leser", "viewer").await;
+
+    let response = send(&app, get_with("/sites/demo/files/trash", &cookie)).await;
+    assert_eq!(response.status(), 403);
+
+    // A valid CSRF token, so the refusal can only come from the role.
+    let token = cookie
+        .split_once('=')
+        .map(|(_, value)| value)
+        .unwrap_or_default();
+    let csrf = csrf_for_session(&state, token);
+    let body = format!(
+        "csrf={}&id={}",
+        urlencode(&csrf),
+        urlencode("2026-12-06/1796500000")
+    );
+    let response = send(
+        &app,
+        post_form("/sites/demo/files/trash/restore", &body, Some(&cookie)),
+    )
+    .await;
+    assert_eq!(response.status(), 403);
     assert!(recorded.requests().is_empty());
 
     daemon.abort();

@@ -896,13 +896,33 @@ pub enum Request {
         from: String,
         to: String,
     },
-    /// Delete one file, link or *empty* directory.
+    /// Move one file, link or *empty* directory into the site's trash.
     ///
-    /// Not recursive: a failed `rmdir` is the answer, not a forced delete. A
-    /// link is removed as a link, never as its target.
-    SiteFileDelete {
+    /// The entry leaves the docroot, so the website stops serving it, but it
+    /// stays on disk for `TRASH_KEEP_DAYS` days: [`Request::SiteFileTrashList`]
+    /// lists it, [`Request::SiteFileRestore`] puts it back. Not recursive — a
+    /// non-empty directory is refused, and a link is trashed as a link, never
+    /// as its target. The answer is [`Response::FileChanged`].
+    SiteFileTrash {
         slug: String,
         path: String,
+    },
+    /// The trash of one site, newest first.
+    ///
+    /// The answer is [`Response::FileTrash`]. A site that never deleted
+    /// anything answers with an empty list.
+    SiteFileTrashList {
+        slug: String,
+    },
+    /// Put one trashed entry back into the active release.
+    ///
+    /// `id` is the opaque value from [`FileTrashEntryReport::id`]; the path comes from
+    /// the trash's own record, so a hand-written form cannot name another file.
+    /// Refused when the original path is occupied again. The answer is
+    /// [`Response::FileChanged`] with the restored path.
+    SiteFileRestore {
+        slug: String,
+        id: String,
     },
     /// Set the permission bits of one file or directory.
     ///
@@ -1532,8 +1552,10 @@ pub enum Response {
     FilePreview(FilePreviewReport),
     /// One raw block of a file, base64 encoded (see [`Request::SiteFileChunk`]).
     FileChunk(FileChunkReport),
-    /// A file or directory was written, renamed or removed; `path` is the
-    /// affected path relative to the docroot (see the four `SiteFile*`
+    /// The trash of one site (see [`Request::SiteFileTrashList`]).
+    FileTrash(FileTrashReport),
+    /// A file or directory was written, renamed, trashed or restored; `path` is
+    /// the affected path relative to the docroot (see the `SiteFile*`
     /// mutations).
     FileChanged {
         path: String,
@@ -1991,6 +2013,19 @@ pub struct ProcessEntry {
     pub command: String,
     /// The daemon refuses a signal for this process.
     pub protected: bool,
+    /// Hard `Max open files` limit; `u64::MAX` is the kernel's `unlimited`,
+    /// `None` means the file was not readable (a process that exited).
+    ///
+    /// `serde(default)` so a frame from a daemon of the previous version — the
+    /// window during an upgrade — still deserializes.
+    #[serde(default)]
+    pub nofile: Option<u64>,
+    /// Hard `Max processes` limit, encoded like [`ProcessEntry::nofile`].
+    #[serde(default)]
+    pub nproc: Option<u64>,
+    /// `/proc/<pid>/oom_score` (`0`–`1000`, higher dies first).
+    #[serde(default)]
+    pub oom_score: Option<u32>,
 }
 
 /// Result of `Request::ProcessList` and `ProcessKill`.
@@ -2085,6 +2120,31 @@ pub struct FileListingReport {
     pub truncated: bool,
     /// The site has no active release yet.
     pub missing: bool,
+}
+
+/// One entry of a [`FileTrashReport`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTrashEntryReport {
+    /// `<day>/<seq>` — opaque; [`Request::SiteFileRestore`] takes it back.
+    pub id: String,
+    /// Day the entry was deleted (`2026-12-06`, host time).
+    pub day: String,
+    /// Path the entry had inside the release.
+    pub path: String,
+    /// `file`, `dir`, `link` or `other`.
+    pub kind: String,
+    /// Bytes of a file; `0` for a directory.
+    pub size: u64,
+}
+
+/// Result of [`Request::SiteFileTrashList`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTrashReport {
+    pub slug: String,
+    /// Days an entry stays restorable.
+    pub keep_days: i64,
+    /// Newest first.
+    pub entries: Vec<FileTrashEntryReport>,
 }
 
 /// Result of [`Request::SiteFilePreview`].
@@ -5498,9 +5558,16 @@ mod tests {
                 from: "a.txt".into(),
                 to: "b.txt".into(),
             },
-            Request::SiteFileDelete {
+            Request::SiteFileTrash {
                 slug: "demo".into(),
                 path: "b.txt".into(),
+            },
+            Request::SiteFileTrashList {
+                slug: "demo".into(),
+            },
+            Request::SiteFileRestore {
+                slug: "demo".into(),
+                id: "2026-12-06/1796500000".into(),
             },
         ] {
             let json = serde_json::to_string(&request).unwrap();
@@ -5554,6 +5621,9 @@ mod tests {
                 rss_bytes: 4096,
                 command: "/sbin/init".into(),
                 protected: true,
+                nofile: Some(1024),
+                nproc: Some(31_234),
+                oom_score: Some(0),
             }],
         };
         let disks = DiskReport {

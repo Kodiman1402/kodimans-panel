@@ -167,6 +167,23 @@ expect_body() {
   done
 }
 
+# The TLS half of the purge check: a self-signed certificate on loopback, so
+# `nginx -t` and the reload really load the file the vhost names - a grep for
+# the path would pass even when nginx cannot read the file.
+expect_tls_body() {
+  local needle=$1 limit=30 deadline body
+  deadline=$((SECONDS + limit))
+  while :; do
+    body=$(curl -fsSk "https://127.0.0.1:8443/" 2>/dev/null || true)
+    case $body in
+      *"$needle"*) return 0 ;;
+    esac
+    [ "$SECONDS" -lt "$deadline" ] \
+      || fail "no '$needle' from https://127.0.0.1:8443/ within ${limit}s (last: ${body:-no body})"
+    sleep 0.2
+  done
+}
+
 step "preflight"
 [ "$(id -u)" = 0 ] || fail "run as root: sudo $0 --upgrade <newer .deb>"
 for tool in panelctl curl awk dpkg dpkg-deb apt-get systemctl sha256sum; do
@@ -343,6 +360,43 @@ expect_body zip-release-one
 nginx -t >/dev/null 2>&1 || fail "nginx -t fails after the upgrade"
 printf '  the site still serves its old release\n'
 
+# `postrm` keeps /etc/paneld/ssl when a vhost still names it: without the files
+# `nginx -t` fails with "cannot load certificate" and the website stops. This
+# builds exactly that situation with a real certificate, so the purge check
+# below runs against nginx instead of against a description of nginx.
+step "panel TLS in use"
+cert_dir="/etc/paneld/ssl/$slug"
+vhost_without_tls="$vhost.before-tls"
+tls_check=0
+if ! command -v openssl >/dev/null 2>&1; then
+  printf '  note: openssl missing, the certificate half of the purge check is skipped\n'
+else
+  mkdir -p "$cert_dir"
+  chmod 700 "$cert_dir"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$domain" \
+    -keyout "$cert_dir/privkey.pem" -out "$cert_dir/fullchain.pem" >/dev/null 2>&1 \
+    || fail "openssl could not create the test certificate"
+  chmod 600 "$cert_dir/privkey.pem" "$cert_dir/fullchain.pem"
+  cp "$vhost" "$vhost_without_tls"
+  cat >>"$vhost" <<EOF
+
+# lifecycle-test: a certificate from the panel, loopback only
+server {
+  listen 127.0.0.1:8443 ssl;
+  server_name lifecycle.test;
+  ssl_certificate $cert_dir/fullchain.pem;
+  ssl_certificate_key $cert_dir/privkey.pem;
+  location / { return 200 "tls-release-one\n"; }
+}
+EOF
+  nginx -t >/dev/null 2>&1 || fail "nginx -t fails with the test certificate in the vhost"
+  systemctl reload nginx
+  expect_tls_body tls-release-one
+  vhost_before=$(sha256sum "$vhost" | awk '{print $1}')
+  tls_check=1
+  printf '  %s is named by %s and answers over TLS\n' "$cert_dir" "$vhost"
+fi
+
 step "purge"
 if ! apt-get purge -y kodimans-panel >"$apt_log" 2>&1; then
   sed 's/^/  /' "$apt_log"
@@ -371,6 +425,26 @@ printf '  binaries, units, %s and the panel state are gone\n' "$config"
 nginx -t >/dev/null 2>&1 || fail "nginx -t fails after the purge"
 expect_body zip-release-one
 printf '  /var/www/%s and %s survived, nginx still serves the site\n' "$slug" "$vhost"
+
+# The certificate half: the purge has to keep what a vhost still names, and it
+# has to say so. Afterwards the test puts the original vhost back, so the
+# reinstall below starts from the same state every other run sees.
+if [ "$tls_check" = 1 ]; then
+  [ -f "$cert_dir/fullchain.pem" ] \
+    || fail "the purge removed a certificate that $vhost still names"
+  nginx -t >/dev/null 2>&1 \
+    || fail "nginx -t fails after the purge although the certificate was kept"
+  grep -q '/etc/paneld/ssl' "$apt_log" \
+    || fail "the purge kept /etc/paneld/ssl without saying why"
+  expect_tls_body tls-release-one
+  printf '  /etc/paneld/ssl survived the purge, nginx -t ok, the TLS site answers\n'
+  mv "$vhost_without_tls" "$vhost"
+  rm -rf /etc/paneld/ssl
+  rmdir /etc/paneld 2>/dev/null || true
+  nginx -t >/dev/null 2>&1 || fail "nginx -t fails after restoring the vhost"
+  systemctl reload nginx
+  vhost_before=$(sha256sum "$vhost" | awk '{print $1}')
+fi
 # postrm does not delete the system user and group. Note it instead of failing,
 # so the test documents what a purge currently does instead of freezing it.
 if getent passwd panelweb >/dev/null || getent group kodimans >/dev/null; then

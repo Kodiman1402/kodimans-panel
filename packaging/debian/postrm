@@ -30,9 +30,24 @@ case "$1" in
     fi
     rm -f /etc/kodimans/panel.toml
     rmdir /etc/kodimans 2>/dev/null || true
-    # Daemon state, UI database and certificates. Websites below /var/www are
+    # Daemon state and the UI database go. Websites below /var/www are
     # deliberately kept: they are the users' data, not configuration.
-    rm -rf /var/lib/paneld /var/lib/kodimans-panel-web /etc/paneld
+    rm -rf /var/lib/paneld /var/lib/kodimans-panel-web
+    # Certificates are the one part of /etc/paneld a kept vhost still names:
+    # `ssl_certificate /etc/paneld/ssl/<slug>/fullchain.pem` makes `nginx -t`
+    # (and every reload) fail with "cannot load certificate" once the file is
+    # gone, so the website would stop - a purge must not break a running site.
+    # Keep exactly that directory, drop the rest and say what is left behind;
+    # without such a vhost nothing survives, as before.
+    if [ -d /etc/paneld/ssl ] && grep -rqs '/etc/paneld/ssl' /etc/nginx 2>/dev/null; then
+      find /etc/paneld -mindepth 1 -maxdepth 1 ! -name ssl -exec rm -rf {} + 2>/dev/null || true
+      echo "kodimans-panel: /etc/paneld/ssl bleibt liegen — ein Vhost unter /etc/nginx" >&2
+      echo "verweist darauf, und ohne die Dateien scheiterte nginx beim naechsten Reload." >&2
+      echo "Die Website laeuft weiter. Nach dem Entfernen des Zertifikats aus dem Vhost:" >&2
+      echo "  rm -rf /etc/paneld" >&2
+    else
+      rm -rf /etc/paneld
+    fi
     ;;
 
   upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)

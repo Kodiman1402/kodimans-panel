@@ -8,8 +8,8 @@
 
 use panel_core::Slug;
 use panel_ipc::{
-    encode_bytes, FileChunkReport, FileEntryReport, FileListingReport, FilePreviewReport, Response,
-    RpcError, MAX_FRAME_LEN,
+    encode_bytes, FileChunkReport, FileEntryReport, FileListingReport, FilePreviewReport,
+    FileTrashEntryReport, FileTrashReport, Response, RpcError, MAX_FRAME_LEN,
 };
 use panel_system::{files, Layout};
 
@@ -163,13 +163,53 @@ pub fn rename(layout: &Layout, raw_slug: &str, from: &str, to: &str) -> Response
     }
 }
 
-/// `Request::SiteFileDelete`
-pub fn delete(layout: &Layout, raw_slug: &str, path: &str) -> Response {
+/// `Request::SiteFileTrash`
+///
+/// The answer names the path, so the page reloads the listing and says what
+/// left it. The entry is not gone: it waits in the site's trash.
+pub fn trash(layout: &Layout, raw_slug: &str, path: &str) -> Response {
     let slug = match parse_slug(raw_slug) {
         Ok(slug) => slug,
         Err(err) => return Response::Error(err),
     };
-    match files::remove(layout, &slug, path) {
+    match files::trash(layout, &slug, path) {
+        Ok(path) => Response::FileChanged { path },
+        Err(err) => failed(err),
+    }
+}
+
+/// `Request::SiteFileTrashList`
+pub fn trash_list(layout: &Layout, raw_slug: &str) -> Response {
+    let slug = match parse_slug(raw_slug) {
+        Ok(slug) => slug,
+        Err(err) => return Response::Error(err),
+    };
+    match files::trash_entries(layout, &slug) {
+        Ok(entries) => Response::FileTrash(FileTrashReport {
+            slug: slug.to_string(),
+            keep_days: files::TRASH_KEEP_DAYS,
+            entries: entries
+                .into_iter()
+                .map(|entry| FileTrashEntryReport {
+                    id: entry.id,
+                    day: entry.day,
+                    path: entry.path,
+                    kind: entry.kind.as_str().to_string(),
+                    size: entry.size,
+                })
+                .collect(),
+        }),
+        Err(err) => failed(err),
+    }
+}
+
+/// `Request::SiteFileRestore`
+pub fn restore(layout: &Layout, raw_slug: &str, id: &str) -> Response {
+    let slug = match parse_slug(raw_slug) {
+        Ok(slug) => slug,
+        Err(err) => return Response::Error(err),
+    };
+    match files::restore(layout, &slug, id) {
         Ok(path) => Response::FileChanged { path },
         Err(err) => failed(err),
     }

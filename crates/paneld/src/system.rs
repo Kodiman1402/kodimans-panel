@@ -35,6 +35,9 @@ fn process_report(limit: usize) -> ProcessReport {
                 rss_bytes: process.rss_bytes,
                 command: process.command,
                 protected: process.protected,
+                nofile: process.nofile,
+                nproc: process.nproc,
+                oom_score: process.oom_score,
             })
             .collect(),
     }

@@ -4,6 +4,64 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionierung nach
 [SemVer](https://semver.org/lang/de/).
 
+## [0.4.0] - 6.12.2026
+
+### Hinzugefügt
+
+* **Papierkorb für Dateien.** Löschen ist auf `/sites/{slug}/files` kein
+  endgültiger Schnitt mehr: der Daemon verschiebt die Datei, den Link oder das
+  *leere* Verzeichnis nach `<site_root>/.trash/<tag>/<seq>/<pfad>` — neben
+  `releases/`, also außerhalb des Docroots, wo nginx nichts ausliefert und ein
+  Deploy nichts anfasst. Den Ursprungspfad merkt sich `<tag>/<seq>.path`, weil
+  der Baum im Papierkorb nur den Namen trägt. Die neue Seite
+  `/sites/{slug}/files/trash` listet die Einträge (Pfad, Typ, Größe, Tag) und
+  stellt sie mit einem Klick wieder her; ist der alte Pfad inzwischen wieder
+  belegt, lehnt der Daemon ab, statt die neue Datei zu überschreiben. Nach
+  `TRASH_KEEP_DAYS` (14) Tagen räumt der Pruner auf, der beim nächsten Löschen
+  mitläuft. Rekursiv gelöscht wird weiterhin nichts: ein nicht-leeres
+  Verzeichnis bleibt ein Fehler, vor **und** nach dem Verschieben geprüft (ein
+  Deploy kann in der Zwischenzeit hineinschreiben). Audit: `file_trash`,
+  `file_restore`.
+* **`rlimit`/OOM-Blick auf die Prozessliste.** `/system` zeigt je Prozess das
+  harte Limit für offene Dateien und Prozesse (`Max open files`,
+  `Max processes` aus `/proc/<pid>/limits`, `unbegrenzt` für `unlimited`) und
+  den `oom_score` (`/proc/<pid>/oom_score`, `0–1000`): steigt der Speicherdruck,
+  beendet der Kernel zuerst die Zeile mit dem höheren Wert. Gelesen wird erst
+  nach dem Sortieren und Kürzen, also höchstens für die 200 gezeigten Zeilen.
+  Ein Strich heißt „nicht lesbar“ (der Prozess ist inzwischen weg), nicht „0“.
+* **Der Lifecycle-Test prüft ein Panel-Zertifikat über den Purge hinweg.** Er
+  legt ein selbstsigniertes Zertifikat unter `/etc/paneld/ssl/<slug>` an, hängt
+  einen Loopback-`server`-Block mit `ssl_certificate` an den Vhost und prüft
+  nach `apt-get purge` dreierlei: `nginx -t` läuft, die TLS-Site antwortet, und
+  das apt-Protokoll nennt den Grund für das liegen gebliebene Verzeichnis. Ohne
+  `openssl` überspringt er den Teil mit einem Hinweis.
+
+### Behoben
+
+* **`apt purge` nahm die TLS-Zertifikate mit und brach damit die Website.**
+  Der Purge ließ `/var/www` und `/etc/nginx` bewusst stehen, entfernte aber
+  `/etc/paneld` samt `ssl/` — ein Vhost mit ACME- oder importiertem Zertifikat
+  scheiterte danach an `nginx -t` („cannot load certificate … fullchain.pem“),
+  spätestens beim nächsten Reload stand die Site. `postrm` prüft jetzt, ob ein
+  Vhost unter `/etc/nginx` noch `/etc/paneld/ssl` nennt: dann bleibt genau
+  dieses Verzeichnis stehen, der Rest geht, und stderr sagt, warum und wie man
+  es loswird (`rm -rf /etc/paneld`, sobald der Vhost es nicht mehr nennt).
+  Ohne Zertifikat aus dem Panel bleibt es beim bisherigen Verhalten. Gefunden
+  am 5.12.2026 beim Lauf gegen das 0.3.8-Paket, behoben nach 0.3.9.
+
+### Geändert
+
+* **`Request::SiteFileDelete` heißt `SiteFileTrash`.** Ein Request, der
+  „delete“ heißt und in den Papierkorb verschiebt, wäre eine Falle für den
+  nächsten Leser. `panel-web` und `paneld` werden von dpkg zusammen ersetzt,
+  ein gemischter Betrieb entsteht dabei nicht; die neuen Felder an
+  `ProcessEntry` tragen `serde(default)`, damit ein Frame aus der
+  Upgrade-Sekunde weiter lesbar bleibt. Neu sind `SiteFileTrashList` und
+  `SiteFileRestore` sowie `Response::FileTrash`.
+* **Die Lösch-Beschriftung sagt, was passiert.** Der Hinweis unter dem
+  Dateibrowser nennt den Papierkorb und die 14 Tage; die Seite `/system`
+  erklärt die Spalten `Limits` und `OOM` unter der Tabelle.
+
 ## [0.3.9] - 6.12.2026
 
 ### Hinzugefügt

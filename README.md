@@ -52,8 +52,9 @@ Befehl und Grenzwert je Punkt. Stand 0.3.9:
   Rollback per Klick, Retention, Integritätsmanifest je Release, Cron je Site
   mit Exit-Code, Dauer, Überlappungsschutz und Warnung nach zwei Fehlschlägen.
 * **Dateien:** Dateimanager je Site (ansehen, herunterladen, bearbeiten,
-  `chmod`, umbenennen, löschen, hochladen) und die eigene Seite `/files`, die den
-  Upload ohne Umweg über die Site anbietet.
+  `chmod`, umbenennen, löschen mit Papierkorb und Wiederherstellen, hochladen) und
+  die eigene Seite `/files`, die den Upload ohne Umweg über die Site anbietet.
+  Gelöschtes liegt 14 Tage unter `<site_root>/.trash/`, außerhalb des Docroots.
 * **Datenbanken:** MariaDB (Datenbank und Benutzer je Site, Rechte, Dump,
   Restore mit vorheriger Sicherung, Slow-Query-Log, nur lesende SQL-Konsole) und
   PostgreSQL (Cluster-Karte, panel-eigene Datenbanken, Verbindungen, `pg_dump`,
@@ -812,8 +813,11 @@ Welle in [`docs/ROADMAP.md`](docs/ROADMAP.md):
   nur, wenn sie fehlen, das Passwort gilt danach — ein zweiter Klick ist eine
   Reparatur. Offen ist MongoDB. Die SQL-Konsole je Datenbank ist gebaut — nur
   lesend.
-* **System**: `rlimit`/`oom`-Blick auf einzelne Prozesse. `ping` und
-  `traceroute` sind mit der Netz-Diagnose (`/net`) gebaut.
+* **System**: `ping` und `traceroute` sind mit der Netz-Diagnose (`/net`)
+  gebaut, der `rlimit`/OOM-Blick auf einzelne Prozesse mit Welle 26: `/system`
+  nennt je Zeile das harte Datei- und Prozess-Limit und den `oom_score`.
+  Offen bleibt ein Eingriff dorthin (ein Limit setzen wäre ein `prlimit` als
+  root über ein Formular).
 * **Docker**: `exec` in einen Container, eigene Netzwerke **anlegen** und eine
   freie Compose-Datei aus dem Browser — heute wird sie aus `docker_stacks`
   **erzeugt**. Ein YAML-Dokument zu prüfen heißt, `privileged`, `network_mode:

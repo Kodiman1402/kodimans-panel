@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use panel_core::Slug;
 
+use crate::clock;
 use crate::error::{Result, SystemError};
 use crate::layout::Layout;
 use crate::users::chown_owner;
@@ -604,12 +605,45 @@ pub fn rename(layout: &Layout, slug: &Slug, from: &str, to: &str) -> Result<Stri
     Ok(to)
 }
 
-/// Delete one file, link or *empty* directory below the docroot.
+/// Directory inside `<site_root>` that keeps deletions: next to `releases/`,
+/// outside the docroot, so nginx never serves it and a deploy never touches it.
+pub const TRASH_DIR: &str = ".trash";
+
+/// Days a deleted entry stays restorable.
+///
+/// Long enough to survive a weekend and a mistake found on Monday, short enough
+/// that a forgotten folder does not fill the disk.
+pub const TRASH_KEEP_DAYS: i64 = 14;
+
+/// One entry in the trash: enough to list it and to put it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashEntry {
+    /// `<day>/<seq>` — opaque to the caller and what [`restore`] takes back.
+    pub id: String,
+    /// Day the entry was deleted (`2026-12-06`, host time).
+    pub day: String,
+    /// Path the entry had inside the release.
+    pub path: String,
+    pub kind: Kind,
+    /// Bytes of a file; `0` for a directory.
+    pub size: u64,
+}
+
+/// Move one file, link or *empty* directory into the trash of the site.
+///
+/// The entry leaves the docroot, so the website stops serving it — but it stays
+/// on disk for [`TRASH_KEEP_DAYS`] days and [`restore`] puts it back.
 ///
 /// Not recursive on purpose: `rm -r` on a release is one keystroke away from
 /// deleting the site, and an operator who really wants that deploys a new
-/// release or deletes the site.
-pub fn remove(layout: &Layout, slug: &Slug, rel: &str) -> Result<String> {
+/// release or deletes the site. A non-empty directory is therefore refused,
+/// checked before *and* after the move (a deploy can write into it in between).
+///
+/// Layout: `<site_root>/.trash/<day>/<seq>/<rel>`, plus `<day>/<seq>.path`
+/// holding the original path. The record is needed because the tree in the
+/// trash only carries the entry's name — without it a restore of
+/// `a/b/c.html` could not tell where it came from.
+pub fn trash(layout: &Layout, slug: &Slug, rel: &str) -> Result<String> {
     let rel = normalize(rel)?;
     if rel.is_empty() {
         return Err(SystemError::Invalid(
@@ -631,21 +665,277 @@ pub fn remove(layout: &Layout, slug: &Slug, rel: &str) -> Result<String> {
     })?;
 
     if meta.is_dir() {
-        // `remove_dir` fails on a non-empty directory; that message is the
-        // answer we want, so it is translated instead of pre-checked (a check
-        // would race with a deploy).
-        std::fs::remove_dir(&target).map_err(|err| match err.kind() {
-            std::io::ErrorKind::DirectoryNotEmpty => SystemError::Invalid(format!(
-                "`{rel}` ist nicht leer — bitte zuerst den Inhalt löschen."
-            )),
-            _ => SystemError::io(&target, err),
-        })?;
-    } else {
-        // A link is removed as a link: `remove_file` never touches its target.
-        std::fs::remove_file(&target).map_err(|err| SystemError::io(&target, err))?;
+        empty_dir(&target, &rel)?;
     }
 
+    let site_root = std::fs::canonicalize(layout.site_root(slug))
+        .map_err(|err| SystemError::io(layout.site_root(slug), err))?;
+    let now = now_unix();
+    let day = clock::day_stamp(now);
+    let day_dir = site_root.join(TRASH_DIR).join(&day);
+    std::fs::create_dir_all(&day_dir).map_err(|err| SystemError::io(&day_dir, err))?;
+
+    let seq = next_seq(&day_dir, now)?;
+    let entry_dir = day_dir.join(&seq);
+    let marker = day_dir.join(format!("{seq}.path"));
+    let entry_parent = if parent_rel.is_empty() {
+        entry_dir.clone()
+    } else {
+        entry_dir.join(parent_rel)
+    };
+    std::fs::create_dir_all(&entry_parent).map_err(|err| SystemError::io(&entry_parent, err))?;
+    let trashed = entry_parent.join(name);
+
+    std::fs::rename(&target, &trashed).map_err(|err| SystemError::io(&target, err))?;
+    // The record is written *after* the move: an entry without one is invisible
+    // to [`trash_entries`] and removed by [`prune_trash`], so a crash between
+    // the two steps can never restore something to the wrong path.
+    std::fs::write(&marker, rel.as_bytes()).map_err(|err| SystemError::io(&marker, err))?;
+
+    if meta.is_dir() {
+        // Re-check after the move: a deploy that wrote into the directory in
+        // between must not disappear into the trash unnoticed.
+        if !is_empty(&trashed).unwrap_or(false) {
+            let _ = std::fs::rename(&trashed, &target);
+            let _ = std::fs::remove_dir_all(&entry_dir);
+            let _ = std::fs::remove_file(&marker);
+            return Err(SystemError::Invalid(format!(
+                "`{rel}` hat sich beim Löschen gefüllt — bitte erneut versuchen."
+            )));
+        }
+    }
+
+    // Best effort: an entry that cannot be pruned is no reason to fail a delete
+    // the operator asked for.
+    let _ = prune_trash(layout, slug, now);
     Ok(rel)
+}
+
+/// Refuse a directory that still holds something.
+fn empty_dir(path: &Path, rel: &str) -> Result<()> {
+    match is_empty(path) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(SystemError::Invalid(format!(
+            "`{rel}` ist nicht leer — bitte zuerst den Inhalt löschen."
+        ))),
+        Err(err) => Err(SystemError::io(path, err)),
+    }
+}
+
+fn is_empty(path: &Path) -> std::io::Result<bool> {
+    Ok(std::fs::read_dir(path)?.next().is_none())
+}
+
+/// Seconds since the epoch; `0` when the clock is set before it.
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// A name for one deletion inside `<day>`, unique even for two in one second.
+fn next_seq(day_dir: &Path, now: i64) -> Result<String> {
+    for n in 0..1_000u32 {
+        // Zero-padded, so `…-009` sorts before `…-010` and the newest entry is
+        // always first (a plain string compare would put `-9` after `-10`).
+        let candidate = if n == 0 {
+            now.to_string()
+        } else {
+            format!("{now}-{n:03}")
+        };
+        let taken =
+            day_dir.join(&candidate).exists() || day_dir.join(format!("{candidate}.path")).exists();
+        if !taken {
+            return Ok(candidate);
+        }
+    }
+    Err(SystemError::Other(
+        "Im Papierkorb liegen zu viele Einträge derselben Sekunde.".to_string(),
+    ))
+}
+
+/// The trash of one site, newest first.
+///
+/// A site that never deleted anything answers with an empty list — that is a
+/// state, not an error. Entries without their `.path` record are skipped: they
+/// cannot be restored, and [`prune_trash`] removes them.
+pub fn trash_entries(layout: &Layout, slug: &Slug) -> Result<Vec<TrashEntry>> {
+    let Ok(site_root) = std::fs::canonicalize(layout.site_root(slug)) else {
+        return Ok(Vec::new());
+    };
+    let Ok(days) = std::fs::read_dir(site_root.join(TRASH_DIR)) else {
+        return Ok(Vec::new());
+    };
+
+    let mut entries = Vec::new();
+    for day in days.flatten() {
+        let day_name = day.file_name().to_string_lossy().to_string();
+        if !day.path().is_dir() || day_name.starts_with('.') {
+            continue;
+        }
+        let Ok(items) = std::fs::read_dir(day.path()) else {
+            continue;
+        };
+        for item in items.flatten() {
+            if !item.path().is_dir() {
+                continue;
+            }
+            let seq = item.file_name().to_string_lossy().to_string();
+            let Ok(record) = std::fs::read_to_string(day.path().join(format!("{seq}.path"))) else {
+                continue;
+            };
+            let Ok(rel) = normalize(&record) else {
+                continue;
+            };
+            if rel.is_empty() {
+                continue;
+            }
+            let Ok(trashed) = entry_below(&item.path(), &rel) else {
+                continue;
+            };
+            let Ok(meta) = std::fs::symlink_metadata(&trashed) else {
+                continue;
+            };
+            let kind = Kind::of(&meta);
+            entries.push(TrashEntry {
+                id: format!("{day_name}/{seq}"),
+                day: day_name.clone(),
+                path: rel,
+                kind,
+                size: if kind == Kind::Dir { 0 } else { meta.len() },
+            });
+        }
+    }
+    entries.sort_by(|a, b| b.id.cmp(&a.id));
+    Ok(entries)
+}
+
+/// Resolve a recorded path below one trash entry, refusing a symlink on the
+/// way: a hand-made trash directory must not turn a restore into a write
+/// outside the site. The last component may be a link — that is what a deleted
+/// link is.
+fn entry_below(root: &Path, rel: &str) -> Result<PathBuf> {
+    let (parent_rel, name) = split(rel);
+    let parent = if parent_rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        walk(root, parent_rel)?
+    };
+    let target = parent.join(name);
+    std::fs::symlink_metadata(&target).map_err(|err| SystemError::io(&target, err))?;
+    Ok(target)
+}
+
+/// Put one trashed entry back into the active release.
+///
+/// `id` is `<day>/<seq>` from [`TrashEntry::id`]. The path comes from the
+/// trash's own record, never from the form: a hand-written request can pick an
+/// entry, not an arbitrary file. Refused when the original path is occupied
+/// again or its directory is gone — the operator then decides what happens,
+/// instead of the panel overwriting a newer file.
+pub fn restore(layout: &Layout, slug: &Slug, id: &str) -> Result<String> {
+    let Some((day, seq)) = id.split_once('/') else {
+        return Err(SystemError::Invalid(
+            "Der Papierkorb-Eintrag ist unvollständig.".to_string(),
+        ));
+    };
+    if day.is_empty()
+        || seq.is_empty()
+        || day == "."
+        || day == ".."
+        || seq == "."
+        || seq == ".."
+        || seq.contains('/')
+        || day.chars().chain(seq.chars()).any(char::is_control)
+    {
+        return Err(SystemError::Invalid(
+            "Der Papierkorb-Eintrag ist unvollständig.".to_string(),
+        ));
+    }
+
+    let site_root = std::fs::canonicalize(layout.site_root(slug))
+        .map_err(|err| SystemError::io(layout.site_root(slug), err))?;
+    let trash_day = site_root.join(TRASH_DIR).join(day);
+    let entry_dir = trash_day.join(seq);
+    let marker = trash_day.join(format!("{seq}.path"));
+    let record = std::fs::read_to_string(&marker).map_err(|_| {
+        SystemError::Invalid("Dieser Eintrag ist nicht mehr im Papierkorb.".to_string())
+    })?;
+    let rel = normalize(&record)?;
+    if rel.is_empty() {
+        return Err(SystemError::Invalid(
+            "Der Papierkorb-Eintrag nennt keinen Pfad.".to_string(),
+        ));
+    }
+    let source = entry_below(&entry_dir, &rel)?;
+
+    let root = active_root(layout, slug)?;
+    let (parent_rel, name) = split(&rel);
+    check_name(name)?;
+    let parent = parent_dir(&root, parent_rel)?;
+    let target = parent.join(name);
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return Err(SystemError::Invalid(format!(
+            "`{rel}` gibt es wieder — bitte zuerst umbenennen oder löschen."
+        )));
+    }
+
+    std::fs::rename(&source, &target).map_err(|err| SystemError::io(&source, err))?;
+    let _ = std::fs::remove_file(&marker);
+    // After the move the entry holds only the empty directories of its path.
+    let _ = std::fs::remove_dir_all(&entry_dir);
+    let _ = std::fs::remove_dir(&trash_day);
+    Ok(rel)
+}
+
+/// Remove entries older than [`TRASH_KEEP_DAYS`] and everything that lost its
+/// record, then the day directories that become empty.
+///
+/// `now` is a parameter so the test can age an entry without waiting two weeks.
+/// The result is the number of removed entries, for a log line.
+pub fn prune_trash(layout: &Layout, slug: &Slug, now: i64) -> Result<usize> {
+    let Ok(site_root) = std::fs::canonicalize(layout.site_root(slug)) else {
+        return Ok(0);
+    };
+    let Ok(days) = std::fs::read_dir(site_root.join(TRASH_DIR)) else {
+        return Ok(0);
+    };
+    let cutoff = now - TRASH_KEEP_DAYS * 86_400;
+    let mut removed = 0usize;
+
+    for day in days.flatten() {
+        if !day.path().is_dir() {
+            continue;
+        }
+        let Ok(items) = std::fs::read_dir(day.path()) else {
+            continue;
+        };
+        for item in items.flatten() {
+            let name = item.file_name().to_string_lossy().to_string();
+            let Some(seq) = name.strip_suffix(".path") else {
+                // A tree without a record can never be restored.
+                if item.path().is_dir() && !day.path().join(format!("{name}.path")).exists() {
+                    let _ = std::fs::remove_dir_all(item.path());
+                    removed += 1;
+                }
+                continue;
+            };
+            if seq_epoch(seq).is_some_and(|secs| secs < cutoff) {
+                let _ = std::fs::remove_file(item.path());
+                let _ = std::fs::remove_dir_all(day.path().join(seq));
+                removed += 1;
+            }
+        }
+        // Only succeeds when nothing is left in it.
+        let _ = std::fs::remove_dir(day.path());
+    }
+    Ok(removed)
+}
+
+/// The timestamp a trash `seq` starts with (`1759…` or `1759…-2`).
+fn seq_epoch(seq: &str) -> Option<i64> {
+    seq.split('-').next()?.parse().ok()
 }
 
 /// Highest mode the panel sets. `setuid`/`setgid`/`sticky` stay out: a `4755`
@@ -1259,33 +1549,127 @@ mod tests {
     }
 
     #[test]
-    fn delete_removes_files_links_and_empty_directories() {
+    fn deleting_moves_files_links_and_empty_directories_into_the_trash() {
         let (_dir, layout, slug) = sandbox();
         let root = layout.docroot(&slug);
 
-        assert_eq!(remove(&layout, &slug, "index.html").unwrap(), "index.html");
+        assert_eq!(trash(&layout, &slug, "index.html").unwrap(), "index.html");
         assert!(!root.join("index.html").exists());
 
-        // A link is removed as a link; /etc stays untouched.
-        assert_eq!(remove(&layout, &slug, "escape").unwrap(), "escape");
+        // A link is trashed as a link; /etc stays untouched.
+        assert_eq!(trash(&layout, &slug, "escape").unwrap(), "escape");
         assert!(!root.join("escape").exists());
         assert!(std::path::Path::new("/etc").exists());
 
         // `assets` holds `app.css`, so it is not empty.
-        let err = remove(&layout, &slug, "assets").unwrap_err().to_string();
+        let err = trash(&layout, &slug, "assets").unwrap_err().to_string();
         assert!(err.contains("nicht leer"), "{err}");
 
-        remove(&layout, &slug, "assets/app.css").unwrap();
-        assert_eq!(remove(&layout, &slug, "assets").unwrap(), "assets");
+        trash(&layout, &slug, "assets/app.css").unwrap();
+        assert_eq!(trash(&layout, &slug, "assets").unwrap(), "assets");
         assert!(!root.join("assets").exists());
+
+        let entries = trash_entries(&layout, &slug).unwrap();
+        let paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(paths, ["assets", "assets/app.css", "escape", "index.html"]);
+        assert!(entries.iter().all(|entry| entry.id.contains('/')));
+        assert!(entries.iter().all(|entry| entry.day.len() == 10));
+        // The deleted link is still a link, not its target.
+        assert_eq!(
+            entries
+                .iter()
+                .find(|entry| entry.path == "escape")
+                .unwrap()
+                .kind,
+            Kind::Link
+        );
+    }
+
+    #[test]
+    fn a_restore_puts_the_entry_back_and_refuses_an_occupied_path() {
+        let (_dir, layout, slug) = sandbox();
+        let root = layout.docroot(&slug);
+
+        trash(&layout, &slug, "index.html").unwrap();
+        let entry = trash_entries(&layout, &slug)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.path == "index.html")
+            .expect("the deleted file is listed");
+
+        assert_eq!(restore(&layout, &slug, &entry.id).unwrap(), "index.html");
+        assert_eq!(
+            std::fs::read_to_string(root.join("index.html")).unwrap(),
+            "<h1>hallo</h1>"
+        );
+        assert!(trash_entries(&layout, &slug).unwrap().is_empty());
+
+        // A newer file at the same path is not overwritten.
+        trash(&layout, &slug, "index.html").unwrap();
+        std::fs::write(root.join("index.html"), "neu").unwrap();
+        let entry = trash_entries(&layout, &slug).unwrap().remove(0);
+        let err = restore(&layout, &slug, &entry.id).unwrap_err().to_string();
+        assert!(err.contains("gibt es wieder"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("index.html")).unwrap(),
+            "neu"
+        );
+    }
+
+    #[test]
+    fn a_restore_of_a_missing_or_malformed_entry_is_refused() {
+        let (_dir, layout, slug) = sandbox();
+        for id in [
+            "",
+            "x",
+            "2026-12-06",
+            "../x",
+            "2026-12-06/..",
+            "2026-12-06/x",
+        ] {
+            assert!(restore(&layout, &slug, id).is_err(), "{id:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn the_pruner_drops_old_entries_and_keeps_young_ones() {
+        let (_dir, layout, slug) = sandbox();
+        trash(&layout, &slug, "index.html").unwrap();
+
+        let young = now_unix();
+        assert_eq!(prune_trash(&layout, &slug, young).unwrap(), 0);
+        assert_eq!(trash_entries(&layout, &slug).unwrap().len(), 1);
+
+        let late = young + (TRASH_KEEP_DAYS + 1) * 86_400;
+        assert_eq!(prune_trash(&layout, &slug, late).unwrap(), 1);
+        assert!(trash_entries(&layout, &slug).unwrap().is_empty());
+        assert!(!layout
+            .site_root(&slug)
+            .join(TRASH_DIR)
+            .join(clock::day_stamp(young))
+            .exists());
+    }
+
+    #[test]
+    fn a_second_deletion_in_the_same_second_gets_its_own_entry() {
+        let (_dir, layout, slug) = sandbox();
+        let root = layout.docroot(&slug);
+
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(root.join(name), "x").unwrap();
+            trash(&layout, &slug, name).unwrap();
+        }
+        let entries = trash_entries(&layout, &slug).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_ne!(entries[0].id, entries[1].id);
     }
 
     #[test]
     fn the_release_root_is_never_deleted_or_renamed() {
         let (_dir, layout, slug) = sandbox();
-        assert!(remove(&layout, &slug, "").is_err());
+        assert!(trash(&layout, &slug, "").is_err());
         assert!(rename(&layout, &slug, "", "x").is_err());
-        assert!(remove(&layout, &slug, "gibtsnicht")
+        assert!(trash(&layout, &slug, "gibtsnicht")
             .unwrap_err()
             .to_string()
             .contains("gibt es nicht"));

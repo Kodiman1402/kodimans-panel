@@ -287,9 +287,14 @@ Version über die laufende Installation (Vhost, Releases, `current`, `panel.db`
 und Conffile müssen unverändert bleiben), purged anschließend das Paket und
 verlangt, dass `/var/www` und `/etc/nginx` unangetastet sind, die Website weiter
 ausgeliefert wird und ein Reinstall die Site samt Historie wieder aufnimmt.
-Letzteres gilt für eine Site **ohne** Panel-TLS: mit einem ACME- oder
-importierten Zertifikat nimmt der Purge `/etc/paneld/ssl` mit, der Vhost
-scheitert danach an `nginx -t` (`docs/OFFEN.md` §3).
+Das gilt auch für eine Site **mit** Panel-TLS: nennt ein Vhost noch
+`/etc/paneld/ssl`, lässt `postrm` genau dieses Verzeichnis stehen und sagt es
+auf stderr — ohne die Dateien scheiterte `nginx -t` an „cannot load
+certificate“, die Website stünde. Zurück bleiben die Zertifikate als Altlast;
+sie gehören von Hand gelöscht (`rm -rf /etc/paneld`), sobald der Vhost sie
+nicht mehr nennt. Der Test baut den Fall mit einem selbstsignierten Zertifikat
+auf und prüft `nginx -t`, die Antwort der TLS-Site und die Warnung im
+apt-Protokoll; ohne `openssl` überspringt er ihn mit einem Hinweis.
 
 Er vergleicht die Versionen mit `dpkg --compare-versions` und verweigert
 gleiche Versionen als Reinstall — auf der VM muss also die **0.1.14 schon

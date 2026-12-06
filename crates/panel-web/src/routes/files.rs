@@ -571,7 +571,7 @@ pub async fn delete_entry(
     };
 
     let dir = parent_of(&form.path);
-    let request = Request::SiteFileDelete {
+    let request = Request::SiteFileTrash {
         slug: site.slug.clone(),
         path: form.path.clone(),
     };
@@ -583,10 +583,144 @@ pub async fn delete_entry(
         &site,
         request,
         &dir,
-        "file_delete",
+        "file_trash",
         &form.path,
     )
     .await
+}
+
+/// `?ok=1` marks the redirect after a restore; anything else shows nothing.
+#[derive(Debug, Deserialize)]
+pub struct TrashQuery {
+    pub ok: Option<String>,
+}
+
+/// The trash of one site: what was deleted, and the way back.
+pub async fn trash_page(
+    State(state): State<SharedState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<TrashQuery>,
+) -> Response {
+    let Some(session) = state::session(&state, &headers).await else {
+        return redirect("/login");
+    };
+    if !session.can_write() {
+        return forbidden();
+    }
+    let site = match site_or_error(&state, &slug).await {
+        Ok(site) => site,
+        Err(response) => return *response,
+    };
+
+    let csrf = session.csrf(&state);
+    let page = page_for(&state, &session, &csrf, "Papierkorb", Nav::Sites);
+    let flash = (query.ok.as_deref() == Some("1")).then_some(view::Flash {
+        ok: true,
+        text: "Eintrag wiederhergestellt.",
+    });
+
+    match state::call(
+        &state,
+        &Request::SiteFileTrashList {
+            slug: site.slug.clone(),
+        },
+    )
+    .await
+    {
+        Ok(IpcResponse::FileTrash(report)) => html(
+            StatusCode::OK,
+            view::site_files_trash(&page, &site, &report, flash.as_ref()),
+        ),
+        Ok(other) => {
+            tracing::error!(?other, "unexpected SiteFileTrashList response");
+            internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
+        }
+        Err(DaemonError::Remote(error)) => html(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            view::site_files_failed(&page, &site, &error.message),
+        ),
+        Err(error) if error.is_unavailable() => super::daemon_down(&state, &session, &error),
+        Err(error) => internal_error(&anyhow::anyhow!(error.message())),
+    }
+}
+
+/// The form of one restore: only the id travels, because the path comes from
+/// the trash's own record (a hand-written form cannot name another file).
+#[derive(Debug, Deserialize)]
+pub struct RestoreForm {
+    pub csrf: String,
+    pub id: String,
+}
+
+/// Put one trashed entry back into the active release.
+pub async fn restore_entry(
+    State(state): State<SharedState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Form(form): Form<RestoreForm>,
+) -> Response {
+    let (session, ip) = match guard_write(&state, &headers, peer.as_ref(), &form.csrf).await {
+        Ok(guard) => (guard.session, guard.ip),
+        Err(response) => return *response,
+    };
+    let site = match site_or_error(&state, &slug).await {
+        Ok(site) => site,
+        Err(response) => return *response,
+    };
+
+    let request = Request::SiteFileRestore {
+        slug: site.slug.clone(),
+        id: form.id.clone(),
+    };
+
+    match state::call(&state, &request).await {
+        Ok(IpcResponse::FileChanged { path }) => {
+            audit(
+                &state,
+                &session.user.username,
+                "file_restore",
+                Some(&site.slug),
+                Some(&format!("{path} ({})", form.id)),
+                &ip,
+            )
+            .await;
+            redirect(&format!("/sites/{}/files/trash?ok=1", site.slug))
+        }
+        Ok(other) => {
+            tracing::error!(?other, "unexpected SiteFileRestore response");
+            internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
+        }
+        // Refused (the path exists again, the entry is gone): show the trash
+        // with the reason instead of a bare error page.
+        Err(DaemonError::Remote(error)) => {
+            let csrf = session.csrf(&state);
+            let page = page_for(&state, &session, &csrf, "Papierkorb", Nav::Sites);
+            match state::call(
+                &state,
+                &Request::SiteFileTrashList {
+                    slug: site.slug.clone(),
+                },
+            )
+            .await
+            {
+                Ok(IpcResponse::FileTrash(report)) => {
+                    let flash = view::Flash {
+                        ok: false,
+                        text: &error.message,
+                    };
+                    html(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        view::site_files_trash(&page, &site, &report, Some(&flash)),
+                    )
+                }
+                _ => super::daemon_down(&state, &session, &DaemonError::Remote(error)),
+            }
+        }
+        Err(error) if error.is_unavailable() => super::daemon_down(&state, &session, &error),
+        Err(error) => internal_error(&anyhow::anyhow!(error.message())),
+    }
 }
 
 /// Set the permission bits of one entry of the shown directory.

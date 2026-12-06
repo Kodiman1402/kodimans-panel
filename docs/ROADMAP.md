@@ -15,7 +15,11 @@ Reste, die ohne Architekturbruch gingen (Punkte 32–34: Rate-Limits je Site,
 SQL-Konsole nur lesend, Pfadregeln im Reverse-Proxy). Welle 8 (35–38) schließt
 Sicherheit und Betrieb, Welle 9 (39–43) den zweiten Docker-Abgleich, Welle 10
 (47–51) den Betriebs-Zuschnitt aus Verlauf, Schutz und SSH.
-Der Stand liegt als **0.3.9** vor (6.12.2026): die Restore-Probe hält echte
+Der Stand liegt als **0.4.0** vor (6.12.2026): der Dateibrowser hat einen
+Papierkorb (14 Tage, Wiederherstellen), die Prozessliste auf `/system` zeigt
+die `rlimit`s und den `oom_score`, und ein `apt purge` lässt die Zertifikate
+stehen, die ein Vhost noch nennt, statt die Website zu brechen (Welle 26).
+Davor **0.3.9** (6.12.2026): die Restore-Probe hält echte
 `tar`-Backups nicht mehr für einen Angriff — sie verbot jeden
 Verzeichniseintrag und damit **jedes** von `panel-backup` erzeugte Archiv —,
 jeder Start der Probe steht im Journal (bisher nur der Wochen-Lauf), und
@@ -159,7 +163,7 @@ Regeln für alle Punkte:
 |---|---------|-----------|--------|
 | 25 | **Vhost-Ausbau: Weiterleitung und Hotlink-Schutz** (Punkt 9) | `VhostOptions` bekommt `redirect: Option<Redirect>` und `hotlink: bool`. `Redirect::parse` prüft Schema (`http://`/`https://`), Länge (512) und **jede Variable** gegen eine Whitelist (`request_uri`, `uri`, `host`, `args`, `is_args`, `scheme`) — ein Tippfehler wie `$requst_uri` würde sonst still zu einer leeren Zeichenkette. Gerendert wird `location / { return 301\|302 <ziel>; }` und **nicht** ein `return` auf Server-Ebene: die ACME-Challenge (`^~`) und die `.git`/`.env`-Sperre (Regex) bleiben damit wirksam, eine Weiterleitung kann die Zertifikatserneuerung nicht brechen. Hotlink-Schutz lebt in derselben `location` wie der Asset-Cache (`valid_referers none blocked server_names` + `$invalid_referer → 403`); zwei Regex-Locations für dieselbe Dateiliste würden sich gegenseitig verdecken. Nur für statische Sites (`SiteSpec::validate`) | fertig |
 | 26 | **`/system`: Prozesse, Datenträger, Netz-Diagnose** | `ProcessList{limit}` liest `/proc/<pid>/stat` + `status` (Owner über `/etc/passwd`, `utime+stime` in ms, RSS aus `sysconf(_SC_PAGESIZE)`), sortiert nach CPU-Zeit und kürzt auf 200 Zeilen mit „x von y". `ProcessKill{pid,force}` ruft `kill(2)` **direkt** (kein `sh`, kein Quoting) und verweigert PID 1, sich selbst und eine feste Namensliste (`systemd`, `init`, `sshd`, `paneld`, `panel-web`, `mysqld`, `mariadbd`) — Admin-only, auditiert. `DiskList` filtert `/proc/mounts` gegen eine Liste virtueller Dateisysteme. `NetProbe{target,port}` löst über `ToSocketAddrs` auf oder öffnet eine TCP-Verbindung mit 3 s Timeout; ein abgelehnter Port ist ein **Bericht**, kein Fehler. Bewusst kein ICMP: rohe Sockets gehören nicht in ein Panel | fertig |
-| 27 | **Dateimanager schreiben** (Punkt 3) | `SiteFileMkdir`, `SiteFileWrite{text}`, `SiteFileRename{from,to}`, `SiteFileDelete` plus `Response::FileChanged`. Alle vier laufen durch denselben Jail: `normalize` wirft `..`/Steuerzeichen weg, der Parent wird per `walk` **ohne** Symlink-Folgen aufgebaut, das Ziel darf keine Verknüpfung sein (Schreiben durch einen Link würde die Freigabe verlassen). Grenzen: 256 KiB Text (größer = „lokal ändern und deployen"), `mkdir` eine Ebene, Löschen **nicht** rekursiv (ein volles Verzeichnis ist eine Antwort, kein Zwangs-Rekursiv-Löschen), Umbenennen überschreibt nie. Jede Aktion auditiert, jede Ablehnung landet als `422` mit ihrem Grund auf der Seite | fertig |
+| 27 | **Dateimanager schreiben** (Punkt 3) | `SiteFileMkdir`, `SiteFileWrite{text}`, `SiteFileRename{from,to}`, `SiteFileDelete` (seit Welle 26 `SiteFileTrash`, siehe unten) plus `Response::FileChanged`. Alle vier laufen durch denselben Jail: `normalize` wirft `..`/Steuerzeichen weg, der Parent wird per `walk` **ohne** Symlink-Folgen aufgebaut, das Ziel darf keine Verknüpfung sein (Schreiben durch einen Link würde die Freigabe verlassen). Grenzen: 256 KiB Text (größer = „lokal ändern und deployen"), `mkdir` eine Ebene, Löschen **nicht** rekursiv (ein volles Verzeichnis ist eine Antwort, kein Zwangs-Rekursiv-Löschen), Umbenennen überschreibt nie. Jede Aktion auditiert, jede Ablehnung landet als `422` mit ihrem Grund auf der Seite | fertig |
 | 28 | **Doku-Abgleich** | `README.md` listete unter „Offen" noch Query-Kill, Slow-Query-Log und SMTP, obwohl Welle 4 sie gebaut hat; 2FA fehlte in „Was heute funktioniert". Beides korrigiert, Welle 5 eingetragen | fertig |
 
 ## Welle 6 — Docker-Images und Compose (0.2.7 →) — **fertig**
@@ -1125,6 +1129,42 @@ Und sie repariert nur, was das Panel selbst
 anlegt: hat jemand das Passwort der Rolle von Hand geändert, bekommt sie beim
 nächsten Klick das Passwort der Seite — gewollt, aber eine Änderung an einem
 fremden Zustand.
+
+## Welle 26 — Papierkorb, Prozess-Limits, Purge-Fix (6.12.2026) — **fertig**
+
+Drei Nachträge, die aus dem Betrieb kommen, nicht aus dem Abgleich: zwei
+Differenzierer, die [`OFFEN.md`](OFFEN.md) §3 als „mittel“ bzw. „klein“
+führte, und ein Fehler, der beim Durchlesen des `postrm` auffiel.
+
+**Der Purge bricht keine laufende Website mehr.** `packaging/debian/postrm`
+löschte `/etc/paneld` samt `ssl/`, obwohl der Vhost, den es bewusst stehen
+lässt, `ssl_certificate /etc/paneld/ssl/<slug>/fullchain.pem` nennt — nach dem
+nächsten Reload stand die Site (`nginx -t`: „cannot load certificate“). Jetzt
+prüft der `postrm` die Referenz: bleibt sie bestehen, überlebt genau `ssl/`,
+der Rest geht, und stderr nennt Grund und Aufräumbefehl. Der Lifecycle-Test
+baut den Fall mit einem selbstsignierten Zertifikat auf und prüft `nginx -t`,
+die Antwort der TLS-Site und die Warnung im apt-Protokoll — vorher war dessen
+Test-Site `plain`, deshalb fiel es nie auf.
+
+**Der Dateibrowser hat einen Papierkorb.** `panel_system::files::trash` legt
+eine Datei, einen Link oder ein *leeres* Verzeichnis unter
+`<site_root>/.trash/<tag>/<seq>/<pfad>` ab (neben `releases/`, außerhalb des
+Docroots) und merkt sich den Ursprungspfad in `<tag>/<seq>.path`, weil der
+Baum im Papierkorb nur den Namen trägt. `restore` schiebt zurück und lehnt
+einen wieder belegten Pfad ab; `prune_trash` räumt nach 14 Tagen auf, beim
+nächsten Löschen. Die Löschregel selbst bleibt: nicht rekursiv, ein
+nicht-leeres Verzeichnis ist ein Fehler — geprüft vor **und** nach dem
+Verschieben, weil ein Deploy dazwischen hineinschreiben kann.
+
+**Die Prozessliste zeigt Limits und OOM.** `/system` liest je gezeigter Zeile
+`Max open files`, `Max processes` und `oom_score` — nach dem Sortieren und
+Kürzen, nicht für jeden Prozess des Hosts. `unlimited` wird als solches
+angezeigt, ein Strich heißt „Prozess inzwischen weg“. Die Zahlen kommen aus
+derselben Quelle wie `top`, ohne neuen Daemon und ohne Timer.
+
+*Nicht enthalten:* ein Limit **setzen** (`prlimit` als root über ein Formular)
+und ein rekursives Löschen. Beides ist ein eigener Entwurf; der Papierkorb
+nimmt heute genau das auf, was die alte Regel erlaubte.
 
 ## Bewusst nicht geplant
 

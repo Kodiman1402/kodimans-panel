@@ -55,6 +55,20 @@ pub fn local_stamp(secs: i64) -> Option<String> {
     ))
 }
 
+/// Calendar day of `secs` in the host's zone, e.g. `2026-12-06`.
+///
+/// The trash groups by day, and the directory name has to sort like a
+/// calendar, so this is the ISO date without time or zone — `local_stamp`
+/// already starts with it. `unix-<secs>` when the C library cannot convert the
+/// value; that still names the entry uniquely.
+pub fn day_stamp(secs: i64) -> String {
+    match local_stamp(secs) {
+        // `local_stamp` always starts with `YYYY-MM-DD`, which is ASCII.
+        Some(text) if text.len() >= 10 => text[..10].to_string(),
+        _ => format!("unix-{secs}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,5 +107,14 @@ mod tests {
     #[test]
     fn refuses_values_outside_the_range() {
         assert_eq!(local_stamp(i64::MAX), None);
+    }
+
+    #[test]
+    fn the_day_is_the_date_part_of_the_local_stamp() {
+        let day = day_stamp(1_796_000_000);
+        assert_eq!(day.len(), 10, "{day}");
+        assert_eq!(&day[..10], &local_stamp(1_796_000_000).unwrap()[..10]);
+        // Outside the C library's range the number still names the day.
+        assert_eq!(day_stamp(i64::MAX), format!("unix-{}", i64::MAX));
     }
 }

@@ -38,6 +38,7 @@ packaging/
 │   ├── postinst              # sysusers, Verzeichnisse, Dienststart
 │   ├── prerm                 # Dienste stoppen
 │   └── postrm                # Units deaktivieren, State nur bei purge löschen
+│                             # (Zertifikate bleiben, wenn ein Vhost sie nennt)
 ├── sysusers/kodimans-panel.conf  # User panelweb, Gruppe kodimans
 └── systemd/
     ├── paneld.service        # root, gehärtet, RuntimeDirectory=paneld
@@ -155,6 +156,15 @@ der Wechsel der `MainPID` — ein ausgetauschtes Binary bei laufendem Altprozess
 fällt damit auf. Danach purged es das Paket, prüft das Überleben von `/var/www`
 und `/etc/nginx`, installiert neu und nimmt die Site per `panelctl site apply`
 wieder auf — mit identischer Historie.
+
+Vor dem Purge baut es außerdem ein Panel-Zertifikat auf: ein selbstsigniertes
+Paar unter `/etc/paneld/ssl/<slug>` und ein Loopback-`server`-Block mit
+`ssl_certificate` im Vhost. Nach dem Purge muss `nginx -t` laufen, die TLS-Site
+antworten und das apt-Protokoll den Grund nennen, warum `/etc/paneld/ssl`
+liegen geblieben ist (siehe `postrm`) — ohne die Dateien scheiterte nginx an
+„cannot load certificate“. Fehlt `openssl`, überspringt der Test diesen Teil mit
+einem Hinweis; danach stellt er den Vhost wieder her und räumt das Zertifikat
+weg.
 
 Die `paneld`-Version in `/healthz` ist die **einkompilierte**
 `CARGO_PKG_VERSION` aus `Cargo.toml`; `PKG_VERSION=` im Build ändert nur die

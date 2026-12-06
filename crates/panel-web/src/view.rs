@@ -8,16 +8,16 @@ use panel_ipc::{
     CertificateListReport, CertificateReport, CronListReport, CronRunReport, CtReport, CtState,
     DatabaseQueryReport, DatabaseStatusReport, DiagnoseReport, DiskReport, DockerContainerReport,
     DockerDiskReport, DockerJobReport, DockerReport, DockerStackReport, DockerTemplateReport,
-    DomainCheckReport, FileEntryReport, FileListingReport, FilePreviewReport, FirewallReport,
-    HostLogReport, HostLogSource, IntegrityReport, JailReport, JailStatusReport, LogKind,
-    MetricsReport, NetProbeReport, NetReport, NotifyReport, PhpExtensionsReport, PhpReport,
-    PhpSettingsReport, PostgresActivityReport, PostgresReport, PostgresTablesReport, ProcessEntry,
-    ProcessReport, ProjectReport, ProtectReport, RemoteBackupFileReport, RemoteBackupReport,
-    ScannedSite, SecurityCheck, SecurityLevel, SecurityReport, ServiceAction, ServiceListReport,
-    ServiceUnitReport, SftpAccountReport, SftpReport, SiteLogsReport, SiteStatsHistoryReport,
-    SiteStatsReport, SshReport, SystemCronReport, SystemStatsReport, UpdatePackageReport,
-    UpdateReport, UptimeReport, UptimeState, WordPressReport, MAX_UPLOAD_BYTES,
-    SITE_HISTORY_WINDOWS, SITE_STATS_WINDOWS,
+    DomainCheckReport, FileEntryReport, FileListingReport, FilePreviewReport, FileTrashReport,
+    FirewallReport, HostLogReport, HostLogSource, IntegrityReport, JailReport, JailStatusReport,
+    LogKind, MetricsReport, NetProbeReport, NetReport, NotifyReport, PhpExtensionsReport,
+    PhpReport, PhpSettingsReport, PostgresActivityReport, PostgresReport, PostgresTablesReport,
+    ProcessEntry, ProcessReport, ProjectReport, ProtectReport, RemoteBackupFileReport,
+    RemoteBackupReport, ScannedSite, SecurityCheck, SecurityLevel, SecurityReport, ServiceAction,
+    ServiceListReport, ServiceUnitReport, SftpAccountReport, SftpReport, SiteLogsReport,
+    SiteStatsHistoryReport, SiteStatsReport, SshReport, SystemCronReport, SystemStatsReport,
+    UpdatePackageReport, UpdateReport, UptimeReport, UptimeState, WordPressReport,
+    MAX_UPLOAD_BYTES, SITE_HISTORY_WINDOWS, SITE_STATS_WINDOWS,
 };
 use panel_system::local_stamp;
 
@@ -4266,9 +4266,22 @@ fn process_row(process: &ProcessEntry, csrf: &str, can_write: bool) -> String {
     };
 
     let cpu = format!("{:.1} s", process.cpu_ms as f64 / 1000.0);
+    // `u64::MAX` is the kernel's `unlimited`; a dash is "not readable", which is
+    // what a row shows when the process exited between listing and limits read.
+    let limit = |value: Option<u64>| match value {
+        Some(panel_system::processes::UNLIMITED) => "unbegrenzt".to_string(),
+        Some(value) => value.to_string(),
+        None => "—".to_string(),
+    };
+    let limits = format!("{} / {}", limit(process.nofile), limit(process.nproc));
+    let oom = process
+        .oom_score
+        .map(|score| score.to_string())
+        .unwrap_or_else(|| "—".to_string());
     format!(
         "<tr><td>{pid}</td><td>{owner}</td><td>{state}</td><td>{cpu}</td><td>{rss}</td>\
-         <td><code>{command}</code></td><td class=\"actions\">{action}</td></tr>",
+         <td>{limits}</td><td>{oom}</td><td><code>{command}</code></td>\
+         <td class=\"actions\">{action}</td></tr>",
         pid = process.pid,
         owner = esc(&process.owner),
         state = esc(&process.state),
@@ -4339,13 +4352,19 @@ pub fn system_page(
         (
             format!(
                 "<table>\n<thead><tr><th>PID</th><th>Benutzer</th><th>Status</th>\
-                 <th>CPU-Zeit</th><th>Speicher</th><th>Befehl</th><th></th></tr></thead>\n\
+                 <th>CPU-Zeit</th><th>Speicher</th><th>Limits</th><th>OOM</th>\
+                 <th>Befehl</th><th></th></tr></thead>\n\
                  <tbody>{rows}</tbody>\n</table>"
             ),
             format!(
                 "<p class=\"hint\">{} von {} Prozessen, sortiert nach verbrauchter CPU-Zeit.\
                  Die Spalte zeigt die Summe seit dem Start des Prozesses, nicht die Last der \
-                 letzten Sekunde — dafür müsste die Seite zweimal messen.</p>",
+                 letzten Sekunde — dafür müsste die Seite zweimal messen.</p>\
+                 <p class=\"hint\"><code>Limits</code> ist das harte Limit für offene Dateien \
+                 und Prozesse (<code>Max open files</code> / <code>Max processes</code>), \
+                 <code>OOM</code> der <code>oom_score</code>: je höher, desto eher beendet der \
+                 Kernel den Prozess bei Speichermangel. <code>—</code> heißt nicht lesbar \
+                 (der Prozess ist inzwischen weg), <code>unbegrenzt</code> heißt kein Limit.</p>",
                 processes.processes.len(),
                 processes.total
             ),
@@ -9107,7 +9126,8 @@ pub fn site_files(
  <a class="plain" href="/sites/{slug}/php">PHP</a> ·
  <a class="plain" href="/sites/{slug}/protect">Schutz</a> ·
  <a class="plain" href="/sites/{slug}/integrity">Integrität</a> ·
- <a class="plain" href="/sites/{slug}/deploy">deployen</a></p>
+ <a class="plain" href="/sites/{slug}/deploy">deployen</a> ·
+ <a class="plain" href="/sites/{slug}/files/trash">Papierkorb</a></p>
 <p class="muted">{crumbs}</p>
 <p class="muted">Verzeichnis auf dem Server: <code>{absolute}</code></p>
 {up}
@@ -9153,8 +9173,9 @@ pub fn site_files(
 {content}
 <p class="hint">Diese Seite schreibt in das <em>aktive</em> Release
 (<code>releases/…</code>). Ein neuer Deploy ersetzt es — Änderungen, die bleiben sollen,
-gehören in die Quelle. Löschen entfernt eine Datei oder ein <em>leeres</em> Verzeichnis,
-nie rekursiv. Symlinks werden angezeigt, aber nie verfolgt.</p>
+gehören in die Quelle. Löschen legt eine Datei oder ein <em>leeres</em> Verzeichnis in den
+Papierkorb (14 Tage, siehe oben) und löscht nie rekursiv. Symlinks werden angezeigt, aber
+nie verfolgt.</p>
 <p><a class="plain" href="/sites">Zurück zur Liste</a></p>
 "#,
         name = esc(&site.name),
@@ -9166,6 +9187,73 @@ nie rekursiv. Symlinks werden angezeigt, aber nie verfolgt.</p>
         content = content,
         feedback = feedback,
         hint = upload_hint(),
+    );
+
+    shell(page, &body)
+}
+
+/// The trash of one site: what was deleted, when, and the way back.
+pub fn site_files_trash(
+    page: &Page<'_>,
+    site: &Site,
+    report: &FileTrashReport,
+    flash: Option<&Flash<'_>>,
+) -> String {
+    let slug = esc(&site.slug);
+    let csrf = esc(page.csrf.unwrap_or_default());
+    let feedback = flash_block(flash);
+
+    let content = if report.entries.is_empty() {
+        "<p class=\"hint\">Der Papierkorb ist leer.</p>".to_string()
+    } else {
+        let mut rows = String::new();
+        for entry in &report.entries {
+            let kind = match entry.kind.as_str() {
+                "dir" => "Verzeichnis",
+                "link" => "Link",
+                "file" => "Datei",
+                _ => "Spezialdatei",
+            };
+            let size = if entry.kind == "dir" {
+                "—".to_string()
+            } else {
+                human_bytes(entry.size)
+            };
+            rows.push_str(&format!(
+                r#"<tr><td><code>{path}</code></td><td>{kind}</td><td>{size}</td><td>{day}</td>
+<td class="actions"><form class="inline" method="post"
+ action="/sites/{slug}/files/trash/restore">
+<input type="hidden" name="csrf" value="{csrf}">
+<input type="hidden" name="id" value="{id}">
+<button type="submit">Wiederherstellen</button></form></td></tr>"#,
+                path = esc(&entry.path),
+                id = esc(&entry.id),
+                day = esc(&entry.day),
+            ));
+        }
+        format!(
+            "<table>\n<thead><tr><th>Pfad</th><th>Typ</th><th>Größe</th><th>Gelöscht</th>\
+             <th></th></tr></thead>\n<tbody>{rows}</tbody>\n</table>"
+        )
+    };
+
+    let body = format!(
+        r#"{feedback}<h2>Papierkorb — {name}</h2>
+<p class="muted"><code>{slug}</code> ·
+ <a class="plain" href="/sites/{slug}/files">Dateibrowser</a> ·
+ <a class="plain" href="/sites/{slug}">bearbeiten</a></p>
+<p class="hint">Gelöschte Dateien und leere Verzeichnisse bleiben {days} Tage hier. Ein
+Eintrag kehrt an seinen alten Pfad zurück; ist der inzwischen wieder belegt, lehnt der
+Daemon ab, statt die neue Datei zu überschreiben. Der Papierkorb liegt unter
+<code>.trash/</code> neben <code>releases/</code>, wird nie ausgeliefert und beim nächsten
+Löschen von der Aufbewahrung mit aufgeräumt.</p>
+{content}
+<p><a class="plain" href="/sites/{slug}/files">Zurück zum Dateibrowser</a> ·
+ <a class="plain" href="/sites">Zurück zur Liste</a></p>
+"#,
+        name = esc(&site.name),
+        days = report.keep_days,
+        content = content,
     );
 
     shell(page, &body)
@@ -15026,6 +15114,47 @@ mod tests {
     }
 
     #[test]
+    fn the_trash_page_lists_paths_days_and_a_restore_button() {
+        let report = FileTrashReport {
+            slug: "demo".into(),
+            keep_days: 14,
+            entries: vec![
+                panel_ipc::FileTrashEntryReport {
+                    id: "2026-12-06/1796500000".into(),
+                    day: "2026-12-06".into(),
+                    path: "alt/index.html".into(),
+                    kind: "file".into(),
+                    size: 2048,
+                },
+                panel_ipc::FileTrashEntryReport {
+                    id: "2026-12-05/1796400000".into(),
+                    day: "2026-12-05".into(),
+                    path: "leer <b>".into(),
+                    kind: "dir".into(),
+                    size: 0,
+                },
+            ],
+        };
+        let html = site_files_trash(&page(), &site(), &report, None);
+        assert!(html.contains("alt/index.html"), "{html}");
+        assert!(html.contains("2026-12-06"), "{html}");
+        assert!(html.contains("14 Tage"), "{html}");
+        assert!(html.contains("/sites/demo/files/trash/restore"), "{html}");
+        assert!(html.contains("value=\"2026-12-06/1796500000\""), "{html}");
+        // A name from the filesystem is escaped, never markup.
+        assert!(html.contains("leer &lt;b&gt;"), "{html}");
+        assert!(html.contains("Verzeichnis"), "{html}");
+
+        let empty = FileTrashReport {
+            slug: "demo".into(),
+            keep_days: 14,
+            entries: Vec::new(),
+        };
+        let html = site_files_trash(&page(), &site(), &empty, None);
+        assert!(html.contains("Der Papierkorb ist leer."), "{html}");
+    }
+
+    #[test]
     fn the_upload_page_asks_for_a_site_and_then_offers_the_picker() {
         // Step one: no site chosen, so there is nothing to post to yet.
         let start = upload_page(&page(), &[site(), tot_site()], None, None);
@@ -16384,6 +16513,9 @@ mod tests {
             rss_bytes: 2 * 1024 * 1024,
             command: command.into(),
             protected,
+            nofile: Some(4096),
+            nproc: Some(31_234),
+            oom_score: Some(17),
         }
     }
 

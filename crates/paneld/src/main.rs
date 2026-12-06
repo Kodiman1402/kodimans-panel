@@ -796,7 +796,9 @@ fn handle(state: &DaemonState, request: Request) -> Response {
         Request::SiteFileRename { slug, from, to } => {
             files::rename(&state.layout, &slug, &from, &to)
         }
-        Request::SiteFileDelete { slug, path } => files::delete(&state.layout, &slug, &path),
+        Request::SiteFileTrash { slug, path } => files::trash(&state.layout, &slug, &path),
+        Request::SiteFileTrashList { slug } => files::trash_list(&state.layout, &slug),
+        Request::SiteFileRestore { slug, id } => files::restore(&state.layout, &slug, &id),
         Request::SiteFileMode { slug, path, mode } => {
             files::chmod(&state.layout, &slug, &path, mode)
         }

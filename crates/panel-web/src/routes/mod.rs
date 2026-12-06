@@ -398,6 +398,11 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/sites/{slug}/files/download",
             get(files::download_file),
         )
+        .route(
+            // What was deleted, newest first — restorable for 14 days.
+            "/sites/{slug}/files/trash",
+            get(files::trash_page),
+        )
         // Writing: admin and operator only, every action audited. The daemon
         // checks the same jail as the read paths, so a crafted form cannot
         // reach outside the active release.
@@ -405,6 +410,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/sites/{slug}/files/save", post(files::save_file))
         .route("/sites/{slug}/files/rename", post(files::rename_entry))
         .route("/sites/{slug}/files/delete", post(files::delete_entry))
+        .route(
+            // Puts one trashed entry back; the path comes from the trash's own
+            // record, so the form carries only an id.
+            "/sites/{slug}/files/trash/restore",
+            post(files::restore_entry),
+        )
         .route("/sites/{slug}/files/mode", post(files::chmod_entry))
         .route(
             // One request body that is a deploy-sized transfer: the default of

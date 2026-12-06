@@ -2178,10 +2178,27 @@ Rotation überlebt — und der einzige Zähler, den das Panel selbst führt.
    JavaScript, ohne Sitzungszustand, und ohne zweite Implementierung der
    Grenzen. Alle drei hängen an derselben Rollenprüfung wie die Seiten selbst;
    vorher existierte die Route, aber kein Link dorthin.
-6. Vier Schreiboperationen gibt es trotzdem, jede über denselben Jail und jede
+6. Fünf Schreiboperationen gibt es trotzdem, jede über denselben Jail und jede
    im Audit: leere Datei (`SiteFileWrite`), ein Verzeichnis (`SiteFileMkdir`),
    Textdatei bis 256 KiB (`SiteFileWrite` mit `text`), umbenennen
-   (`SiteFileRename`) und löschen (`SiteFileDelete`, nie rekursiv).
+   (`SiteFileRename`) und löschen (`SiteFileTrash`, nie rekursiv).
+   **Gelöscht wird in den Papierkorb, nicht endgültig:** `files::trash`
+   verschiebt den Eintrag nach `<site_root>/.trash/<tag>/<seq>/<pfad>` — neben
+   `releases/`, also außerhalb des Docroots, wo nginx nichts ausliefert und ein
+   Deploy nichts anfasst — und schreibt den Ursprungspfad nach
+   `<tag>/<seq>.path`. Der Marker ist nötig, weil im Papierkorb nur der Name
+   steht, nicht der Pfad (`a/b/c.html` und `x/c.html` sähen sonst gleich aus);
+   die `<seq>`-Ebene hält zwei Löschvorgänge derselben Sekunde auseinander.
+   `files::restore` schiebt zurück und lehnt einen wieder belegten Pfad ab,
+   statt eine neuere Datei zu überschreiben; `files::prune_trash` entfernt
+   Einträge, deren `<seq>` älter als `TRASH_KEEP_DAYS` (14) Tage ist, und läuft
+   beim nächsten Löschen mit — kein zusätzlicher Timer. Die Regel „nur leere
+   Verzeichnisse“ bleibt und wird **vor und nach** dem Verschieben geprüft: ein
+   `rename` würde sonst einen Baum mitnehmen, in den ein Deploy gerade schreibt;
+   schlägt die zweite Prüfung an, wandert der Eintrag zurück und der Aufruf
+   scheitert. Ein Eintrag ohne `.path` ist für `trash_entries` unsichtbar und
+   wird vom Pruner entfernt, damit ein Absturz zwischen Verschieben und
+   Marker-Schreiben nichts an den falschen Pfad zurückbringt.
 7. `SiteFileMode` setzt die Rechte einer Datei oder eines Verzeichnisses,
    `0o000`–`0o777`. Alles darüber (`setuid`/`setgid`/`sticky`) lehnt der Daemon
    ab, ein Symlink wird abgelehnt statt verfolgt (sein Ziel gehört jemand

@@ -60,7 +60,23 @@ pub struct Process {
     pub command: String,
     /// The panel refuses to signal this one (see `PROTECTED`).
     pub protected: bool,
+    /// Hard `Max open files` limit; [`UNLIMITED`] when the kernel says
+    /// `unlimited`, `None` when `/proc/<pid>/limits` was not readable.
+    pub nofile: Option<u64>,
+    /// Hard `Max processes` limit, same encoding as [`Process::nofile`].
+    pub nproc: Option<u64>,
+    /// `/proc/<pid>/oom_score` (`0`–`1000`, higher dies first). The kernel
+    /// reports it for a process that is already gone as an error, so `None`
+    /// means "not readable", not zero.
+    pub oom_score: Option<u32>,
 }
+
+/// Encoded `unlimited` in [`Process::nofile`] and [`Process::nproc`].
+///
+/// The kernel writes the string, not a number; a sentinel keeps the field a
+/// plain `Option<u64>` on the wire instead of a second string field that every
+/// renderer has to remember.
+pub const UNLIMITED: u64 = u64::MAX;
 
 /// Result of a process listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +144,49 @@ fn parse_uid(status: &str) -> Option<u32> {
         .find_map(|line| line.strip_prefix("Uid:"))
         .and_then(|rest| rest.split_whitespace().next())
         .and_then(|uid| uid.parse().ok())
+}
+
+/// The hard value of one `Max …` line of `/proc/<pid>/limits`.
+///
+/// The file has four columns: name, soft, hard, unit. The hard limit is the one
+/// that ends a process, so that is what the page shows; `unlimited` becomes
+/// [`UNLIMITED`], a missing line `None`.
+fn parse_limit(text: &str, name: &str) -> Option<u64> {
+    let line = text.lines().find(|line| line.starts_with(name))?;
+    let mut fields = line[name.len()..].split_whitespace();
+    fields.next()?; // soft
+    let hard = fields.next()?;
+    if hard == "unlimited" {
+        Some(UNLIMITED)
+    } else {
+        hard.parse().ok()
+    }
+}
+
+/// The kernel's OOM score of one process.
+///
+/// The range is `0..=1000` (higher dies first); anything outside it is not the
+/// file this claims to be, and a wrong number would only mislead.
+fn parse_oom_score(text: &str) -> Option<u32> {
+    text.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|score| *score <= 1000)
+}
+
+/// Limits and OOM score of one process, read *after* the list was cut down.
+///
+/// Reading these files for every process would triple the `/proc` reads for
+/// rows nobody sees, so [`list`] fills them after the sort and the cut, for at
+/// most [`MAX_PROCESSES`] rows. A process that exits in between keeps `None`.
+fn limits_of(pid: u32) -> (Option<u64>, Option<u64>, Option<u32>) {
+    let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap_or_default();
+    let oom = std::fs::read_to_string(format!("/proc/{pid}/oom_score")).unwrap_or_default();
+    (
+        parse_limit(&limits, "Max open files"),
+        parse_limit(&limits, "Max processes"),
+        parse_oom_score(&oom),
+    )
 }
 
 /// `name` of `uid` in a `/etc/passwd` body.
@@ -243,6 +302,9 @@ pub fn list(limit: usize) -> Report {
             rss_bytes: stat.rss_pages.saturating_mul(pages),
             command: command_line(&cmdline, &stat.comm),
             protected: is_protected(&stat.comm),
+            nofile: None,
+            nproc: None,
+            oom_score: None,
         });
     }
 
@@ -253,6 +315,14 @@ pub fn list(limit: usize) -> Report {
             .then_with(|| a.pid.cmp(&b.pid))
     });
     processes.truncate(limit);
+
+    // Only now, for the rows that are actually rendered.
+    for process in &mut processes {
+        let (nofile, nproc, oom_score) = limits_of(process.pid);
+        process.nofile = nofile;
+        process.nproc = nproc;
+        process.oom_score = oom_score;
+    }
 
     Report {
         available: true,
@@ -708,5 +778,61 @@ none /proc/sys/fs/binfmt_misc binfmt_misc rw 0 0
         // 4 million and above is above every kernel's default pid_max.
         let error = kill(4_000_000, false).unwrap_err();
         assert!(error.to_string().contains("existiert nicht"), "{error}");
+    }
+
+    #[test]
+    fn the_hard_limit_is_the_one_the_page_shows() {
+        let limits = "\
+Limit                     Soft Limit           Hard Limit           Units
+Max cpu time              unlimited            unlimited            seconds
+Max open files            1024                 4096                 files
+Max processes             31234                31234                processes
+";
+        assert_eq!(parse_limit(limits, "Max open files"), Some(4096));
+        assert_eq!(parse_limit(limits, "Max processes"), Some(31234));
+        assert_eq!(parse_limit(limits, "Max locked memory"), None);
+    }
+
+    #[test]
+    fn an_unlimited_limit_is_marked_instead_of_being_dropped() {
+        let limits = "Max open files            unlimited            unlimited            files\n";
+        assert_eq!(parse_limit(limits, "Max open files"), Some(UNLIMITED));
+    }
+
+    #[test]
+    fn a_broken_limit_line_is_unknown_not_zero() {
+        assert_eq!(parse_limit("Max open files 1024\n", "Max open files"), None);
+        assert_eq!(
+            parse_limit("Max open files x y files\n", "Max open files"),
+            None
+        );
+    }
+
+    #[test]
+    fn the_oom_score_is_read_and_bounded() {
+        assert_eq!(parse_oom_score("123\n"), Some(123));
+        assert_eq!(parse_oom_score("0"), Some(0));
+        // Outside the kernel's range: not this file, so no number.
+        assert_eq!(parse_oom_score("1001"), None);
+        assert_eq!(parse_oom_score("-5"), None);
+        assert_eq!(parse_oom_score(""), None);
+    }
+
+    #[test]
+    fn the_limits_are_filled_for_the_listed_rows_only() {
+        let report = list(3);
+        assert!(report.processes.len() <= 3);
+        if report.available {
+            for process in &report.processes {
+                // A row is readable unless the process exited between the
+                // listing and the limits read; both are valid states.
+                if let Some(limit) = process.nofile {
+                    assert!(limit > 0, "{process:?}");
+                }
+                if let Some(score) = process.oom_score {
+                    assert!(score <= 1000, "{process:?}");
+                }
+            }
+        }
     }
 }

@@ -1,15 +1,19 @@
 # Offene Punkte
 
-Stand **6.12.2026**: **0.3.9 ist veröffentlicht** und auf dem Testhost installiert
-— die Restore-Probe hält echte `tar`-Backups nicht mehr für einen Angriff,
-jeder Start der Probe steht im Journal,
+Stand **6.12.2026**: **0.4.0 ist gebaut, aber noch nicht veröffentlicht** —
+Welle 26 bringt den Papierkorb für Dateien, den `rlimit`/OOM-Blick auf der
+Prozessliste und den Purge-Fix, der eine laufende Website mit Panel-Zertifikat
+nicht mehr bricht (Abschnitt 1, Punkte 22–24; [`WORKLOG.md`](WORKLOG.md)).
+Veröffentlicht und auf dem Testhost installiert ist **0.3.9**: die Restore-Probe
+hält echte `tar`-Backups nicht mehr für einen Angriff, jeder Start steht im
+Journal, und
 [`../packaging/proxmox/acceptance-wave18.sh`](../packaging/proxmox/acceptance-wave18.sh)
-fährt die Abnahme der Welle 18, und deren Handarbeitsschritte (busy, Alter,
-Knopf, `/audit`) sind am 6.12.2026 auf der VM gefahren
-([`ROADMAP.md`](ROADMAP.md) Welle 18, [`WORKLOG.md`](WORKLOG.md)). Geholt wurde
-es wie 0.3.8 aus dem eigenen, signierten
-APT-Repository (`apt-get install --reinstall`, SHA-256 `71581a12…` — derselbe
-wie im Release-Asset); die Einzelheiten stehen in Abschnitt 6. Der Import eines
+fährt die Abnahme der Welle 18, deren Handarbeitsschritte (busy, Alter, Knopf,
+`/audit`) am 6.12.2026 auf der VM gefahren sind
+([`ROADMAP.md`](ROADMAP.md) Welle 18). Geholt wurde es wie 0.3.8 aus dem
+eigenen, signierten APT-Repository (`apt-get install --reinstall`, SHA-256
+`71581a12…` — derselbe wie im Release-Asset); die Einzelheiten stehen in
+Abschnitt 6. Der Import eines
 eigenen Zertifikats, die dns-01-Challenge für Wildcards und die
 Installation einer PHP-Erweiterung sind dort am 5.12.2026 abgenommen —
 [`ABNAHME-ZERTIFIKAT-IMPORT.md`](ABNAHME-ZERTIFIKAT-IMPORT.md) §7,
@@ -36,10 +40,10 @@ ausdrückliche Freigabe anfassen.
 
 ## 1. Was über aaPanel hinausgeht — gebaut und belegt
 
-Die acht Punkte aus dem Abgleich, dazu die Punkte aus den Wellen 14–24
+Die acht Punkte aus dem Abgleich, dazu die Punkte aus den Wellen 14–26
 (5.12.2026).
 „Beleg“ ist die Stelle im Code, „Prüfung“ das, womit man es in einer Minute
-nachzählt; die Zeilenangaben beziehen sich auf den Stand nach Welle 25.
+nachzählt; die Zeilenangaben beziehen sich auf den Stand nach Welle 26.
 
 | # | Merkmal | Beleg | Prüfung |
 |---|---------|-------|---------|
@@ -73,6 +77,9 @@ sich zurücknehmen (7) und die Oberfläche hat keine Skript-Angriffsfläche (8).
 | 21 | **PostgreSQL-Anlegen ist wiederholbar** (Welle 25, 5.12.2026) | `pgsql::create_script` legt Rolle und Datenbank nur an, wenn `pg_roles`/`pg_database` den Namen nicht kennen — als `SELECT format(…) WHERE NOT EXISTS (…) \gexec`, weil `CREATE DATABASE` nicht in einem `DO`-Block (Transaktion) laufen darf — und setzt `LOGIN` samt Passwort per `ALTER ROLE` in jedem Fall; `%I`/`%L` zitieren Name und Passwort, das Geheimnis steht weiter nur im Skript auf stdin. Ein zweiter Klick ist damit eine Reparatur (halb angelegtes Paar, `NOLOGIN`) statt eines 422 aus `ON_ERROR_STOP=1`, dieselbe Zusage wie MariaDBs `IF NOT EXISTS` + `ALTER USER`; `pg_databases` schrieb die Zeile ohnehin schon per `ON CONFLICT … DO UPDATE`, nur das Skript war nicht so weit | `cargo test -p panel-system --lib pgsql` → 32 Tests, `-p paneld postgres` → 24, `-p panel-web postgres` → 10; `grep -c 'gexec' crates/panel-system/src/pgsql.rs` → 6 (2 im Skript, 2 im Doc-Kommentar, 2 in den Tests); auf der Test-VM mit
 `acceptance-postgres-idempotent.sh` abgenommen (23 Prüfungen, 0 Fehlschläge
 in drei Läufen, zweiter Klick 303 statt 422) |
+| 22 | **Papierkorb für Dateien** (Welle 26, 6.12.2026) | `panel_system::files::trash` verschiebt eine Datei, einen Link oder ein *leeres* Verzeichnis nach `<site_root>/.trash/<tag>/<seq>/<pfad>` — neben `releases/`, also außerhalb des Docroots — und schreibt den Ursprungspfad in `<tag>/<seq>.path`; `restore` schiebt zurück und lehnt einen wieder belegten Pfad ab, statt ihn zu überschreiben; `prune_trash` räumt nach `TRASH_KEEP_DAYS = 14` Tagen auf und läuft beim nächsten Löschen mit. `Request::{SiteFileTrash,SiteFileTrashList,SiteFileRestore}`, Seite `/sites/{slug}/files/trash` mit Knopf je Zeile, Audit `file_trash`/`file_restore`. Rekursiv gelöscht wird weiterhin nichts | `cargo test -p panel-system --lib -- files::` (5 neue: `deleting_moves…`, `a_restore_puts…`, `a_restore_of_a_missing…`, `the_pruner…`, `a_second_deletion…`), `-p panel-web --bin panel-web -- trash` → 4; `grep -n 'TRASH_KEEP_DAYS' crates/panel-system/src/files.rs` |
+| 23 | **`rlimit`/OOM-Blick auf Prozesse** (Welle 26, 6.12.2026) | `panel_system::processes::Process` trägt `nofile` und `nproc` (hartes Limit aus `/proc/<pid>/limits`, `u64::MAX` = `unlimited`) sowie `oom_score` (`/proc/<pid>/oom_score`, `0–1000`). Gelesen wird **nach** dem Sortieren und Kürzen, also höchstens für die gezeigten Zeilen statt für jeden Prozess des Hosts; die Spalten `Limits` (`Dateien / Prozesse`) und `OOM` stehen auf `/system` | `cargo test -p panel-system --lib -- processes::` (5 neue: `the_hard_limit…`, `an_unlimited_limit…`, `a_broken_limit_line…`, `the_oom_score…`, `the_limits_are_filled…`); `grep -n 'fn limits_of' crates/panel-system/src/processes.rs` |
+| 24 | **Ein Purge bricht keine laufende Website** (0.4.0, 6.12.2026) | `packaging/debian/postrm` prüft vor dem Entfernen von `/etc/paneld`, ob ein Vhost unter `/etc/nginx` noch `/etc/paneld/ssl` nennt: dann bleibt **genau** dieses Verzeichnis stehen, der Rest geht, und stderr nennt Grund und Aufräumbefehl („`nginx -t` scheiterte sonst an `cannot load certificate`“). Ohne Zertifikat aus dem Panel bleibt es beim bisherigen `rm -rf /etc/paneld`. `packaging/lifecycle-test.sh` baut den Fall mit einem selbstsignierten Zertifikat auf und prüft `nginx -t`, die Antwort der TLS-Site und die Warnung im apt-Protokoll; ohne `openssl` überspringt er ihn mit einem Hinweis | `shellcheck -x packaging/debian/postrm packaging/lifecycle-test.sh`; `grep -n 'paneld/ssl' packaging/debian/postrm`; auf der VM `sudo ./packaging/lifecycle-test.sh --upgrade dist/kodimans-panel_*.deb` |
 
 
 ## 2. Nachweis offen — Code fertig, Abnahme fehlt
@@ -102,6 +109,8 @@ in drei Läufen, zweiter Klick 303 statt 422) |
 | **PostgreSQL-Restore** (Welle 23) | Code, 6+6+3 Tests und die Doku stehen (5.12.2026): `postgres::restore` sichert vor dem Import (`pg_dump`, `create_new` + `0600`), spielt über `psql` auf stdin ein und lässt sich von `check_script_file` vorher die clientseitigen `psql`-Befehle verbieten; der Dump kommt über die site-freie Upload-Strecke (`UploadBegin`/`UploadChunk`). Auf dem Entwicklungs-Mac lief `psql` **nicht** — die Argumentfolge und der stdin-Weg sind gegen Wegwerf-Skripte geprüft (`/usr/bin/env` statt `runuser`), nicht gegen einen echten Cluster | Ein Lauf auf der **Test-VM**: (1) auf `/databases/postgres/detail` einen `pg_dump`-Textstand hochladen → 303 auf `?ok=restored`, die Tabelle zeigt die eingespielten Zeilen, `ls -l /var/backups/kodimans-panel` zeigt `site_…-sicherung-<unix>.sql` mit `-rw------- root root`, `journalctl -u paneld` sagt `postgres database restored`, `/audit` zeigt `postgres_restore` samt Sicherungsnamen; (2) Gegenprobe Sicherung: `pg_dump_bin` in `/etc/kodimans/panel.toml` auf `/usr/bin/pg_dump-fehlt`, `systemctl restart paneld`, erneut hochladen → 422 „Sicherung vor dem Einspielen fehlgeschlagen, nichts geändert", `psql -d site_… -c 'select count(*) …'` unverändert, **keine** neue Sicherungsdatei; zurückstellen; (3) Gegenprobe kaputter Dump: eine Datei mit `SELECT * FROM gibtsnicht;` → 400, die Meldung auf der Seite nennt `…-sicherung-….sql`, die Tabellen stehen weiter da, `/audit` bleibt leer; (4) Gegenprobe `\copy`: Datei mit `\copy t to '/tmp/als-postgres'` → 400 mit „`\copy`" im Text, `/tmp/als-postgres` existiert nicht (`ls` → „No such file"), `journalctl` zeigt **keinen** `psql`-Aufruf; (5) Gegenprobe Richtungen: ein ZIP über `/databases/postgres/restore` → 404 „Der Upload gehört zu einer Site …", ein Dump über `/databases/<slug>/restore` → 404 „Der Upload wurde ohne Site geöffnet …"; (6) `require_2fa_for_admins = true` und ein Admin ohne Faktor → die Seite leitet auf `/account`, der Upload kommt nicht durch; (7) Gegenprobe ohne `psql`: `psql_bin = "/usr/bin/psql-fehlt"`, `systemctl restart paneld` → `/databases/postgres` zeigt „`psql` ist nicht installiert", der Upload antwortet 422 mit derselben Begründung; zurückstellen |
 | **Engine-Wahl je Site** (Welle 24) | Code, 9 Tests und die Doku stehen (5.12.2026): `DatabaseEngine` im Spec, Migration 0016, `/databases` entscheidet nach `sites.database_engine`, `pg_databases.site_id`. Auf dem Entwicklungs-Mac gibt es weder `mysql` noch `psql` (dieselbe Grenze wie bei Welle 23) — geprüft sind Formular, Protokollweg, Zeilen und Seiten gegen den Fake-Daemon | Ein Lauf auf der **Test-VM**: (1) `/sites/{slug}` öffnen, „Datenbank-Engine“ auf PostgreSQL, speichern → die Seite zeigt PostgreSQL vorbelegt, `sqlite3 /var/lib/panel/panel.db 'select database_engine from sites where slug=…'` → `postgres`, `/sites/{slug}/changes` nennt „Datenbank-Engine: MariaDB → PostgreSQL“; (2) auf `/databases` „Anlegen“ für diese Site → 303 auf `/databases/postgres?ok=created`, die Tabelle zeigt `site_<stamm>` in der Spalte „Site“ mit Link auf die Site, `runuser -u postgres -- psql -l` listet sie, `/audit` zeigt `postgres_site_create`, `mysql -e 'show databases'` zeigt **kein** `site_<stamm>` und `sqlite3 … 'select * from site_databases'` bleibt leer; (3) Gegenprobe MariaDB: dieselbe Site zurück auf MariaDB, „Anlegen“ → 303 auf `/databases?ok=created`, Zeile in `site_databases`, `pg_databases` unverändert (die PostgreSQL-Datenbank bleibt stehen und löschbar); (4) Gegenprobe Handarbeit: `insert into pg_databases (name, db_role, password, created_at) values ('site_demo','s_demo','x',1)` → Spalte „Site“ zeigt „—“; die Zeile ist weiter löschbar; (5) Gegenprobe gelöschte Site: eine Site mit `pg_databases`-Zeile über `/sites/{slug}/delete` löschen → `sqlite3 … 'select site_id from pg_databases'` → `NULL`, die Datenbank steht weiter auf dem Cluster und auf `/databases/postgres`; (6) `curl -H 'Authorization: Bearer …' /api/v1/sites` nennt `"database_engine"`; (7) Gegenprobe Formular: `database_engine=oracle` per `curl` → 422 mit „Unbekannte Datenbank-Engine“, die Zeile bleibt unverändert |
 | **PostgreSQL-Anlegen ist wiederholbar** (Welle 25) | **Abgenommen am 5.12.2026** auf der Test-VM mit [`acceptance-postgres-idempotent.sh`](../packaging/proxmox/acceptance-postgres-idempotent.sh): 23 Prüfungen, kein Fehlschlag, dreimal gelaufen (erst ohne, dann mit `--keep`, dann wieder ohne — der dritte Lauf räumt den Bestand des `--keep`-Laufs mit ab). Code, 3+1+3 Tests: `create_script` fragt `pg_roles`/`pg_database` vor dem Anlegen (`SELECT format(…) WHERE NOT EXISTS (…) \gexec`), `ALTER ROLE … WITH LOGIN PASSWORD` setzt Login und Passwort in jedem Fall; der Lauf belegt 303 statt 422 beim zweiten Klick, genau eine Datenbank, `rolcanlogin = t` nach der `NOLOGIN`-Reparatur und ein Passwort aus `panel.db`, das über TCP trägt. Der Lauf fand **zwei Fehler außerhalb des Codes dieser Welle**: (a) `paneld.service` fehlte `AmbientCapabilities=CAP_SETUID CAP_SETGID` — systemd nimmt einem Unit mit `User=`, `NoNewPrivileges=` und `PrivateDevices=` den `cap_setuid` aus dem *permitted* Set, obwohl er im Bounding Set bleibt, also antwortete jeder Klick auf `/databases/postgres` mit 422 „runuser: cannot set user id“; Fix in der Unit, Prüfungen in `smoke-test.sh` („postgres wiring“) und im Pre-flight des Skripts. (b) `smoke-test.sh` hängte `audit_keep_days` blind an die Conffile, in der `/settings` ihn am selben Morgen schon gesetzt hatte → `duplicate key`, `panel-web` startete nicht; der Test entfernt eine vorhandene Zeile jetzt vorher | Nichts offen — der Gegenlauf steht (5.12.2026): `push-and-test.sh --source` meldete den neuen Schritt „postgres wiring: CAP_SETUID is effective“, Smoke-Test, `verify-vm.sh` und Uptime-Drill waren grün, und das Abnahme-Skript lief danach dreimal ohne Handarbeit (je 23 Prüfungen, 0 Fehlschläge; danach `db=0`, `role=0`, `row=0`, `user=0`). Mit dem **installierten 0.3.8-Paket** aus dem Gastbau lief die Abnahme ein viertes Mal: wieder 23 Prüfungen ohne Fehlschlag, Aufräumen erneut `db=0`, `role=0`, `row=0`, `user=0`. Einzige Handarbeit: `--web-base https://127.0.0.1 --insecure`, weil die VM inzwischen ein eigenes Zertifikat ausliefert und `/login` deshalb auf `https://` umleitet |
+
+| **Papierkorb und Prozess-Limits** (Welle 26) | Code und Tests stehen (6.12.2026): `trash`/`restore`/`prune_trash` mit `TRASH_KEEP_DAYS = 14`, Seite `/sites/{slug}/files/trash`, `nofile`/`nproc`/`oom_score` auf `/system`. Der Entwicklungs-Mac hat kein `/proc` und keinen nginx; die Unit-Tests prüfen die Parser und den Trash-Baum, der Lifecycle-Test nur den Purge-Teil | Ein Lauf auf der **Test-VM**: (1) auf `/sites/<slug>/files` eine Datei löschen → 303, die Datei ist aus `current` weg, `ls -la /var/www/<slug>/.trash/<tag>/` zeigt `<seq>/` und `<seq>.path`, `/audit` nennt `file_trash`; (2) `/sites/<slug>/files/trash` zeigt Pfad, Typ, Größe und Tag, „Wiederherstellen“ → 303 auf `?ok=1`, `curl` liefert die Datei wieder, `/audit` nennt `file_restore`; (3) dieselbe Datei zweimal löschen → zwei Einträge mit verschiedenen `<seq>`, beide wiederherstellbar; (4) Gegenprobe belegt: löschen, neu anlegen, wiederherstellen → 422 mit „gibt es wieder“, die neue Datei bleibt; (5) Gegenprobe Verzeichnis: ein nicht-leeres Verzeichnis → 422 „nicht leer“, ein leeres landet im Papierkorb; (6) Aufbewahrung: `<seq>`/`<seq>.path` eines Eintrags auf einen 15 Tage alten Zeitstempel umbenennen, wieder eine Datei löschen → der alte Eintrag ist weg, der neue da; (7) `/system` zeigt `Limits` und `OOM` mit Zahlen, `unbegrenzt` bei einem Prozess ohne Limit, und `—` in einer Zeile, deren Prozess inzwischen weg ist; (8) `sudo ./packaging/lifecycle-test.sh --upgrade …` läuft mit dem Zertifikatsteil durch („panel TLS in use“, „answers over TLS“, „/etc/paneld/ssl survived the purge“) |
 
 Alle brauchen keinen neuen Entwurf, sondern einen VM-Lauf mit Protokoll
 in [`WORKLOG.md`](WORKLOG.md). Der **Import eines eigenen Zertifikats** ist am
@@ -143,15 +152,12 @@ damit ein Eintrag hier ohne Suche dort zu finden ist.
 | **WordPress-Installation, -Updates, Staging** | Ein `core update` schreibt ins Release **und** in die Datenbank; ein Release-Rollback macht die Schemaänderung nicht rückgängig | **groß** | Erst ein Konzept (Kopie, Sicherung, Rückweg), dann `wp-cli`-Aufrufe als eigene abgekoppelte Unit |
 | **Freie Compose-Datei und `exec` in Container** | `privileged`, `network_mode: host`, `cap_add`, `devices`, fremde Bind-Mounts wären root über ein Formular; `exec` ist ein Web-Terminal | **groß**, nur mit Prüfkatalog | Bleibt bewusst offen (Abschnitt 4) — die erzeugte YAML deckt den Regelfall |
 | **Java / .NET / Ruby als Projekt-Runtime** | `Runtime` kennt nur `Node`, `Python`, `Go` (`crates/panel-core/src/app.rs:44`) — Lücke aus dem Abgleich vom 3.12.2026 | **mittel** | Neuer `Runtime`-Zweig plus `ExecStart`-Vorlage in `panel_system::project`; der systemd-Weg ist derselbe |
-| **Papierkorb für Dateien** | Löschen ist heute endgültig und bewusst nicht rekursiv (Punkt 27) | **mittel** | `<site_root>/.trash/<datum>/` plus „Wiederherstellen“ und ein Pruner, der an der Aufbewahrung hängt |
 | **Panel-eigenes TLS** | Das Panel hört auf `127.0.0.1` hinter einem Proxy; ein Listener auf `0.0.0.0` wäre eine neue Angriffsfläche | **klein** technisch, eigene Abnahme | Bleibt offen, solange ein Proxy davorsteht |
-| **`rlimit`/OOM-Blick auf Prozesse** | Die Prozessliste (`/system`) zeigt CPU und RSS, kein Limit (README „Offen“) | **klein** | `/proc/<pid>/limits` und `oom_score` in `ProcessList` aufnehmen |
 | **Auswertung mit GoAccess** | Zusätzliches Paket; die eigene Auswertung deckt Top-Pfade, Fehler und Besucher ab (Punkt 37) | **klein** | Bleibt offen, solange `/sites/{slug}/stats` reicht |
 | **APT-Repository unter fester Adresse** | Erzeugung, Signatur und Selbsttest sind fertig; die feste Adresse ist eine DNS-/TLS-Aufgabe außerhalb des Repositories | **extern** | Zonen-Eintrag plus Zertifikat für die Repository-Domain |
 | **WAF / Anti-DDoS** | Ein eigenes Regelwerk als root ist ein eigenes Produkt; fail2ban, Rate-Limits, Hotlink-Schutz und CSP decken die häufigen Fälle | **groß** | Nicht in dieser Linie |
 | **System-Hardening mit `chattr`** (Punkt 44) | Es blockiert genau die Operationen, die das Panel selbst ausführt (Deploy, PHP-Pool, Vhost, `apt`); aaPanel verlangt selbst „vor Installation/Update ausschalten“ — ein Schalter, den man vor jedem Deploy umlegen muss, ist eine Falle | **groß**, eigener Entwurf mit Abnahme | Bleibt zurückgestellt; wer es braucht, sperrt einzelne Pfade auf der Shell |
 | **Scan-Erkennung** (Punkt 45) | Ein Auswertungsdienst mit eigener Datenhaltung und ohne fail2ban ein zweites Sperrsystem daneben | **groß** | `fail2ban` mit einem `nginx-*`-Filter; das Jail zeigt `/fail2ban` bereits |
-| **`apt purge` nimmt die TLS-Zertifikate mit** | Der Purge lässt `/var/www` und `/etc/nginx` bewusst stehen, entfernt aber `/etc/paneld` samt `ssl/` — ein Vhost mit ACME- oder importiertem Zertifikat scheitert danach an `nginx -t` („cannot load certificate … fullchain.pem“), die Website läuft also **nur ohne Panel-TLS** weiter. Im Lifecycle-Test fällt das nicht auf, weil dessen Test-Site `plain` ist; gefunden am 5.12.2026 beim Lauf gegen das 0.3.8-Paket (Abschnitt 6) | **klein** | Entweder `postrm` warnt beim Entfernen von `/etc/paneld/ssl`, wenn noch ein Vhost darauf zeigt, oder der Purge lässt das Verzeichnis liegen (dann bleiben Schlüssel als Altlast auf der Platte) — in beiden Fällen gehört der Satz „die Website läuft weiter“ in `RELEASE.md` und `ARCHITECTURE.md` auf „… solange sie kein Zertifikat aus dem Panel nutzt“ eingeschränkt |
 | **phpMyAdmin oder schreibende SQL-Konsole** | „Was schreibt, gehört in die Anwendung“ (Welle 7); Dump, Restore und Rechte je Benutzer sind gebaut | **bewusst nicht** | Wer schreiben muss, nutzt `mysql` auf der Shell |
 
 ### Vorgemerkt für danach (5.12.2026)
@@ -311,7 +317,19 @@ Entwurf eines anderen braucht.
 
 ## 6. Zustand der Installation (für den nächsten Lauf)
 
-* **Version 0.3.8 ist veröffentlicht und auf dem Testhost installiert** — erst
+* **0.4.0 ist gebaut, aber noch nicht installiert** (6.12.2026): Welle 26
+  (Papierkorb, Prozess-Limits, Purge-Fix) liegt im Arbeitsbaum, `cargo test
+  --workspace`, `clippy -D warnings`, `cargo fmt --check` und `shellcheck` sind
+  grün, die Version steht in `Cargo.toml`, `CHANGELOG.md` und `ROADMAP.md`.
+  Der nächste Lauf baut das `.deb`, fährt `smoke-test.sh` und
+  `lifecycle-test.sh --upgrade` (jetzt mit dem Zertifikatsteil) und trägt die
+  Zahlen hier nach.
+* **Auf dem Testhost läuft 0.3.9** aus dem eigenen Repository
+  (`apt-get install --reinstall`, SHA-256 `71581a12…`, `dpkg-query` und
+  `apt-cache policy` stimmen überein; `verify-vm.sh` **47 Checks, 0 Fehler**,
+  `verify-waves.sh` „all 9 measurement(s) passed“). Die Einzelheiten stehen im
+  Kopf dieser Datei und im Betriebstagebuch.
+* **Version 0.3.8 war der Lauf davor und ist hier als Historie notiert** — erst
   als lokaler Bau aus dem Arbeitsbaum (Smoke-Test, `verify-vm.sh`, Drill grün,
   Protokoll `/tmp/w25-run-038.log`), seit dem Release dann **aus dem eigenen
   Repository**: `apt-get install --reinstall kodimans-panel=0.3.8`,
@@ -341,8 +359,12 @@ Entwurf eines anderen braucht.
   (ACME) verlor mit dem Purge sein Zertifikat — `/etc/paneld/ssl` wird
   entfernt, `/var/www` und `/etc/nginx` bleiben —, `nginx -t` scheiterte an der
   fehlenden Datei, der Vhost ist entfernt (der Docroot bleibt liegen) und die
-  Zeile in `sites` steht auf `disabled`; der Fall steht als offener Punkt
-  in §3, `demo` (`plain`) läuft weiter. (c) Vor jedem Lauf muss die Datenbank
+  Zeile in `sites` steht auf `disabled`; `demo` (`plain`) lief weiter. **Der
+  Fall ist mit Welle 26 behoben:** `postrm` lässt `/etc/paneld/ssl` stehen,
+  solange ein Vhost es nennt, und der Lifecycle-Test prüft das jetzt mit einem
+  selbstsignierten Zertifikat (Abschnitt 1, Punkt 24). Wer nach dem Entfernen
+  des Zertifikats aus dem Vhost aufräumen will: `rm -rf /etc/paneld`.
+  (c) Vor jedem Lauf muss die Datenbank
   der neueren Fassung weichen (siehe Downgrade-Punkt oben): `panel-web` baut
   eine frische mit 13 Migrationen, sobald die alte Datei weg ist — nicht als
   root mit `sqlite3` anlegen, sonst ist die Datei für `panelweb` schreibgeschützt

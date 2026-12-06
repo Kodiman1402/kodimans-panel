@@ -370,6 +370,9 @@ Stand: 0.3.9 (6.12.2026).
   512-KiB-Blöcken. Zusätzlich auch **schreibend**: leere Datei anlegen, Ordner
   anlegen (eine Ebene), Textdateien bis 256 KiB im Browser bearbeiten,
   umbenennen und löschen (Datei, Link oder *leeres* Verzeichnis — nie rekursiv).
+  Gelöschtes ist nicht weg: es liegt 14 Tage unter `<site_root>/.trash/`
+  (außerhalb des Docroots) und lässt sich auf `/sites/{slug}/files/trash` mit
+  einem Klick zurückholen; ist der alte Pfad wieder belegt, lehnt der Daemon ab.
   Jede Aktion läuft durch denselben Jail wie das Lesen (`..` abgelehnt, kein
   Symlink verfolgt, Ziel darf keine Verknüpfung sein) und steht im Audit-Log.
   Dazu `chmod`: Oktal `0`–`777`, kein `setuid`/`setgid`/`sticky`, kein
@@ -395,7 +398,8 @@ Stand: 0.3.9 (6.12.2026).
   dem Catch-all). ACME-Challenge und `.git`/`.env`-Sperre bleiben bei einer
   Weiterleitung aktiv, damit die Erneuerung nicht bricht.
 * **System** (`/system`): Prozessliste aus `/proc` (PID, Benutzer, Status,
-  CPU-Zeit, RSS, Kommandozeile), Beenden mit `SIGTERM`/`SIGKILL` (Admin,
+  CPU-Zeit, RSS, hartes Datei- und Prozess-Limit, `oom_score`, Kommandozeile),
+  Beenden mit `SIGTERM`/`SIGKILL` (Admin,
   auditiert; `init`, `sshd`, Datenbanken und die Panel-Dienste lehnt der Daemon
   ab), eingehängte Dateisysteme mit Auslastung und eine Netz-Diagnose
   (Namensauflösung, TCP-Verbindung auf einen Port, 3 s Timeout).
