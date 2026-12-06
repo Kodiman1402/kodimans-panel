@@ -2587,7 +2587,12 @@ Restore daraus funktionieren?*
    Nichts wird geschrieben: eine Probe kann den Host nicht füllen, den sie
    schützen soll, und die Reihenfolge der Einträge im Archiv spielt keine Rolle.
    Ein Pfad mit `..`, absolut oder mit leerem Bestandteil bricht die Prüfung ab
-   (`clean_name`, derselbe Riegel wie beim Restore).
+   (`clean_name`, derselbe Riegel wie beim Restore). Ein **Verzeichnis**eintrag
+   ist dagegen normal: `tar` schreibt für jedes Verzeichnis einen, sein Name
+   endet auf `/` (die Archivwurzel ist `./`). Bis 0.3.9 verbot `clean_name`
+   jeden solchen Namen und hielt damit jedes von `panel-backup` erzeugte Archiv
+   für einen Pfadausbruch; der Eintragstyp entscheidet jetzt, ein abschließender
+   `/` ist nur für eine Datei ungültig.
 2. **Die Datenbank-Kopie wird geöffnet, nicht geglaubt.** Ein `.db`-Snapshot ist
    eine gewöhnliche SQLite-Datei: `SQLite format 3\0`, Seitengröße (512 … 65536,
    Zweierpotenz) und — wenn der Zähler in Byte 24…28 zu Byte 92…96 passt — die

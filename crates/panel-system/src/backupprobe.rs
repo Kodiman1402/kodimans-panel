@@ -324,12 +324,25 @@ fn open(path: &Path) -> Result<tar::Archive<GzDecoder<std::io::BufReader<std::fs
 /// not a safe relative path.
 ///
 /// The helper archives with `tar -C <dir> -czf … .`, so every name starts with
-/// `./`. Anything absolute, any `..` and any empty component is rejected — the
-/// same gate the restore uses, only here nothing is written at all.
-fn clean_name(name: &str) -> Option<Vec<&str>> {
-    let name = name.strip_prefix("./").unwrap_or(name);
-    if name.is_empty() {
+/// `./`, and `tar` writes every directory as its own entry with a trailing
+/// slash — `./`, `paneld/`, `nginx/sites-available/`. Those entries carry no
+/// path of their own, so for a directory the empty result is the archive root
+/// and a trailing slash is dropped; for a file both stay rejected, because a
+/// name that ends in `/` cannot be a file. Anything absolute, any `..` and any
+/// empty component is rejected either way — the same gate the restore uses,
+/// only here nothing is written at all.
+fn clean_name(name: &str, is_dir: bool) -> Option<Vec<&str>> {
+    if name.starts_with('/') {
         return None;
+    }
+    let name = name.strip_prefix("./").unwrap_or(name);
+    let name = if is_dir {
+        name.strip_suffix('/').unwrap_or(name)
+    } else {
+        name
+    };
+    if name.is_empty() || name == "." {
+        return if is_dir { Some(Vec::new()) } else { None };
     }
     let parts: Vec<&str> = name.split('/').collect();
     if parts
@@ -515,11 +528,12 @@ fn check_config(path: &Path, kind: BackupKind) -> (ProbeStatus, String) {
                 )
             }
         };
+        let entry_type = entry.header().entry_type();
         let name = entry
             .path()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default();
-        let Some(parts) = clean_name(&name) else {
+        let Some(parts) = clean_name(&name, entry_type == tar::EntryType::Directory) else {
             return (
                 ProbeStatus::Failed,
                 format!("unsicherer Pfad `{name}` im Archiv"),
@@ -530,7 +544,7 @@ fn check_config(path: &Path, kind: BackupKind) -> (ProbeStatus, String) {
             wanted = true;
         }
 
-        match entry.header().entry_type() {
+        match entry_type {
             tar::EntryType::Regular | tar::EntryType::Continuous => {}
             tar::EntryType::Directory | tar::EntryType::Symlink => continue,
             _ => {
@@ -719,11 +733,12 @@ fn index_www(path: &Path) -> std::result::Result<WwwIndex, String> {
             ));
         }
         let mut entry = entry.map_err(|err| format!("Eintrag {count} ist unlesbar: {err}"))?;
+        let entry_type = entry.header().entry_type();
         let name = entry
             .path()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default();
-        let Some(parts) = clean_name(&name) else {
+        let Some(parts) = clean_name(&name, entry_type == tar::EntryType::Directory) else {
             return Err(format!("unsicherer Pfad `{name}` im Archiv"));
         };
         if parts.len() < 2 {
@@ -841,7 +856,7 @@ fn hash_active(
             .path()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default();
-        let Some(parts) = clean_name(&name) else {
+        let Some(parts) = clean_name(&name, false) else {
             continue;
         };
         if parts.len() < 4 || parts[1] != "releases" {
@@ -921,11 +936,31 @@ mod tests {
 
     /// Write a `.tgz` with regular files and symlinks, the way the helper does.
     fn tgz(path: &Path, files: &[(&str, &[u8])], links: &[(&str, &str)]) {
+        tgz_with_dirs(path, &[], files, links);
+    }
+
+    /// The same, plus the directory entries `tar` writes on its own: `./`,
+    /// `paneld/`, `nginx/sites-available/`.
+    ///
+    /// A real backup archive always carries them — the fixtures without them
+    /// hid a bug that made every probe on a real host fail with „unsicherer
+    /// Pfad“, so every archive built here starts with its directories.
+    fn tgz_with_dirs(path: &Path, dirs: &[&str], files: &[(&str, &[u8])], links: &[(&str, &str)]) {
         let file = std::fs::File::create(path).unwrap();
         let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
             file,
             flate2::Compression::fast(),
         ));
+        for name in dirs {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, name, std::io::empty())
+                .unwrap();
+        }
         for (name, content) in files {
             let mut header = tar::Header::new_gnu();
             header.set_size(content.len() as u64);
@@ -1002,13 +1037,17 @@ mod tests {
     /// A complete directory: settings, nginx sites, database and one site.
     fn complete_backup(dir: &Path) {
         fake_database(&dir.join("panel-2026-12-05.db"), 1, 4096);
-        tgz(
+        // Both archives carry the directory entries `tar -C … .` writes, so a
+        // probe that refuses them fails here instead of only on a real host.
+        tgz_with_dirs(
             &dir.join("paneld-etc-2026-12-05.tgz"),
+            &["./", "paneld/", "paneld/ssl/"],
             &[("paneld/panel.toml", b"profile = \"production\"\n")],
             &[],
         );
-        tgz(
+        tgz_with_dirs(
             &dir.join("nginx-sites-2026-12-05.tgz"),
+            &["./", "nginx/", "nginx/sites-available/"],
             &[("nginx/sites-available/example.conf", b"server {}\n")],
             &[],
         );
@@ -1145,6 +1184,35 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_entry_that_escapes_the_directory_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paneld-etc-2026-12-05.tgz");
+        // `tar::Builder` refuses `..`, a crafted archive does not. A directory
+        // entry with `..` is refused by the name check, not by the entry type.
+        let file = std::fs::File::create(&path).unwrap();
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            file,
+            flate2::Compression::fast(),
+        ));
+        let mut header = tar::Header::new_gnu();
+        {
+            let old = header.as_old_mut();
+            let name = b"../etc/";
+            old.name[..name.len()].copy_from_slice(name);
+        }
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_size(0);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder.append(&header, std::io::empty()).unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let (status, detail) = check_config(&path, BackupKind::PaneldEtc);
+        assert_eq!(status, ProbeStatus::Failed);
+        assert!(detail.contains("unsicherer Pfad"), "got: {detail}");
+    }
+
+    #[test]
     fn an_archive_that_is_not_gzip_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("paneld-etc-2026-12-05.tgz");
@@ -1157,15 +1225,31 @@ mod tests {
     #[test]
     fn clean_name_rejects_everything_that_is_not_relative() {
         assert_eq!(
-            clean_name("./www/site/current"),
+            clean_name("./www/site/current", false),
             Some(vec!["www", "site", "current"])
         );
         assert_eq!(
-            clean_name("paneld/panel.toml"),
+            clean_name("paneld/panel.toml", false),
             Some(vec!["paneld", "panel.toml"])
         );
         for bad in ["", "/etc/passwd", "./../etc", "a//b", "a/./b", "./"] {
-            assert_eq!(clean_name(bad), None, "{bad}");
+            assert_eq!(clean_name(bad, false), None, "{bad}");
+        }
+        // A name that ends in `/` cannot be a file, but it is what `tar` writes
+        // for a directory — and the root entry is `./`.
+        for bad in ["paneld/", "nginx/sites-available/", ".", "b/../"] {
+            assert_eq!(clean_name(bad, false), None, "{bad}");
+        }
+        assert_eq!(clean_name("paneld/", true), Some(vec!["paneld"]));
+        assert_eq!(
+            clean_name("nginx/sites-available/", true),
+            Some(vec!["nginx", "sites-available"])
+        );
+        assert_eq!(clean_name("./", true), Some(Vec::new()));
+        assert_eq!(clean_name(".", true), Some(Vec::new()));
+        // Still no way out of the directory, not even for a directory entry.
+        for bad in ["/etc/", "/", "..", "../etc/", "a/../b/", "a//"] {
+            assert_eq!(clean_name(bad, true), None, "{bad}");
         }
     }
 
@@ -1180,8 +1264,13 @@ mod tests {
             "0000000001-000000000",
             &[("index.html", index), ("assets/app.css", css)],
         );
-        tgz(
+        tgz_with_dirs(
             &path,
+            &[
+                "./",
+                "./example/",
+                "./example/releases/0000000001-000000000/",
+            ],
             &[
                 ("./example/releases/0000000001-000000000/index.html", index),
                 (

@@ -4,6 +4,48 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionierung nach
 [SemVer](https://semver.org/lang/de/).
 
+## [0.3.9] - 6.12.2026
+
+### Hinzugefügt
+
+* **`packaging/proxmox/acceptance-wave18.sh` fährt die Abnahme der
+  Restore-Probe.** Lauf über die CLI samt Bericht, beide Journal-Zeilen, die
+  Prüfsummen-Gegenprobe mit einem synthetischen Release, der fehlende
+  `.db`-Teil und ein sauberer Lauf am Ende — 17 Prüfungen, was Handarbeit
+  braucht (busy, Alter, Knopf, `/audit`) steht als `todo`. Für die Gegenproben
+  legt das Skript die neueste `www-*.tgz` und alle `panel-*.db` beiseite und
+  holt sie per `EXIT`-Trap zurück, auch wenn ein Fehlschlag den Lauf beendet.
+* **Jeder Start der Restore-Probe steht im Journal.** `panelctl backup-probe
+  --run` und der Knopf auf `/backups` protokollierten nur das Ergebnis; die
+  Zeile `restore probe started` schrieb allein der wöchentliche Loop. Jetzt
+  schreibt `backups::probe_start` sie für jeden Start (mit dem geprüften
+  Verzeichnis), sodass `journalctl -u paneld` auch bei einem großen Archiv
+  zeigt, dass gerade geprüft wird — genau das verlangt die Abnahme in
+  [`docs/OFFEN.md`](docs/OFFEN.md) §2.
+
+### Behoben
+
+* **Die Restore-Probe hielt jedes echte Backup für einen Angriff.** `tar -C … .`
+  schreibt für jedes Verzeichnis einen eigenen Eintrag — `./`, `paneld/`,
+  `paneld/ssl/`, `nginx/sites-available/` —, und `clean_name` wies jeden Namen
+  ab, der leer ist oder auf `/` endet: also **jedes** von `panel-backup`
+  erzeugte Archiv. Auf der Test-VM stand `backup-probe.json` deshalb seit dem
+  5.12.2026 auf `ok: false` mit vier „unsicherer Pfad“-Zeilen, `sites: 0`,
+  `releases: 0`, und der wöchentliche Loop verschickte den Alarm
+  `backup-probe`; die Abnahme aus [`docs/OFFEN.md`](docs/OFFEN.md) §2 („vier
+  Zeilen `ok`, danach `passed“) war so nicht erreichbar. Gefunden am 6.12.2026
+  mit `verify-waves.sh`, also **nach** dem Release — der Unit-Test hatte die
+  Lücke nicht, weil seine Fixtures nur Datei- und Symlink-Einträge schrieben
+  und `tar` beim Packen die Verzeichnisse selbst hinzufügt. `clean_name`
+  bekommt jetzt den Eintragstyp: für ein Verzeichnis ist das leere Ergebnis die
+  Archivwurzel `./`, ein abschließender `/` fällt weg; `..`, absolute Namen und
+  leere Teile bleiben abgelehnt, auch für Verzeichnisse, und für eine Datei
+  bleibt ein Name mit `/` am Ende ungültig. Die Fixtures schreiben die
+  Verzeichniseinträge jetzt mit, ein Test baut einen ausbrechenden
+  Verzeichniseintrag von Hand; ohne den Fix sind drei Tests rot. Gegen die
+  echten Archive der Test-VM vom 6.12.2026 (`nginx-sites`, `paneld-etc`, `www`
+  und `panel-*.db`) meldet die Probe danach vier Mal `Ok`.
+
 ## [0.3.8] - 5.12.2026
 
 ### Hinzugefügt
@@ -345,6 +387,7 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
   Abnahmelauf `0.3.7 -> 0.3.8`, danach mit dem korrigierten Skript wiederholt
   (grün).
 
+* **Jede PostgreSQL-Aktion scheiterte mit „runuser: cannot set user id: Operation
   not permitted“.** Der Daemon führt SQL als Systembenutzer `postgres` aus
   (`runuser -u postgres -- psql …`, weil der Cluster auf dem Socket nur seines
   gleichen antwortet), und die Unit nennt `CAP_SETUID` im Bounding Set — systemd
@@ -2967,7 +3010,8 @@ Erster Stand, der als Paket auf Ubuntu 24.04 installierbar ist.
 <!-- Vergleichslinks: nur für Versionen, die im öffentlichen Repository einen
      Tag haben. 0.1.0/0.1.1 liegen als .deb im APT-Repository, aber ohne Tag;
      0.1.3 bis 0.1.7 und 0.1.10 bis 0.1.12 waren interne Stände. -->
-[Unreleased]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.8...HEAD
+[Unveröffentlicht]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.9...HEAD
+[0.3.9]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.8...v0.3.9
 [0.3.8]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.3.5...v0.3.6

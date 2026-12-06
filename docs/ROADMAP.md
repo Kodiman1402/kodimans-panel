@@ -15,7 +15,13 @@ Reste, die ohne Architekturbruch gingen (Punkte 32–34: Rate-Limits je Site,
 SQL-Konsole nur lesend, Pfadregeln im Reverse-Proxy). Welle 8 (35–38) schließt
 Sicherheit und Betrieb, Welle 9 (39–43) den zweiten Docker-Abgleich, Welle 10
 (47–51) den Betriebs-Zuschnitt aus Verlauf, Schutz und SSH.
-Der Stand liegt als **0.3.8** vor (5.12.2026): „Datenbank anlegen“ fragt jetzt
+Der Stand liegt als **0.3.9** vor (6.12.2026): die Restore-Probe hält echte
+`tar`-Backups nicht mehr für einen Angriff — sie verbot jeden
+Verzeichniseintrag und damit **jedes** von `panel-backup` erzeugte Archiv —,
+jeder Start der Probe steht im Journal (bisher nur der Wochen-Lauf), und
+[`../packaging/proxmox/acceptance-wave18.sh`](../packaging/proxmox/acceptance-wave18.sh)
+fährt die Abnahme der Welle 18 auf dem Host. Davor **0.3.8** (5.12.2026):
+„Datenbank anlegen“ fragt jetzt
 die Engine der Site statt der Seite (Welle 24 — die Wahl steht im Site-Formular,
 reist als `SiteSpec::database_engine` zum Daemon und landet im
 Änderungsverlauf), und PostgreSQL legt Rolle und Datenbank so an, dass ein

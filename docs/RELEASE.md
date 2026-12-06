@@ -1,5 +1,14 @@
 # Release-Checkliste
 
+> **0.3.9 ist im Arbeitsbaum vorbereitet, nicht veröffentlicht** (6.12.2026):
+> die Restore-Probe hielt jedes echte `tar`-Backup für einen Angriff
+> (`clean_name` verbot jeden Verzeichniseintrag, also jedes von `panel-backup`
+> erzeugte Archiv), jeder Start der Probe steht jetzt im Journal, und
+> [`../packaging/proxmox/acceptance-wave18.sh`](../packaging/proxmox/acceptance-wave18.sh)
+> fährt die Abnahme der Welle 18. Tag, CI-Paket und signiertes Repository folgen
+> nach dieser Checkliste; die Abschnitte unten beschreiben weiter **0.3.8** als
+> den ausgelieferten Stand.
+
 Stand: **0.3.8 veröffentlicht** (5.12.2026: Wellen 24 und 25 als Paket —
 „Datenbank anlegen“ fragt die Engine der **Site** statt der Seite, PostgreSQL
 legt Rolle und Datenbank so an, dass ein zweiter Klick repariert statt mit 422

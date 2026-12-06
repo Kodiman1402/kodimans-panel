@@ -320,6 +320,11 @@ pub fn probe_start(layout: &Layout) -> Response {
         return Response::Error(RpcError::new("busy", "eine Restore-Probe läuft bereits"));
     }
 
+    // The report only says how it ended. The start line is what tells an admin
+    // with a slow archive in `journalctl` why the panel is quiet right now, so
+    // every start logs it — the weekly loop, the button and the CLI alike.
+    tracing::info!(dir = %backup::dir().display(), "restore probe started");
+
     let layout = layout.clone();
     tokio::task::spawn_blocking(move || {
         let report = backupprobe::run(&backup::dir());
@@ -371,8 +376,6 @@ pub fn spawn(state: std::sync::Arc<crate::DaemonState>) {
                         "cannot start the restore probe: {}",
                         error.message
                     );
-                } else {
-                    tracing::info!("restore probe started");
                 }
             }
             tokio::time::sleep(TICK).await;

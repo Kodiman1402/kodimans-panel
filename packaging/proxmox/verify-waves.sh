@@ -187,7 +187,7 @@ else
   todo "foreign-name probe: a second certificate for one domain, then the name must appear under 'fremde Namen'"
 fi
 
-step "backup restore probe (wave 17)"
+step "backup restore probe (wave 18)"
 probe="$root/backup-probe.json"
 if [ ! -e "$probe" ]; then
   note "no $probe — the probe runs after the first backup (panel-backup.timer)"
@@ -213,7 +213,7 @@ else
   fi
 fi
 
-step "encrypted remote copies (wave 18)"
+step "encrypted remote copies (wave 19)"
 recipient=$(conf_value age_recipient)
 if [ -z "$recipient" ]; then
   skip "no [backup] age_recipient — copies leave the host in clear text"
@@ -237,7 +237,7 @@ else
   todo "retention: remote_backup_keep = 2 with three uploads — the oldest .age files disappear, foreign files stay"
 fi
 
-step "traffic quota (wave 19)"
+step "traffic quota (wave 17)"
 stats="$root/stats"
 if [ ! -d "$stats" ]; then
   skip "no $stats yet — no day has been recorded"

@@ -7,7 +7,7 @@ Die [`README.md`](../README.md) trägt nur die Kurzfassung; diese Datei wächst 
 jedem Release mit und ist die Fassung, in der man nachschlägt, wenn ein Knopf
 oder ein Grenzwert gesucht wird.
 
-Stand: 0.3.8 (5.12.2026).
+Stand: 0.3.9 (6.12.2026).
 
 * `paneld` — privilegierter Daemon, nur Unix-Socket (`0600`) + Token, kein
   Netzwerk-Listener, typisierte Allowlist-Operationen. Ausgehend nur HTTPS zur
@@ -361,8 +361,10 @@ Stand: 0.3.8 (5.12.2026).
   Befunde im Klartext, das Ergebnis in `<root>/backup-probe.json` (`0600`).
   Ein Knopf startet die Probe (Audit `backup_probe`, während eines Laufs
   `disabled`), der Daemon meldet `backup-probe` (kritisch bei Befund, Warnung ab
-  acht Tagen). Was sie nicht beweist: dass nginx die Konfiguration akzeptiert
-  oder ein Paket installiert ist.
+  acht Tagen) und schreibt für **jeden** Start `restore probe started` ins
+  Journal — Knopf, CLI und Wochen-Lauf gleichermaßen; das Ende steht mit Site-,
+  Datei- und Sekundenzahl daneben. Was sie nicht beweist: dass nginx die
+  Konfiguration akzeptiert oder ein Paket installiert ist.
 * **Dateien** (`/sites/{slug}/files`): Browser im aktiven Release (Symlinks
   werden gezeigt, aber nicht verfolgt), Vorschau bis 256 KiB und Download in
   512-KiB-Blöcken. Zusätzlich auch **schreibend**: leere Datei anlegen, Ordner
