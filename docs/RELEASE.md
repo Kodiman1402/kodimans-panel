@@ -51,7 +51,7 @@ und `install.sh` brach im Schritt „nginx-Vhost“ mit Exit 3 ab; `postinst` zi
 den alten Pfad beim Upgrade als relativen Symlink nach, und `paneld.service`
 verträgt fehlende `ReadWritePaths`). Das APT-Repository führt **25 Versionen**,
 zuletzt `0.4.2`, ausgeliefert als `gh-pages`-Commit `f41bd5a` (`InRelease` vom
-6.12.2026 09:53:19 UTC, `.deb` mit 11.643.750 Bytes, `f735fed2…`);
+6.12.2026 08:53:19 UTC, `.deb` mit 11.643.750 Bytes, `f735fed2…`);
 `verify-published.sh --version 0.4.2 --deb …` meldet gegen die echte URL
 `OK: published APT repository verified` — Signatur, Fingerprint der Startseite,
 `Packages(.gz)` gegen `InRelease`, Indexeintrag, Pool-Größe und SHA256 sowie

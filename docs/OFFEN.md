@@ -338,7 +338,7 @@ Entwurf eines anderen braucht.
   Tag-Lauf `47629692778` ist mit **11 von 11 Jobs grün** durch; das `.deb` ist
   das CI-Artefakt des Jobs `deb package + smoke test` (11.643.750 Bytes,
   `f735fed2…`) und liegt so im Pool (`gh-pages` `f41bd5a`, 25 Versionen,
-  `InRelease` vom 6.12.2026 09:53:19 UTC). Auf der VM kam es per
+  `InRelease` vom 6.12.2026 08:53:19 UTC). Auf der VM kam es per
   `apt-get download` aus dem Repository (Hash gleich dem Release-Asset) und
   wurde mit `apt-get install --reinstall` gesetzt; `smoke-test.sh` endet mit
   `smoke test passed`, `verify-vm.sh --require ufw,panel-backup.timer` meldet
