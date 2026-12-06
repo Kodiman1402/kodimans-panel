@@ -927,15 +927,28 @@ cert_matches_key() {
   [ -n "$cpub" ] && [ "$cpub" = "$kpub" ]
 }
 
+# Zwei Pfade auf dieselbe Datei? Dann ist ein `install src dst` ein Fehler
+# ("are the same file"), obwohl nichts zu tun ist.
+same_file() { [ "$(readlink -f "$1")" = "$(readlink -f "$2" 2>/dev/null || true)" ]; }
+
 step_cert_copy() {
   step "Vorhandenes Zertifikat"
-  run install -d -m 0700 "$tls_dir"
-  if [ -n "$cert_file" ]; then
-    run install -m 0600 "$cert_file" "$tls_dir/fullchain.pem"
-    run install -m 0600 "$key_file" "$tls_dir/privkey.pem"
-    note "kopiert nach $tls_dir/{fullchain,privkey}.pem"
-  else
+  if [ -z "$cert_file" ]; then
     note "behalte $tls_dir/{fullchain,privkey}.pem"
+  else
+    run install -d -m 0700 "$tls_dir"
+    if same_file "$cert_file" "$tls_dir/fullchain.pem"; then
+      note "Zertifikat liegt schon unter $tls_dir/fullchain.pem"
+    else
+      run install -m 0600 "$cert_file" "$tls_dir/fullchain.pem"
+      note "Zertifikat kopiert nach $tls_dir/fullchain.pem"
+    fi
+    if same_file "$key_file" "$tls_dir/privkey.pem"; then
+      note "Schlüssel liegt schon unter $tls_dir/privkey.pem"
+    else
+      run install -m 0600 "$key_file" "$tls_dir/privkey.pem"
+      note "Schlüssel kopiert nach $tls_dir/privkey.pem"
+    fi
   fi
   if [ "$dry_run" -eq 1 ]; then
     return 0
