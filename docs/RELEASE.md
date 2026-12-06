@@ -13,7 +13,8 @@ Stand: **0.3.9 veröffentlicht** (6.12.2026: der Fix an der Restore-Probe als
 Paket, dazu die Startzeile im Journal und das Abnahmeskript der Welle 18). Das
 APT-Repository führt 22 Versionen, zuletzt `0.3.9`, ausgeliefert als
 `gh-pages`-Commit `0ce14ef` des Repository-Repos (`InRelease` vom 6.12.2026
-04:05:16 UTC, `.deb` mit 11.586.230 Bytes, `71581a12…`); `packaging/apt/selftest.sh`
+04:05:16 UTC, `.deb` mit 11.586.230 Bytes, `71581a12…`);
+`packaging/apt/selftest.sh`
 auf der VM endet mit `OK: signed APT repository verified`, und
 `verify-published.sh --version 0.3.9 --deb …` meldet gegen die echte URL
 `OK: published APT repository verified` — Signatur, Fingerprint der Startseite,
