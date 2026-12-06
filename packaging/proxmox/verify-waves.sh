@@ -33,6 +33,9 @@ api=""
 token=""
 insecure=0
 hours_ct=36
+# The production profile puts the sites here; `--www` is not offered because
+# every other path in this script is the installed default too.
+www=/var/www
 
 failures=0
 checks=0
@@ -343,6 +346,43 @@ else
 fi
 
 todo "by hand: upload a dump, then check the 400/422 counter-tests of OFFEN.md §2 (7)"
+
+step "file trash (wave 26)"
+# A deletion moves the entry to `<www>/<slug>/.trash/<day>/<seq>`, with
+# `<seq>.path` next to it holding the original path. The pair is the whole
+# point: without the record nothing can be restored, so an unpaired tree is a
+# finding (the next delete prunes it). `/system`'s Limits/OOM columns need a
+# session and stay a hand step.
+if [ ! -d "$www" ]; then
+  skip "$www does not exist — nothing to read"
+else
+  trash_sites=0
+  trash_entries=0
+  trash_unpaired=0
+  for site_dir in "$www"/*; do
+    [ -d "$site_dir/.trash" ] || continue
+    trash_sites=$((trash_sites + 1))
+    for day_dir in "$site_dir/.trash"/*; do
+      [ -d "$day_dir" ] || continue
+      for item in "$day_dir"/*; do
+        [ -d "$item" ] || continue
+        trash_entries=$((trash_entries + 1))
+        [ -f "$item.path" ] || trash_unpaired=$((trash_unpaired + 1))
+      done
+    done
+  done
+  if [ "$trash_sites" -eq 0 ]; then
+    todo "no .trash yet — delete one file on /sites/<slug>/files, then rerun"
+  else
+    ok "$trash_entries trash entr(y/ies) in $trash_sites site(s)"
+    if [ "$trash_unpaired" -eq 0 ]; then
+      ok "every entry carries its <seq>.path record"
+    else
+      bad "$trash_unpaired entr(y/ies) without a record — not restorable, pruned on the next delete"
+    fi
+  fi
+fi
+todo "by hand: /system shows Limits and OOM, and unbegrenzt — acceptance-wave26.sh step 7"
 
 step "summary"
 if [ "$failures" -eq 0 ]; then
