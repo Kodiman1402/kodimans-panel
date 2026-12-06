@@ -324,7 +324,7 @@ pub async fn dump(
 }
 
 /// Why a restore attempt stopped.
-enum Stop {
+pub(crate) enum Stop {
     /// Something the operator can act on; the upload is already discarded.
     Text(String),
     /// `panel-web` cannot reach `paneld`; the page becomes the daemon page.
@@ -332,7 +332,7 @@ enum Stop {
 }
 
 /// Translate the upload layer's verdict into the two cases a page cares about.
-fn stop(failure: Failure) -> Stop {
+pub(crate) fn stop(failure: Failure) -> Stop {
     match failure {
         Failure::Daemon(error) if error.is_unavailable() => Stop::Down(error),
         Failure::Daemon(error) => Stop::Text(error.message()),

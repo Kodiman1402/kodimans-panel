@@ -1,9 +1,12 @@
 # Abnahme: Wildcard-Zertifikat über dns-01 auf einer VM
 
 Eine Zertifizierungsstelle kann `*.example.com` nicht über HTTP prüfen — sie
-verlangt einen TXT-Record unter `_acme-challenge.example.com`. Das Panel hat
-keinen DNS-Zugang, also zeigt es den Record an und ein Mensch trägt ihn ein; der
-zweite Schritt bestätigt erst, wenn die Zone antwortet. Die Unit-Tests decken die
+verlangt einen TXT-Record unter `_acme-challenge.example.com`. Diese Abnahme
+beschreibt den Weg **ohne** `[dns]` in `panel.toml`: das Panel hat dann keinen
+DNS-Zugang, also zeigt es den Record an und ein Mensch trägt ihn ein; der
+zweite Schritt bestätigt erst, wenn die Zone antwortet. (Mit einem Anbieter
+setzt `paneld` beides selbst — siehe [`OFFEN.md`](OFFEN.md), Abschnitt 2, dort
+steht die noch offene Abnahme dieses Wegs.) Die Unit-Tests decken die
 Mechanik ab: Auftrag anlegen, Record-Namen und -Werte, `acme-pending.json`, den
 Abbruch bei abweichenden Werten, die Überspringung in der Erneuerung und die
 Seite. Was **kein** Test kann: eine echte Zone, die Antwort einer echten CA, die
@@ -275,9 +278,11 @@ sonst scheitert der Lauf am Lesen statt an der Challenge-Art.
 
 ## 8. Was die Abnahme nicht abdeckt
 
-* **Automatische Erneuerung.** Sie ist für dns-01 bewusst nicht gebaut: ohne
-  DNS-Zugang kann das Panel den Record nicht setzen. Der Punkt steht als
-  Provider-Anbindung in [`OFFEN.md`](OFFEN.md), Abschnitt 3.
+* **Automatische Erneuerung.** Sie ist für dns-01 ohne Provider bewusst nicht
+  gebaut: ohne DNS-Zugang kann das Panel den Record nicht setzen. Mit `[dns]`
+  in `panel.toml` erneuert `paneld` selbst; dieser Weg ist gebaut, aber noch
+  nicht auf einer VM abgenommen
+  ([`OFFEN.md`](OFFEN.md), Abschnitt 2).
 * **Zonen mit CNAME-Delegation** (`_acme-challenge.example.com` → anderer
   Zonenschnitt). Das Panel zeigt den logischen Namen; ob die Delegation greift,
   entscheidet die Zone. Ein Durchlauf mit `dig +trace` deckt das ab, ist aber

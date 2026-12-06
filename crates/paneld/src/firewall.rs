@@ -411,6 +411,11 @@ Apache Full                ALLOW IN    Anywhere
         fn reload(&self) -> panel_system::Result<()> {
             Ok(())
         }
+
+        fn iptables(&self, _args: &[&str]) -> panel_system::Result<Option<String>> {
+            // Kein `iptables` im Sandkasten: es gibt nichts zu räumen.
+            Ok(None)
+        }
     }
 
     fn paths() -> Paths {

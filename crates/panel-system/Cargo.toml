@@ -24,6 +24,19 @@ instant-acme = { version = "0.8", default-features = false, features = [
     "rcgen",
     "ring",
 ] }
+# HTTPS client for a DNS provider API (dns-01). Same stack `instant-acme`
+# already builds, so this adds no download and no C toolchain: `ring` as the
+# crypto backend, the system trust store for the roots.
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = [
+    "ring",
+    "http1",
+    "tls12",
+] }
+http-body-util = "0.1"
+bytes = "1"
+rustls-native-certs = "0.8"
 rustls = { version = "0.23", default-features = false, features = [
     "ring",
     "std",

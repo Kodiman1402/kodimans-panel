@@ -11,8 +11,8 @@
 use std::str::FromStr;
 
 use panel_core::{
-    Csp, Domain, PhpVersion, Protection, ProxyRoute, RateLimit, Redirect, RewritePreset, SiteKind,
-    SiteSpec, Slug, TlsState, Upstream, ValidationError, VhostOptions,
+    Csp, DatabaseEngine, Domain, PhpVersion, Protection, ProxyRoute, RateLimit, Redirect,
+    RewritePreset, SiteKind, SiteSpec, Slug, TlsState, Upstream, ValidationError, VhostOptions,
 };
 
 use crate::db::Site;
@@ -27,6 +27,9 @@ pub struct SiteDraft {
     pub upstream: String,
     pub preset: String,
     pub tls: String,
+    /// `mariadb` (default) or `postgres` — the engine "Datenbank anlegen" uses
+    /// for this site. The vhost does not change with it.
+    pub database_engine: String,
     /// Empty or `none` for a site without PHP; otherwise `8.3` and friends.
     pub php: String,
     /// WebSocket forwarding (reverse proxy only, defaults to on).
@@ -39,6 +42,11 @@ pub struct SiteDraft {
     pub timeout_secs: String,
     /// `limit_rate` in KiB per second; empty means no throttle.
     pub bandwidth_kbps: String,
+    /// Monthly traffic allowance in GiB; empty means unlimited.
+    ///
+    /// Gibibytes because that is the unit an operator talks in; the spec and
+    /// the database keep bytes (see [`SiteDraft::quota_bytes`]).
+    pub quota_gib: String,
     /// Redirect target; empty serves the site itself.
     pub redirect_to: String,
     /// `true` = 301, `false` = 302.
@@ -89,6 +97,7 @@ impl SiteDraft {
             upstream: site.upstream.clone().unwrap_or_default(),
             preset: site.preset.clone(),
             tls: site.tls.clone(),
+            database_engine: site.database_engine.clone(),
             php: site.php.clone().unwrap_or_default(),
             websocket: site.vhost.websocket,
             assets_cache: site.vhost.assets_cache,
@@ -107,6 +116,7 @@ impl SiteDraft {
                 .bandwidth_kbps
                 .map(|kbps| kbps.to_string())
                 .unwrap_or_default(),
+            quota_gib: site.quota_bytes.map(gib_text).unwrap_or_default(),
             redirect_to: site
                 .vhost
                 .redirect
@@ -220,6 +230,8 @@ impl SiteDraft {
 
         let mut spec = spec;
         spec.routes = self.routes(&spec)?;
+        spec.quota_bytes = self.quota_bytes()?;
+        spec.database_engine = self.database_engine()?;
 
         // `php` only becomes part of the spec after `SiteSpec::new`, so the
         // "PHP needs a static site" rule is checked here.
@@ -264,6 +276,19 @@ impl SiteDraft {
             "acme" => Ok(TlsState::Acme),
             "imported" => Ok(TlsState::Imported),
             other => Err(format!("Unbekannter TLS-Modus „{other}“.")),
+        }
+    }
+
+    /// `mariadb` (the default) or `postgres`.
+    ///
+    /// The form only offers these two; an unknown value is refused here so the
+    /// daemon's English terse error never reaches the form.
+    fn database_engine(&self) -> Result<DatabaseEngine, String> {
+        match self.database_engine.trim() {
+            "" => Ok(DatabaseEngine::MariaDb),
+            raw => DatabaseEngine::from_str(raw).map_err(|_| {
+                format!("Unbekannte Datenbank-Engine „{raw}“; erwartet wird mariadb oder postgres.")
+            }),
         }
     }
 
@@ -337,6 +362,36 @@ impl SiteDraft {
             .validate()
             .map_err(|err| format!("Eingabe ungültig: {err}"))?;
         Ok(vhost)
+    }
+
+    /// The monthly allowance in bytes, from a field that asks in GiB.
+    ///
+    /// A comma is accepted as the decimal separator (a German numpad has `,`
+    /// where an English one has `.`); the value is rounded to whole bytes. The
+    /// bounds (1 MiB … 1 PiB) are checked by `SiteSpec::validate` right
+    /// afterwards, so the daemon and the form agree on one rule.
+    fn quota_bytes(&self) -> Result<Option<u64>, String> {
+        const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+        let raw = self.quota_gib.trim().replace(',', ".");
+        if raw.is_empty() {
+            return Ok(None);
+        }
+
+        let gib: f64 = raw
+            .parse()
+            .map_err(|_| format!("Traffic-Kontingent „{raw}“ ist keine Zahl in GiB."))?;
+        if !gib.is_finite() || gib <= 0.0 {
+            return Err(
+                "Das Traffic-Kontingent muss größer als 0 GiB sein; leer heißt unbegrenzt."
+                    .to_string(),
+            );
+        }
+
+        // `1e300` saturates here and is then refused by the spec's maximum;
+        // the cast never panics and never becomes a negative number.
+        let bytes = (gib * GIB).round().min(u64::MAX as f64);
+        Ok(Some(bytes as u64))
     }
 
     /// Path rules from the textarea: one `<path> <host:port>` per line.
@@ -474,7 +529,31 @@ fn validation_message(err: ValidationError) -> String {
              Laufzeit mit."
                 .to_string()
         }
+        ValidationError::Quota(_) => {
+            "Das Traffic-Kontingent muss zwischen 1 MiB und 1 PiB liegen.".to_string()
+        }
         other => format!("Eingabe ungültig: {other}"),
+    }
+}
+
+/// Bytes as the GiB value the form shows.
+///
+/// Whole gibibytes stay whole (`50`); everything else keeps up to three
+/// decimals with trailing zeros trimmed, so a value that was typed reads back
+/// unchanged. Anything below half a mebibyte would round to `0` and read as
+/// "unlimited" after the next save, so the smallest shown value wins.
+fn gib_text(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes.is_multiple_of(GIB) {
+        return (bytes / GIB).to_string();
+    }
+
+    let text = format!("{:.3}", bytes as f64 / GIB as f64);
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "0" {
+        "0.001".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -491,12 +570,14 @@ mod tests {
             upstream: String::new(),
             preset: "spa".into(),
             tls: "self_signed".into(),
+            database_engine: "mariadb".into(),
             php: String::new(),
             websocket: true,
             assets_cache: false,
             max_body_mb: String::new(),
             timeout_secs: String::new(),
             bandwidth_kbps: String::new(),
+            quota_gib: String::new(),
             redirect_to: String::new(),
             redirect_permanent: true,
             hotlink: false,
@@ -950,6 +1031,99 @@ mod tests {
             vhost: Default::default(),
             routes: Vec::new(),
             project: None,
+            quota_bytes: None,
+            database_engine: "mariadb".into(),
+        }
+    }
+
+    #[test]
+    fn the_engine_choice_reaches_the_spec_and_the_form() {
+        // Default: an empty field is MariaDB, like every site before 0016.
+        assert_eq!(
+            draft().to_spec().unwrap().database_engine,
+            DatabaseEngine::MariaDb
+        );
+
+        let mut draft = draft();
+        draft.database_engine = "postgres".into();
+        assert_eq!(
+            draft.to_spec().unwrap().database_engine,
+            DatabaseEngine::Postgres
+        );
+
+        // An unknown value is refused with the field's name, not silently
+        // turned into MariaDB.
+        draft.database_engine = "oracle".into();
+        let message = draft.to_spec().unwrap_err();
+        assert!(message.contains("oracle"), "{message}");
+        assert!(message.contains("mariadb"), "{message}");
+
+        // Prefill: editing a PostgreSQL site keeps the choice.
+        let mut site = stored();
+        site.database_engine = "postgres".into();
+        let draft = SiteDraft::from_site(&site);
+        assert_eq!(draft.database_engine, "postgres");
+        assert_eq!(
+            draft.to_spec().unwrap().database_engine,
+            DatabaseEngine::Postgres
+        );
+    }
+
+    #[test]
+    fn a_quota_in_gib_becomes_bytes_and_reads_back_unchanged() {
+        let mut draft = draft();
+        assert_eq!(
+            draft.to_spec().unwrap().quota_bytes,
+            None,
+            "an empty field is unlimited"
+        );
+
+        draft.quota_gib = "50".into();
+        assert_eq!(
+            draft.to_spec().unwrap().quota_bytes,
+            Some(50 * 1024 * 1024 * 1024)
+        );
+        // A comma is what a German numpad produces.
+        draft.quota_gib = "12,5".into();
+        assert_eq!(
+            draft.to_spec().unwrap().quota_bytes,
+            Some(12 * 1024 * 1024 * 1024 + 512 * 1024 * 1024)
+        );
+        draft.quota_gib = " 0.5 ".into();
+        assert_eq!(
+            draft.to_spec().unwrap().quota_bytes,
+            Some(512 * 1024 * 1024)
+        );
+
+        // Prefill: what the form shows is what the operator typed.
+        let mut site = stored();
+        site.quota_bytes = Some(50 * 1024 * 1024 * 1024);
+        assert_eq!(SiteDraft::from_site(&site).quota_gib, "50");
+        site.quota_bytes = Some(1536 * 1024 * 1024);
+        assert_eq!(SiteDraft::from_site(&site).quota_gib, "1.5");
+        // A value below what three decimals can show still reads as a limit,
+        // not as "unlimited".
+        site.quota_bytes = Some(1024 * 1024);
+        assert_eq!(SiteDraft::from_site(&site).quota_gib, "0.001");
+        site.quota_bytes = None;
+        assert_eq!(SiteDraft::from_site(&site).quota_gib, "");
+    }
+
+    #[test]
+    fn a_quota_that_is_no_number_or_outside_the_bounds_is_refused() {
+        let mut draft = draft();
+        for bad in ["abc", "-5", "0"] {
+            draft.quota_gib = bad.into();
+            let err = draft.to_spec().unwrap_err();
+            assert!(err.contains("Kontingent"), "{bad}: {err}");
+        }
+
+        // Below one mebibyte and above one pebibyte the spec refuses the value;
+        // the form repeats that in the words of its own field.
+        for bad in ["0.0001", "999999999"] {
+            draft.quota_gib = bad.into();
+            let err = draft.to_spec().unwrap_err();
+            assert!(err.contains("zwischen 1 MiB und 1 PiB"), "{bad}: {err}");
         }
     }
 

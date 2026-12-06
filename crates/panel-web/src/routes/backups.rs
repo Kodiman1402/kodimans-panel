@@ -85,6 +85,22 @@ fn flash(query: &BackupQuery) -> Option<Flash<'static>> {
             text: "Der Daemon konnte die Datei nicht löschen. Sie liegt unverändert im \
                    Backup-Verzeichnis; der Grund steht im Log von paneld (journalctl -u paneld).",
         }),
+        (Some("probe"), _) => Some(Flash {
+            ok: true,
+            text: "Restore-Probe gestartet. Sie liest die vier Teile, entpackt nichts und prüft \
+                   die Prüfsummen der aktiven Releases gegen ihre Manifeste; das Ergebnis \
+                   erscheint auf dieser Seite, sobald der Lauf fertig ist.",
+        }),
+        (_, Some("probe_busy")) => Some(Flash {
+            ok: false,
+            text: "Es läuft bereits eine Restore-Probe. Ihr Ergebnis erscheint hier, sobald sie \
+                   fertig ist.",
+        }),
+        (_, Some("probe")) => Some(Flash {
+            ok: false,
+            text: "Der Daemon konnte die Restore-Probe nicht starten. Der Grund steht im Log \
+                   von paneld (journalctl -u paneld).",
+        }),
         _ => None,
     }
 }
@@ -113,17 +129,34 @@ pub async fn page(
     };
 
     match state::call(&state, &Request::BackupList).await {
-        Ok(IpcResponse::Backups(report)) => html(
-            StatusCode::OK,
-            view::backups(
-                &page,
-                &report,
-                &sites,
-                session.can_write(),
-                flash(&query).as_ref(),
-                unix_now(),
-            ),
-        ),
+        Ok(IpcResponse::Backups(report)) => {
+            // The probe report is a second, cheap request: the daemon reads one
+            // small file. Asking separately keeps `BackupList` unchanged for
+            // `panelctl` and the tests.
+            let probe = match state::call(&state, &Request::BackupProbe).await {
+                Ok(IpcResponse::BackupProbe(probe)) => probe,
+                Ok(other) => {
+                    tracing::error!(?other, "unexpected BackupProbe response");
+                    return internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"));
+                }
+                Err(error) if error.is_unavailable() => {
+                    return super::daemon_down(&state, &session, &error)
+                }
+                Err(error) => return internal_error(&anyhow::anyhow!(error.message())),
+            };
+            html(
+                StatusCode::OK,
+                view::backups(
+                    &page,
+                    &report,
+                    &probe,
+                    &sites,
+                    session.can_write(),
+                    flash(&query).as_ref(),
+                    unix_now(),
+                ),
+            )
+        }
         Ok(other) => {
             tracing::error!(?other, "unexpected BackupList response");
             internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
@@ -287,6 +320,62 @@ pub async fn destroy(
             .await;
             tracing::warn!(file = %form.file, error = %detail, "cannot delete the backup");
             redirect("/backups?err=delete")
+        }
+        Err(error) if error.is_unavailable() => super::daemon_down(&state, &session, &error),
+        Err(error) => internal_error(&anyhow::anyhow!(error.message())),
+    }
+}
+
+/// Start one restore probe through the daemon.
+///
+/// Same guard as every other write: `admin` or `operator`, CSRF token, audit
+/// entry. A probe reads gigabytes, so the daemon accepts the job and answers
+/// immediately; the result appears on this page when the report file is written.
+pub async fn probe(
+    State(state): State<SharedState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfOnly>,
+) -> Response {
+    let (session, ip) = match guard_write(&state, &headers, peer.as_ref(), &form.csrf).await {
+        Ok(guard) => (guard.session, guard.ip),
+        Err(response) => return *response,
+    };
+
+    match state::call(&state, &Request::BackupProbeRun).await {
+        Ok(IpcResponse::BackupProbeStarted) => {
+            super::audit(
+                &state,
+                &session.user.username,
+                "backup_probe",
+                None,
+                None,
+                &ip,
+            )
+            .await;
+            redirect("/backups?ok=probe")
+        }
+        Ok(other) => {
+            tracing::error!(?other, "unexpected BackupProbeRun response");
+            internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
+        }
+        Err(DaemonError::Remote(error)) if error.code == "busy" => {
+            tracing::info!("restore probe already running");
+            redirect("/backups?err=probe_busy")
+        }
+        Err(DaemonError::Remote(error)) => {
+            let detail = format!("{}: {}", error.code, error.message);
+            super::audit(
+                &state,
+                &session.user.username,
+                "backup_probe_failed",
+                None,
+                Some(&detail),
+                &ip,
+            )
+            .await;
+            tracing::warn!(error = %detail, "cannot start the restore probe");
+            redirect("/backups?err=probe")
         }
         Err(error) if error.is_unavailable() => super::daemon_down(&state, &session, &error),
         Err(error) => internal_error(&anyhow::anyhow!(error.message())),

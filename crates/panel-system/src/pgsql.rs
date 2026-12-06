@@ -210,7 +210,7 @@ pub fn ids_for(input: &str) -> Result<(PgId, PgId)> {
     pair(&database, &role)
 }
 
-/// Das Skript, das eine Datenbank samt Rolle anlegt.
+/// Das Skript, das eine Datenbank samt Rolle anlegt — **wiederholbar**.
 ///
 /// Die Rolle bekommt `LOGIN` und ein Passwort, aber **kein** `SUPERUSER`,
 /// `CREATEDB` oder `CREATEROLE`. Die Rechte sind der Standardzugriff einer
@@ -219,10 +219,30 @@ pub fn ids_for(input: &str) -> Result<(PgId, PgId)> {
 /// `ALTER DEFAULT PRIVILEGES` gilt für Tabellen, die **später** entstehen —
 /// ohne die Zeilen scheitert die erste Tabelle nach einer Migration am
 /// fehlenden Recht, und zwar erst im Betrieb.
+///
+/// **Wiederholbar wie bei MariaDB.** `CREATE ROLE` und `CREATE DATABASE`
+/// scheitern, wenn es den Bezeichner schon gibt, und mit `ON_ERROR_STOP=1` wird
+/// aus dem zweiten Klick ein Fehler statt einer Reparatur — ein halb angelegter
+/// Zustand (Rolle ohne Datenbank, Rolle mit `NOLOGIN`) ließe sich nur über die
+/// Shell auflösen. Deshalb fragt das Skript vorher:
+///
+/// * Die **Rolle** entsteht nur, wenn `pg_roles` sie nicht kennt; danach setzt
+///   `ALTER ROLE` in jedem Fall `LOGIN` und das Passwort. Ein zweiter Aufruf
+///   ist damit eine Reparatur, und das zurückgegebene Passwort gilt.
+/// * Die **Datenbank** entsteht über `\gexec`: `SELECT format(...) WHERE NOT
+///   EXISTS (...)` liefert die Anweisung als Text, `psql` führt die Zeile aus.
+///   Ein `DO`-Block ginge nicht, weil `CREATE DATABASE` nicht in einer
+///   Transaktion laufen darf.
+/// * `format('%I', …)`/`format('%L', …)` zitieren Name und Passwort; das
+///   Passwort steht genau einmal als Literal im Skript und nie in einem
+///   Argument (siehe [`Runner::run`]).
 pub fn create_script(db: &PgId, role: &PgId, password: &str) -> String {
     format!(
-        "CREATE ROLE {role} LOGIN PASSWORD {password};\n\
-         CREATE DATABASE {db} OWNER {role};\n\
+        "SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', {role_name}, {password}) \
+         WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {role_name}) \\gexec\n\
+         ALTER ROLE {role} WITH LOGIN PASSWORD {password};\n\
+         SELECT format('CREATE DATABASE %I OWNER %I', {db_name}, {role_name}) \
+         WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = {db_name}) \\gexec\n\
          GRANT CONNECT ON DATABASE {db} TO {role};\n\
          \\connect {db}\n\
          GRANT USAGE ON SCHEMA public TO {role};\n\
@@ -234,6 +254,8 @@ pub fn create_script(db: &PgId, role: &PgId, password: &str) -> String {
          GRANT USAGE, SELECT ON SEQUENCES TO {role};\n",
         role = role.quoted(),
         db = db.quoted(),
+        role_name = quote(role.as_str()),
+        db_name = quote(db.as_str()),
         password = quote(password),
     )
 }
@@ -251,12 +273,6 @@ pub fn rotate_script(role: &PgId, password: &str) -> String {
     )
 }
 
-/// Räumt Datenbank **und** Rolle ab.
-///
-/// Die Reihenfolge ist nicht beliebig: `DROP ROLE` scheitert, solange die Rolle
-/// Eigentümerin von Objekten ist, und `DROP OWNED` wirkt nur in der Datenbank,
-/// in der es läuft. Erst die Datenbank, dann die verbliebenen Rechte, dann die
-/// Rolle.
 /// Räumt Datenbank **und** Rolle ab.
 ///
 /// Die Reihenfolge ist nicht beliebig: `DROP ROLE` scheitert, solange die Rolle
@@ -459,6 +475,24 @@ pub trait Runner: Send + Sync {
     /// `pg_dump` einer Datenbank.
     fn dump(&self, db: &PgId) -> Result<String>;
 
+    /// `pg_dump` einer Datenbank **in eine Datei**, mit den Bytes als Ergebnis.
+    ///
+    /// Getrennt von [`Runner::dump`] aus demselben Grund wie bei MariaDB: die
+    /// Sicherung vor einem Restore muss auch dann entstehen, wenn die Datenbank
+    /// größer ist als ein JSON-Frame — und ein halb geschriebener Dump ist eine
+    /// Datei, die wie eine Sicherung aussieht und keine ist, deshalb wird sie
+    /// bei einem Fehler gelöscht.
+    fn dump_to(&self, db: &PgId, path: &Path) -> Result<u64>;
+
+    /// Das Skript unter `path` in `db` einspielen.
+    ///
+    /// Der Weg ist stdin, nicht `-f`/argv: das Skript enthält die Daten der
+    /// Datenbank, und `COPY … FROM stdin` (was `pg_dump` schreibt) erwartet die
+    /// Zeilen im selben Strom. Vorher läuft [`check_script_file`] — ein
+    /// `\copy` oder `\!` würde sonst als Systembenutzer `postgres` eine Datei
+    /// anfassen.
+    fn import(&self, db: &PgId, path: &Path) -> Result<()>;
+
     /// Serverversion, oder `None`, wenn die Antwort nicht lesbar ist.
     fn version(&self) -> Result<Option<String>> {
         Ok(parse_version(&self.run("SELECT version();")?))
@@ -515,6 +549,13 @@ impl CommandRunner {
 
     pub fn with_user(mut self, user: impl Into<String>) -> Self {
         self.user = user.into();
+        self
+    }
+
+    /// Ersatz für `runuser` — nur für Tests, die auf einem Rechner ohne
+    /// util-linux die Argumentfolge prüfen (`env -u <user> -- <bin>`).
+    pub fn with_runuser(mut self, path: impl Into<PathBuf>) -> Self {
+        self.runuser = path.into();
         self
     }
 
@@ -596,6 +637,92 @@ fn spawn_error(bin: &Path, err: std::io::Error) -> SystemError {
     }
 }
 
+/// `psql`-Befehle, die **clientseitig** Dateien oder die Shell anfassen.
+///
+/// Ein Dump besteht aus SQL und `psql`-Meta-Befehlen für den Datenstrom
+/// (`\restrict`, `\unrestrict`, `\.`). Alles, was eine Datei öffnet oder ein
+/// Kommando startet, steht in keinem Dump, den `pg_dump` schreibt — und im
+/// Daemon liefe es als Systembenutzer `postgres`, also außerhalb jeder Grenze,
+/// die dieses Panel sonst zieht.
+const REFUSED_COMMANDS: &[&str] = &[
+    "\\!",
+    "\\copy",
+    "\\i",
+    "\\ir",
+    "\\include",
+    "\\o",
+    "\\out",
+    "\\w",
+    "\\write",
+    "\\e",
+    "\\edit",
+];
+
+/// Prüft **eine** Zeile eines Dumps; `Some(befehl)` heißt „abgelehnt“.
+///
+/// Verglichen wird das erste Wort: `\echo` ist harmlos, `\e` nicht, und eine
+/// Präfixprüfung würde beides verwechseln. Führende Leerzeichen sind erlaubt,
+/// weil `psql` sie ebenfalls ignoriert.
+pub fn refused_command(line: &str) -> Option<&'static str> {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with('\\') {
+        return None;
+    }
+    let word = trimmed
+        .split(|c: char| c.is_whitespace())
+        .next()
+        .unwrap_or(trimmed);
+    REFUSED_COMMANDS
+        .iter()
+        .find(|refused| word.eq_ignore_ascii_case(refused))
+        .copied()
+}
+
+/// Prüft einen ganzen Dump im Speicher (Tests, kleine Skripte).
+pub fn check_script(text: &str) -> Result<()> {
+    for line in text.lines() {
+        if let Some(command) = refused_command(line) {
+            return Err(refused(command));
+        }
+    }
+    Ok(())
+}
+
+/// Prüft einen Dump Zeile für Zeile, ohne ihn in den Speicher zu ziehen.
+///
+/// Ein Upload ist bis zu 64 MiB groß; den als `String` zu halten wäre der eine
+/// Moment, in dem der Daemon grundlos Speicher belegt. Gelesen wird als Bytes
+/// und verlustbehaftet umgewandelt, weil `check_script` nur den Anfang einer
+/// Zeile braucht.
+pub fn check_script_file(path: &Path) -> Result<()> {
+    use std::io::{BufRead, BufReader};
+
+    let file = std::fs::File::open(path).map_err(|err| SystemError::io(path, err))?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(err) => return Err(SystemError::io(path, err)),
+        }
+        let text = String::from_utf8_lossy(&line);
+        if let Some(command) = refused_command(&text) {
+            return Err(refused(command));
+        }
+    }
+}
+
+/// Die Meldung zu einem abgelehnten `psql`-Befehl.
+fn refused(command: &str) -> SystemError {
+    SystemError::Other(format!(
+        "Der Dump enthält den `psql`-Befehl `{command}`. Er würde auf dem Server als \
+         Systembenutzer `postgres` eine Datei oder ein Kommando anfassen; das Panel spielt nur \
+         SQL ein (`pg_dump` schreibt solche Zeilen nicht)."
+    ))
+}
+
 impl Runner for CommandRunner {
     fn run(&self, sql: &str) -> Result<String> {
         self.exec("postgres", sql)
@@ -640,6 +767,96 @@ impl Runner for CommandRunner {
         Err(SystemError::Command {
             cmd: format!("pg_dump {}", db.as_str()),
             stderr,
+        })
+    }
+
+    fn dump_to(&self, db: &PgId, path: &Path) -> Result<u64> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let Some(bin) = &self.dump_bin else {
+            return Err(SystemError::Other(
+                "`pg_dump` ist nicht konfiguriert; eine Sicherung vor dem Einspielen ist nicht \
+                 möglich."
+                    .into(),
+            ));
+        };
+
+        // `create_new` und der Modus in einem Syscall: eine Kopie der ganzen
+        // Datenbank darf für die Zeit zwischen `create` und `chmod` nicht
+        // lesbar sein.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|err| SystemError::io(path, err))?;
+
+        let child = self
+            .prefix(bin)
+            .arg("--no-owner")
+            .arg("--no-acl")
+            .arg(db.as_str())
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(file))
+            .stderr(Stdio::piped())
+            .spawn();
+
+        let output = match child {
+            Ok(child) => child
+                .wait_with_output()
+                .map_err(|err| SystemError::io(bin, err)),
+            Err(err) => Err(spawn_error(bin, err)),
+        };
+
+        let output = match output {
+            Ok(output) => output,
+            Err(err) => {
+                let _ = std::fs::remove_file(path);
+                return Err(err);
+            }
+        };
+        if !output.status.success() {
+            // Ein halber Dump sieht aus wie eine Sicherung und ist keine; der
+            // Restore meldet „nichts geändert“ und das muss stimmen.
+            let _ = std::fs::remove_file(path);
+            return Err(SystemError::Command {
+                cmd: format!("pg_dump {} (Sicherung)", db.as_str()),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+
+        std::fs::metadata(path)
+            .map(|meta| meta.len())
+            .map_err(|err| SystemError::io(path, err))
+    }
+
+    fn import(&self, db: &PgId, path: &Path) -> Result<()> {
+        // Vor dem ersten Byte: ein `\copy` oder `\!` im Dump würde als
+        // Systembenutzer `postgres` eine Datei anfassen.
+        check_script_file(path)?;
+
+        let file = std::fs::File::open(path).map_err(|err| SystemError::io(path, err))?;
+        let output = self
+            .psql_command(db.as_str())
+            .stdin(Stdio::from(file))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| spawn_error(&self.psql, err))?
+            .wait_with_output()
+            .map_err(|err| SystemError::io(&self.psql, err))?;
+
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(SystemError::Command {
+            cmd: format!("psql -d {} (Einspielen)", db.as_str()),
+            stderr: if stderr.is_empty() {
+                "`psql` hat das Skript ohne Meldung abgelehnt.".into()
+            } else {
+                stderr
+            },
         })
     }
 }
@@ -719,8 +936,15 @@ mod tests {
     fn the_create_script_grants_the_application_its_rights() {
         let script = create_script(&id("site_demo"), &id("s_demo"), "geheim");
 
-        assert!(script.contains("CREATE ROLE \"s_demo\" LOGIN PASSWORD 'geheim';"));
-        assert!(script.contains("CREATE DATABASE \"site_demo\" OWNER \"s_demo\";"));
+        assert!(
+            script.contains("format('CREATE ROLE %I LOGIN PASSWORD %L', 's_demo', 'geheim')"),
+            "{script}"
+        );
+        assert!(
+            script.contains("format('CREATE DATABASE %I OWNER %I', 'site_demo', 's_demo')"),
+            "{script}"
+        );
+        assert!(script.contains("ALTER ROLE \"s_demo\" WITH LOGIN PASSWORD 'geheim';"));
         assert!(script.contains("\\connect \"site_demo\""));
         assert!(script.contains("GRANT USAGE ON SCHEMA public"));
         assert!(
@@ -731,6 +955,61 @@ mod tests {
         assert!(!script.contains("SUPERUSER"));
         assert!(!script.contains("CREATEDB"));
         assert!(!script.contains("CREATEROLE"));
+    }
+
+    #[test]
+    fn the_create_script_asks_before_it_creates() {
+        // Ein zweiter Klick darf keine Fehlermeldung sein: `CREATE ROLE` und
+        // `CREATE DATABASE` laufen nur, wenn `pg_roles`/`pg_database` den Namen
+        // nicht kennen. Mit `ON_ERROR_STOP=1` wäre die nackte Anweisung ein
+        // 422 — und ein halb angelegter Zustand bliebe stehen.
+        let script = create_script(&id("site_demo"), &id("s_demo"), "geheim");
+
+        assert!(
+            script.contains("WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 's_demo')"),
+            "{script}"
+        );
+        assert!(
+            script.contains(
+                "WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'site_demo')"
+            ),
+            "{script}"
+        );
+        // Die Anweisungen entstehen als Text und werden von `psql` ausgeführt.
+        assert_eq!(script.matches("\\gexec").count(), 2, "{script}");
+
+        // Keine ungeschützte `CREATE`-Anweisung: Jede Zeile, die anlegt, ist
+        // ein `SELECT format(...)` mit `\gexec` am Ende.
+        for line in script.lines() {
+            if line.contains("CREATE ROLE") || line.contains("CREATE DATABASE") {
+                assert!(line.starts_with("SELECT format("), "{line}");
+                assert!(line.ends_with("\\gexec"), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_create_script_sets_the_password_in_any_case() {
+        // Die Reparatur: Existiert die Rolle schon (etwa von einem Lauf, der
+        // bei der Datenbank abbrach), gilt danach das Passwort, das die Seite
+        // gerade anzeigt.
+        let script = create_script(&id("site_demo"), &id("s_demo"), "geheim");
+        let alter_at = script.find("ALTER ROLE \"s_demo\" WITH LOGIN").unwrap();
+        let create_at = script.find("CREATE ROLE %I").unwrap();
+        assert!(create_at < alter_at, "{script}");
+        assert!(script.contains("WITH LOGIN PASSWORD 'geheim';"), "{script}");
+    }
+
+    #[test]
+    fn a_password_with_a_quote_survives_format() {
+        // `%L` zitiert den *Wert*; Anführungszeichen und `%` im Passwort sind
+        // deshalb Text und keine Anweisung.
+        let script = create_script(&id("site_demo"), &id("s_demo"), "pa'ss%L");
+        assert!(script.contains("'pa''ss%L') WHERE NOT EXISTS"), "{script}");
+        assert!(
+            script.contains("WITH LOGIN PASSWORD 'pa''ss%L';"),
+            "{script}"
+        );
     }
 
     #[test]
@@ -896,6 +1175,21 @@ mod tests {
         fn dump(&self, db: &PgId) -> Result<String> {
             Ok(format!("-- dump of {}\n", db.as_str()))
         }
+
+        fn dump_to(&self, db: &PgId, path: &Path) -> Result<u64> {
+            let script = format!("-- dump of {}\n", db.as_str());
+            std::fs::write(path, script.as_bytes()).map_err(|err| SystemError::io(path, err))?;
+            Ok(script.len() as u64)
+        }
+
+        fn import(&self, db: &PgId, path: &Path) -> Result<()> {
+            let script = std::fs::read_to_string(path).map_err(|err| SystemError::io(path, err))?;
+            self.sql
+                .lock()
+                .unwrap()
+                .push((db.as_str().to_string(), script));
+            Ok(())
+        }
     }
 
     #[test]
@@ -945,5 +1239,173 @@ mod tests {
         assert!(args.contains(&"ON_ERROR_STOP=1".to_string()));
         assert_eq!(args.last().map(String::as_str), Some("-"));
         assert!(!args.iter().any(|arg| arg == "-c"));
+    }
+
+    /// Ein Wegwerf-Skript, das sich wie ein Client verhält. Die Tests brauchen
+    /// weder `psql` noch `runuser`: `env -u postgres -- <stub>` ist derselbe
+    /// Aufruf ohne den Systembenutzerwechsel.
+    fn stub(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// Ein frisches Arbeitsverzeichnis je Test (kein `tempfile` im Projekt).
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pgsql-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn client_commands_that_touch_files_or_the_shell_are_refused() {
+        // Was `pg_dump` schreibt, muss durchgehen — inklusive COPY-Strom und
+        // der `\restrict`-Zeilen neuerer Versionen.
+        for allowed in [
+            "COPY public.orders (id) FROM stdin;",
+            "\\. ",
+            "\\restrict abc123",
+            "\\unrestrict abc123",
+            "\\echo fertig",
+            "  SELECT 1;",
+        ] {
+            assert!(
+                refused_command(allowed).is_none(),
+                "{allowed} hätte erlaubt sein müssen"
+            );
+        }
+
+        for (line, command) in [
+            ("\\! id", "\\!"),
+            ("\\copy orders from /etc/shadow", "\\copy"),
+            ("\\i /etc/paneld/panel.toml", "\\i"),
+            ("\\o /root/.ssh/authorized_keys", "\\o"),
+            ("\\write /tmp/x", "\\write"),
+            ("\\e", "\\e"),
+            ("   \\COPY t FROM 'x'", "\\copy"),
+        ] {
+            assert_eq!(refused_command(line), Some(command), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_script_with_a_refused_command_is_rejected_before_anything_runs() {
+        let dir = scratch("check");
+        let path = dir.join("dump.sql");
+        std::fs::write(
+            &path,
+            "SET statement_timeout = 0;\nCOPY t (id) FROM stdin;\n1\n\\.\n\\! touch /root/x\n",
+        )
+        .unwrap();
+
+        let err = check_script_file(&path).unwrap_err();
+        assert!(err.to_string().contains("`\\!`"), "{err}");
+        assert!(
+            err.to_string().contains("postgres"),
+            "die Meldung nennt den Systembenutzer: {err}"
+        );
+
+        // Dieselbe Zeile im Speicher: derselbe Befund.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(check_script(&text).is_err());
+        assert!(check_script("COPY t FROM stdin;\n1\n\\.\n").is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_safety_dump_lands_in_a_private_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch("dump");
+        let out = dir.join("site_demo-sicherung.sql");
+        let dump = stub(
+            &dir,
+            "pg_dump",
+            "#!/bin/sh\nprintf 'COPY public.t (id) FROM stdin;\\n1\\n\\\\.\\n'\n",
+        );
+        let runner = CommandRunner::new("/usr/bin/psql")
+            .with_dump_bin(&dump)
+            .with_runuser("/usr/bin/env");
+
+        let bytes = runner.dump_to(&id("site_demo"), &out).unwrap();
+        assert_eq!(bytes, std::fs::metadata(&out).unwrap().len());
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("COPY public.t (id) FROM stdin;"), "{text}");
+        assert_eq!(
+            std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "eine Kopie der Datenbank darf für andere nicht lesbar sein"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_safety_dump_leaves_no_file_that_looks_like_one() {
+        let dir = scratch("dump-fail");
+        let out = dir.join("site_demo-sicherung.sql");
+        let dump = stub(&dir, "pg_dump", "#!/bin/sh\nprintf 'halb'\nexit 1\n");
+        let runner = CommandRunner::new("/usr/bin/psql")
+            .with_dump_bin(&dump)
+            .with_runuser("/usr/bin/env");
+
+        let err = runner.dump_to(&id("site_demo"), &out).unwrap_err();
+        assert!(err.to_string().contains("pg_dump"), "{err}");
+        assert!(
+            !out.exists(),
+            "ein abgebrochener Dump sieht wie eine Sicherung aus und ist keine"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_script_reaches_psql_on_stdin() {
+        let dir = scratch("import");
+        let seen = dir.join("gesehen.sql");
+        let script = dir.join("upload.dump");
+        std::fs::write(
+            &script,
+            "-- von pg_dump\nCREATE TABLE t (id int);\nCOPY t (id) FROM stdin;\n7\n\\.\n",
+        )
+        .unwrap();
+        let psql = stub(
+            &dir,
+            "psql",
+            &format!("#!/bin/sh\ncat > '{}'\n", seen.display()),
+        );
+        let runner = CommandRunner::new(&psql).with_runuser("/usr/bin/env");
+
+        runner.import(&id("site_demo"), &script).unwrap();
+        let seen = std::fs::read_to_string(&seen).unwrap();
+        assert!(seen.contains("CREATE TABLE t (id int);"), "{seen}");
+        assert!(seen.contains("\n7\n"), "die COPY-Zeilen fehlen: {seen}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_upload_with_a_shell_escape_never_reaches_psql() {
+        let dir = scratch("import-refused");
+        let seen = dir.join("gesehen.sql");
+        let script = dir.join("upload.dump");
+        std::fs::write(&script, "SELECT 1;\n\\! id > /tmp/als-postgres\n").unwrap();
+        let psql = stub(
+            &dir,
+            "psql",
+            &format!("#!/bin/sh\ncat > '{}'\n", seen.display()),
+        );
+        let runner = CommandRunner::new(&psql).with_runuser("/usr/bin/env");
+
+        let err = runner.import(&id("site_demo"), &script).unwrap_err();
+        assert!(err.to_string().contains("\\!"), "{err}");
+        assert!(!seen.exists(), "der Client wurde nicht einmal gestartet");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

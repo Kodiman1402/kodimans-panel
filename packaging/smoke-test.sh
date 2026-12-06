@@ -78,6 +78,24 @@ for needle in \
 done
 printf '  netlink, CAP_NET_ADMIN, /etc/ufw, TMPDIR and /run/mysqld are wired\n'
 
+# PostgreSQL runs every statement as `runuser -u postgres -- psql` (the cluster
+# only answers the system user `postgres`). systemd withholds CAP_SETUID from the
+# *permitted* set of a unit that combines `User=`, `NoNewPrivileges=` and
+# `PrivateDevices=`; 0.3.7 shipped without `AmbientCapabilities=`, so `systemctl
+# show` still listed cap_setuid in the bounding set while every click on
+# /databases/postgres answered "runuser: cannot set user id: Operation not
+# permitted". The bounding set cannot tell the two states apart — read the
+# effective set of the running daemon.
+step "postgres wiring"
+caps=$(awk '/^CapEff:/ {print $2}' \
+  "/proc/$(systemctl show -p MainPID --value paneld.service)/status" 2>/dev/null || true)
+[ -n "$caps" ] || fail "cannot read paneld's effective capabilities from /proc"
+# Bit 7 is CAP_SETUID.
+if [ $(( (16#$caps >> 7) & 1 )) -eq 0 ]; then
+  fail "paneld has no effective CAP_SETUID — PostgreSQL answers 'runuser: cannot set user id' (AmbientCapabilities missing?)"
+fi
+printf '  CAP_SETUID is effective, runuser -u postgres works\n'
+
 # `/etc/cron.d` and `/var/log/kodimans` are where a site's jobs and their output
 # live. `ProtectSystem=strict` makes both read-only unless the running unit
 # lists them; 0.1.14 missed that and every cron save failed with "i/o error on
@@ -358,6 +376,13 @@ PY
 # instance — and panel-web then refuses to start with "unknown field
 # `audit_keep_days`". Found on the test VM on 2.12.2026, where panel.toml ended
 # with a `[[docker_stacks.services]]` block.
+#
+# An existing `audit_keep_days` line is dropped first: `/settings` writes the
+# key into the conffile, so an acceptance that flipped the retention leaves one
+# behind and the second copy is `duplicate key \`audit_keep_days\` in document
+# root` — panel-web does not start at all. Found on the test VM on 5.12.2026
+# (a leftover `audit_keep_days = 2` from that morning). The trap restores the
+# whole file, so removing the line is undone with everything else.
 python3 - "$config" <<'PY'
 import sys
 
@@ -367,6 +392,8 @@ with open(path, encoding="utf-8") as handle:
 
 out, added = [], False
 for line in lines:
+    if line.lstrip().startswith("audit_keep_days"):
+        continue
     if not added and line.lstrip().startswith("["):
         out.append("audit_keep_days = 1")
         added = True

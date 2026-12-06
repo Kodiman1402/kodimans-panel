@@ -28,6 +28,20 @@ nginx_bin = "/usr/sbin/nginx"
 # makes the session cookie `Secure` as soon as the proxy reports HTTPS.
 trust_proxy = true
 
+# Second factor (TOTP) as a duty for admin accounts. Without this line 2FA stays
+# a recommendation; with it an admin account that has no confirmed factor can
+# only reach /account — and from there /account/2fa, where the setup lives.
+# Every other page redirects back, and API tokens of that account answer 403.
+# Operators and viewers are not affected. Deactivating the factor is refused
+# while the line is set.
+#
+# The way back in when the device is lost: remove this line (or set it to
+# false), `systemctl restart panel-web`, then set the factor up again under
+# /account/2fa. panel-web reads the value at start, so a change needs that
+# restart. Check `timedatectl` first — a clock that drifts produces codes the
+# panel will not accept.
+# require_2fa_for_admins = true
+
 # Let's Encrypt (ACME http-01). Without acme_email ACME stays disabled and
 # `tls = "acme"` is refused with `acme_not_configured`. The address and the
 # directory can also be set in the panel (/settings, admins only): paneld
@@ -40,6 +54,42 @@ trust_proxy = true
 # together; Let's Encrypt ignores them.
 # acme_eab_kid = "kid-from-the-ca"
 # acme_eab_hmac = "base64url-key-from-the-ca"
+
+# DNS-Anbieter für dns-01 (Wildcards). Steht diese Sektion, setzt das Panel die
+# TXT-Records unter `_acme-challenge` selbst, schließt den Auftrag in einem Lauf
+# ab und erneuert im Hintergrund — kein Mensch, kein zweiter Klick. Der Token
+# braucht `Zone:Read` und `DNS:Edit` und sollte auf die Zonen begrenzt sein.
+# [dns]
+# provider = "cloudflare"
+# token = "…"
+# zone = "example.com"   # nur, wenn die Zone nicht aus dem Namen folgt
+
+# Certificate Transparency: einmal am Tag fragt paneld `crt.sh`, ob es für die
+# Domains der eigenen Zertifikate Einträge gibt, die das Panel nicht bedient
+# (fremde Namen in den öffentlichen CT-Logs). Bericht: /var/lib/paneld/ct.json,
+# Karte auf /certificates, Alarm `ct:<domain>`. Standard ist an; `false` schaltet
+# jede Abfrage ab — dann startet kein Loop und die Karte erscheint nicht. Die
+# Abfrage ist rein lesend und schickt nichts außer dem Domainnamen.
+# ct_monitor = true
+
+# Verschlüsselung der Remote-Kopien (/backups/remote, Transport `rclone`).
+# Ohne `age_recipient` geht jede Kopie im Klartext an das Ziel — samt
+# Passwort-Hashes und den privaten Schlüsseln aus /etc/paneld. Mit einem
+# öffentlichen `age`-Schlüssel verschlüsselt das Panel jede Kopie vor dem
+# Upload; sie liegt dann als `<name>.age` auf dem Ziel, und der private
+# Schlüssel bleibt beim Betreiber. Die lokalen Kopien bleiben unverschlüsselt:
+# Restore-Probe, `panelctl restore-host` und das Herunterladen lesen sie.
+#   Schlüssel erzeugen (auf dem Rechner, der die Kopien zurückholen soll):
+#     age-keygen -o age-identity.txt
+#     grep 'public key:' age-identity.txt    # -> age1…
+# `age_identity` ist optional und nur für „Herunterladen“ gedacht: es macht aus
+# `<name>.age` wieder `<name>`. Liegt der private Schlüssel auf dem Host, dann
+# nicht unter /root — paneld hat `ProtectHome=yes` und sieht /root nicht;
+# /etc/paneld eignet sich (0600 root).
+# [backup]
+# age_recipient = "age1…"
+# age_identity = "/etc/paneld/age-identity.txt"
+# age_bin = "/usr/bin/age"
 
 # Retention of the audit log, in days. Without this line the log is kept
 # forever, which is the default: it is the only record of who did what.

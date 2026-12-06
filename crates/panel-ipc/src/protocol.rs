@@ -123,6 +123,23 @@ pub enum Request {
     DeployAbort {
         upload: String,
     },
+    /// Open a staging file that belongs to **no** site.
+    ///
+    /// [`Request::DeployBegin`] needs a slug because a ZIP becomes a release
+    /// *of* that site. A SQL dump has no site — restoring a panel-owned
+    /// PostgreSQL database is the first consumer. The staging area, the size
+    /// limit and the purge are the same; only the ownership check is missing,
+    /// which is why [`Request::PostgresRestore`] refuses an upload that was
+    /// opened for a site.
+    ///
+    /// The response is [`Response::UploadStarted`] with an opaque upload id.
+    UploadBegin,
+    /// Append one base64 chunk to a site-free staging file
+    /// (see [`crate::encode_upload_chunk`]).
+    UploadChunk {
+        upload: String,
+        data: String,
+    },
     /// Clone a Git repository and deploy its working tree as a new release.
     ///
     /// The daemon validates `url`/`branch` again (the web layer only pre-checks
@@ -293,6 +310,19 @@ pub enum Request {
     BackupRemove {
         file: String,
     },
+    /// The last restore probe (see [`crate::BackupProbeReport`]).
+    ///
+    /// Read-only. The report lives in `<root>/backup-probe.json` (`0600`), so
+    /// the unprivileged UI cannot read it itself; the daemon sends the verdict,
+    /// the counters and the problem lines, never file contents.
+    BackupProbe,
+    /// Start one restore probe in the background.
+    ///
+    /// Returns as soon as the job is accepted ([`Response::BackupProbeStarted`]):
+    /// the probe decompresses the website archive and must not hold the IPC
+    /// connection for that. A second request while one is running is refused
+    /// with a `busy` error instead of queueing another pass over the same files.
+    BackupProbeRun,
     /// Restore one site from a `www-YYYY-MM-DD[_HHMMSS].tgz` backup.
     ///
     /// `file` is a **name**, not a path: the daemon only accepts a plain file
@@ -436,6 +466,20 @@ pub enum Request {
     PostgresCreate {
         name: String,
     },
+    /// Create the PostgreSQL database of **one site** and its role.
+    ///
+    /// The difference to [`Request::PostgresCreate`] is where the name comes
+    /// from: the site's slug. The daemon derives `site_<stamm>` and `s_<stamm>`
+    /// with the same convention as MariaDB (`pgsql::names_for`) and refuses a
+    /// slug without a site directory — a rolled-out site is the only thing that
+    /// can own a database. The web layer stores the returned password in
+    /// `pg_databases` together with the site's id (migration 0016).
+    ///
+    /// This is the request behind „Datenbank anlegen“ for a site whose engine
+    /// is `postgres`; the MariaDB path keeps using [`Request::DatabaseCreate`].
+    PostgresCreateForSite {
+        site: String,
+    },
     /// A new password for a panel-owned PostgreSQL role.
     ///
     /// Both names are sent and checked against each other: the database must be
@@ -462,6 +506,24 @@ pub enum Request {
     /// `pg_dump` of one panel-owned database, for the download button.
     PostgresDump {
         database: String,
+    },
+    /// Restore one panel-owned database from an upload.
+    ///
+    /// The script travels the same way a site-free upload does
+    /// ([`Request::UploadBegin`], [`Request::UploadChunk`]; abort with
+    /// [`Request::DeployAbort`]) and this request commits it as SQL. The
+    /// upload must have been opened *without* a site — a dump staged for a
+    /// deploy belongs to a site and is refused here, and vice versa
+    /// [`Request::DatabaseRestore`] refuses a site-free upload.
+    ///
+    /// The daemon takes a `pg_dump` safety copy **before** it imports and
+    /// refuses the restore when that copy fails: a restore without the
+    /// previous state is a data loss waiting to happen. The upload is
+    /// consumed either way — a failed import leaves the backup name in the
+    /// error message, which is the only handle the operator has left.
+    PostgresRestore {
+        database: String,
+        upload: String,
     },
     /// Answer ping requests from outside, or stop answering them.
     ///
@@ -927,6 +989,16 @@ pub enum Request {
         kind: String,
         target: String,
     },
+    /// Read-only DNS preflight for one or more names (`/sites/<slug>/check`).
+    ///
+    /// Answers what `A`, `AAAA`, `CAA` and `MX` say, plus a traffic light:
+    /// `ok` when the name resolves and no `CAA` record forbids the CA, `warn`
+    /// when nothing could be asked, `blocked` when the order would fail. A name
+    /// is validated with the same grammar as a site domain; at most
+    /// `panel_system::domaincheck::MAX_DOMAINS` names per request.
+    DomainCheck {
+        domains: Vec<String>,
+    },
     /// Directory protection of one site (realm and user names, never hashes).
     ProtectStatus {
         slug: String,
@@ -1300,6 +1372,11 @@ pub enum Response {
         upload: String,
         max_bytes: u64,
     },
+    /// A site-free staging file was opened (see [`Request::UploadBegin`]).
+    UploadStarted {
+        upload: String,
+        max_bytes: u64,
+    },
     Deployed(DeployReport),
     GitDeployed(GitReport),
     Releases(ReleaseListReport),
@@ -1336,6 +1413,10 @@ pub enum Response {
     BackupRemoved {
         file: String,
     },
+    /// The restore probe was started; the report appears later.
+    BackupProbeStarted,
+    /// The last restore probe (see [`Request::BackupProbe`]).
+    BackupProbe(BackupProbeReport),
     /// A site was restored from a backup into a new release.
     SiteRestored(SiteRestoredReport),
     /// Host metrics for the dashboard.
@@ -1378,6 +1459,9 @@ pub enum Response {
     PostgresActivity(PostgresActivityReport),
     /// The `pg_dump` script of one panel-owned database.
     PostgresDump(PostgresDumpReport),
+    /// A panel-owned database was restored from an upload (see
+    /// [`Request::PostgresRestore`]).
+    PostgresRestored(PostgresRestoreReport),
     /// The jails after a read or a mutation (see [`Request::JailStatus`]).
     Jails(JailReport),
     /// Notification settings and the topics that are currently announced.
@@ -1466,6 +1550,8 @@ pub enum Response {
     PhpExtensions(PhpExtensionsReport),
     /// The output of one `ping`/`traceroute` (see [`Request::NetDiagnose`]).
     NetDiagnose(NetProbeReport),
+    /// The DNS preflight of a site's domains (see [`Request::DomainCheck`]).
+    DomainCheck(DomainCheckReport),
     /// Directory protection of one site, after a read or a mutation.
     Protect(ProtectReport),
     /// The project unit of one site (see [`Request::ProjectStatus`]).
@@ -1807,6 +1893,29 @@ pub struct SiteStatsHistoryReport {
     pub stored_days: usize,
     /// True when the file does not exist (yet).
     pub missing: bool,
+    /// Bytes the site served in the calendar month the daemon is in, summed
+    /// over the stored days of that month.
+    ///
+    /// Deliberately not summed from `days`: the window hangs off the newest
+    /// stored day, a quota off the calendar. A `days=7` view of a site that
+    /// was quiet since November would otherwise report November's traffic as
+    /// this month's. `0` when the answer comes from a daemon that predates
+    /// the field.
+    #[serde(default)]
+    pub month_bytes: u64,
+    /// `YYYY-MM` of [`SiteStatsHistoryReport::month_bytes`].
+    #[serde(default)]
+    pub month: String,
+    /// Stored days the month covers — `1` on the first of the month.
+    #[serde(default)]
+    pub month_days: u32,
+    /// Monthly allowance the daemon has on file for the site, in bytes.
+    ///
+    /// `None` is unlimited. It is the daemon's copy (`<stats>/<slug>.quota`),
+    /// not the database row: the page compares them and shows a hint when they
+    /// drifted apart, which is what a failed apply looks like.
+    #[serde(default)]
+    pub quota_bytes: Option<u64>,
 }
 
 /// One SSH directive set in [`SshReport`].
@@ -2088,6 +2197,44 @@ pub struct NetProbeReport {
     pub timed_out: bool,
     /// The output was longer than the daemon's cap and was cut.
     pub truncated: bool,
+}
+
+/// Result of [`Request::DomainCheck`].
+///
+/// One report per name, in the order the names were asked for. `available` is
+/// `false` when the host has no resolver at all — the page then explains that
+/// nothing could be checked instead of painting every domain red.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainCheckReport {
+    /// CA identity the `CAA` records were compared against
+    /// (`letsencrypt.org`).
+    pub caa_identity: String,
+    pub available: bool,
+    /// Why nothing could be checked, when `available` is `false`.
+    pub note: Option<String>,
+    pub domains: Vec<DomainStatusReport>,
+}
+
+/// What the DNS preflight found out about one name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainStatusReport {
+    /// The name as checked, without `*.` and without the final dot.
+    pub domain: String,
+    /// `ok`, `warn` or `blocked`.
+    pub light: String,
+    /// Why it is red, in words the page shows as-is.
+    pub reason: Option<String>,
+    pub a: Vec<String>,
+    pub aaaa: Vec<String>,
+    /// Zone-file spelling (`0 issue "letsencrypt.org"`), already from the zone
+    /// that owns the records.
+    pub caa: Vec<String>,
+    /// Zone the `CAA` lookup stopped at, when it found a record.
+    pub caa_zone: Option<String>,
+    /// `10 mail.example.com`, sorted by preference.
+    pub mx: Vec<String>,
+    /// Everything else worth knowing, in the order it was found.
+    pub notes: Vec<String>,
 }
 
 /// Result of [`Request::PhpExtensions`] and [`Request::PhpExtensionInstall`].
@@ -2639,8 +2786,16 @@ pub struct RemoteBackupReport {
     pub missing: Vec<String>,
     /// The file the last call uploaded.
     pub uploaded: Option<String>,
-    /// The file the last call downloaded into the local directory.
+    /// The file the last call downloaded into the local directory. An
+    /// encrypted copy that was decrypted on the way in appears with its plain
+    /// name — that is the name the restore path knows.
     pub downloaded: Option<String>,
+    /// `true` when that download is still encrypted: the local directory then
+    /// holds `<name>.age`, which no restore path reads.
+    pub downloaded_encrypted: bool,
+    /// The `age` recipient every upload is encrypted for. `None` means the
+    /// copies travel plaintext. A public key, not a secret.
+    pub encrypted: Option<String>,
 }
 
 /// One SFTP account in a [`SftpReport`].
@@ -2836,10 +2991,79 @@ pub struct CertificateReport {
 }
 
 /// Result of `Request::CertificateList`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CertificateListReport {
     /// Report of every site certificate, the most urgent first.
     pub certs: Vec<CertificateReport>,
+    /// The last Certificate-Transparency round (`crt.sh`).
+    ///
+    /// `None` when the monitor is switched off (`ct_monitor = false` in
+    /// `panel.toml`) or when the daemon has no certificate to ask about yet.
+    /// Sending "never ran" as `Some` with an empty list keeps the two apart on
+    /// the page: an empty list is a checked host, `None` is a host that does
+    /// not check.
+    #[serde(default)]
+    pub ct: Option<CtReport>,
+}
+
+/// Verdict of one domain in the Certificate-Transparency report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CtState {
+    /// Entries exist and every host they name is one the panel serves.
+    #[default]
+    Ok,
+    /// At least one entry names a host the panel's own pair does not cover.
+    Foreign,
+    /// The query failed; `detail` says why.
+    Error,
+}
+
+/// What the CT monitor found for one domain.
+///
+/// A record of a third-party mirror: `entries` counts the certificates
+/// `crt.sh` lists for the name (after the substring filter), `foreign` names up
+/// to five hosts from those entries that the panel's own certificate does not
+/// serve. Nothing here blocks anything — it is a hint for a human.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CtDomain {
+    /// The name that was queried (no `*.`, no `www.`).
+    pub domain: String,
+    /// Slugs whose certificate covers this name.
+    pub slugs: Vec<String>,
+    pub state: CtState,
+    /// Certificates the mirror lists for this name.
+    pub entries: usize,
+    /// Distinct issuers, at most three.
+    pub issuers: Vec<String>,
+    /// `notAfter` of the newest entry, as the mirror sends it.
+    pub newest: Option<String>,
+    /// Hosts from CT entries that the panel's own pair does not cover.
+    pub foreign: Vec<String>,
+    /// One sentence: what was found, or why the query failed.
+    pub detail: String,
+}
+
+/// The last Certificate-Transparency round.
+///
+/// `at` is `None` when the monitor never completed a round, which is a state
+/// and not an error. `stale` is computed by the daemon against the report's own
+/// age, so the page does not have to own the threshold.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CtReport {
+    /// Unix seconds of the last round, `None` when there was none.
+    pub at: Option<i64>,
+    /// The last round is older than `stale_secs`.
+    #[serde(default)]
+    pub stale: bool,
+    /// Age at which a report stops counting as evidence.
+    pub stale_secs: i64,
+    /// How often a round is due.
+    pub interval_secs: i64,
+    /// One entry per queried domain, alphabetically.
+    pub domains: Vec<CtDomain>,
+    /// Set when no domain could be queried (no network, mirror down).
+    pub error: Option<String>,
 }
 
 /// Which part of the panel a backup file holds.
@@ -2886,6 +3110,66 @@ pub struct BackupListReport {
     pub missing: bool,
     /// Newest first.
     pub entries: Vec<BackupEntry>,
+}
+
+/// Verdict on one part of the backup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupProbeStatus {
+    /// Read completely and consistent.
+    Ok,
+    /// Present, but something is wrong with it.
+    Failed,
+    /// No file of this kind is in the directory.
+    Missing,
+}
+
+/// One part of the backup and what the probe made of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupProbePart {
+    pub kind: BackupKind,
+    /// File name that was read, `None` when the part is missing.
+    pub file: Option<String>,
+    pub status: BackupProbeStatus,
+    /// One sentence: what was checked, or why it failed.
+    pub detail: String,
+}
+
+/// Result of `Request::BackupProbe`.
+///
+/// `at` is `None` when the probe never ran — a fresh install has no backup to
+/// probe, which is a state and not an error. `stale_secs` travels with the
+/// report so the page can say "older than eight days" without owning the
+/// threshold, and `running` is set while a probe holds the lock.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupProbeReport {
+    /// Unix seconds of the last run, `None` when there was none.
+    pub at: Option<i64>,
+    /// True when the last run found nothing to complain about.
+    pub ok: bool,
+    pub duration_secs: u64,
+    /// Directory that was probed.
+    pub dir: String,
+    /// A probe is running right now.
+    #[serde(default)]
+    pub running: bool,
+    /// Age at which the last run stops counting as evidence.
+    #[serde(default)]
+    pub stale_secs: i64,
+    /// One entry per part, in the order of the page.
+    pub parts: Vec<BackupProbePart>,
+    /// Sites with an active release in the website archive.
+    pub sites: usize,
+    /// Sites whose active release was compared with a manifest.
+    pub releases: usize,
+    /// Files whose SHA-256 matched.
+    pub files: usize,
+    /// Bytes of those files.
+    pub bytes: u64,
+    /// Sites skipped on purpose (no manifest, no `current`).
+    pub skipped: usize,
+    /// What went wrong, up to the daemon's own cap.
+    pub problems: Vec<String>,
 }
 
 /// Result of `Request::SystemStats`.
@@ -3275,6 +3559,40 @@ pub struct CronRunReport {
     pub code: i32,
     /// UTC timestamp (`2026-12-01T03:00:00Z`); empty for older log lines.
     pub at: String,
+    /// Start stamp of the same run, when the wrapper recorded one.
+    #[serde(default)]
+    pub started: Option<String>,
+    /// Seconds the run took, when start and end are both known.
+    #[serde(default)]
+    pub duration_secs: Option<i64>,
+}
+
+/// What the daemon knows about one job beyond the file: its newest run, how
+/// often it failed in a row and whether it is running right now.
+///
+/// A list parallel to [`CronListReport::jobs`], not a field of
+/// [`CronJobReport`]: the job list is the file, this is the observation, and a
+/// page may show one without the other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronJobStateReport {
+    pub name: String,
+    /// Newest finished run, if the log has one.
+    #[serde(default)]
+    pub last: Option<CronRunReport>,
+    /// Runs in a row that ended with a non-zero code, counting from the newest.
+    pub failures: u32,
+    /// How many seconds the current run has been going; `None` means "not
+    /// running". The daemon computes the age, the page only prints it.
+    #[serde(default)]
+    pub running_for_secs: Option<i64>,
+    /// Age of the newest finished run in seconds; `None` when there is none or
+    /// its stamp is unreadable.
+    #[serde(default)]
+    pub last_age_secs: Option<i64>,
+    /// Stamp of the start whose end never came and whose lock is free: the
+    /// process died mid-run.
+    #[serde(default)]
+    pub aborted: bool,
 }
 
 /// Result of `Request::SystemCronList` and of every system-cron mutation.
@@ -3302,6 +3620,11 @@ pub struct CronListReport {
     pub user: String,
     /// Jobs in file order.
     pub jobs: Vec<CronJobReport>,
+    /// The same jobs as the log and the locks see them, in the same order.
+    /// Empty when the daemon could not read the log — the page then shows the
+    /// jobs without a verdict instead of an error.
+    #[serde(default)]
+    pub states: Vec<CronJobStateReport>,
 }
 
 /// One rule the panel manages, as shown in the firewall table.
@@ -3419,7 +3742,8 @@ pub struct PostgresDatabaseReport {
     pub bytes: u64,
 }
 
-/// Result of `Request::PostgresCreate` and `Request::PostgresRotate`.
+/// Result of `Request::PostgresCreate`, `Request::PostgresCreateForSite` and
+/// `Request::PostgresRotate`.
 ///
 /// The password is part of the answer exactly once: the page writes it into
 /// `pg_databases` and shows it there, like the MariaDB credentials.
@@ -3479,6 +3803,18 @@ pub struct PostgresDumpReport {
     /// The script `pg_dump` wrote (`--no-owner --no-acl`, so it fits a fresh
     /// database where the roles of that day may not exist any more).
     pub script: String,
+}
+
+/// Result of `Request::PostgresRestore`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostgresRestoreReport {
+    /// Database name (`site_<stem>`).
+    pub database: String,
+    /// File name of the safety copy in the daemon's dump directory, so the
+    /// operator can put the previous state back if the dump was the wrong one.
+    pub backup: String,
+    /// Size of the imported script in bytes.
+    pub bytes: u64,
 }
 
 /// Result of `Request::JailStatus` and of every fail2ban mutation.
@@ -3980,10 +4316,26 @@ mod tests {
                 schedule: "0 3 * * *".into(),
                 command: "php artisan schedule:run".into(),
             }],
+            states: vec![CronJobStateReport {
+                name: "nightly".into(),
+                last: Some(CronRunReport {
+                    name: "nightly".into(),
+                    code: 1,
+                    at: "2026-12-01T03:00:00Z".into(),
+                    started: Some("2026-12-01T02:59:48Z".into()),
+                    duration_secs: Some(12),
+                }),
+                failures: 2,
+                running_for_secs: None,
+                last_age_secs: Some(3_600),
+                aborted: false,
+            }],
         });
         let json = serde_json::to_value(&jobs).unwrap();
         assert_eq!(json["status"], "cron_jobs");
         assert_eq!(json["data"]["jobs"][0]["name"], "nightly");
+        assert_eq!(json["data"]["states"][0]["failures"], 2);
+        assert_eq!(json["data"]["states"][0]["last"]["duration_secs"], 12);
         assert_eq!(serde_json::from_value::<Response>(json).unwrap(), jobs);
 
         let saved = Response::CronSaved {
@@ -4011,6 +4363,7 @@ mod tests {
             log: "/var/log/kodimans/frisch.cron.log".into(),
             user: "www-data".into(),
             jobs: Vec::new(),
+            states: Vec::new(),
         });
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["data"]["jobs"], serde_json::json!([]));
@@ -4619,6 +4972,7 @@ mod tests {
         };
         let response = Response::Certificates(CertificateListReport {
             certs: vec![report.clone()],
+            ..CertificateListReport::default()
         });
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["status"], "certificates");
@@ -4846,6 +5200,84 @@ mod tests {
         assert_eq!(serde_json::from_value::<Response>(json).unwrap(), removed);
     }
 
+    /// The probe is two requests: reading the report and starting a run. Both
+    /// carry no arguments, so a client cannot ask for a different directory.
+    #[test]
+    fn backup_probe_requests_and_report_round_trip() {
+        for (request, method) in [
+            (Request::BackupProbe, "backup_probe"),
+            (Request::BackupProbeRun, "backup_probe_run"),
+        ] {
+            let json = serde_json::to_value(&request).unwrap();
+            assert_eq!(json, serde_json::json!({ "method": method }));
+            assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
+        }
+
+        let started = Response::BackupProbeStarted;
+        let json = serde_json::to_value(&started).unwrap();
+        assert_eq!(json["status"], "backup_probe_started");
+        assert_eq!(serde_json::from_value::<Response>(json).unwrap(), started);
+
+        let report = BackupProbeReport {
+            at: Some(1_796_000_000),
+            ok: false,
+            duration_secs: 7,
+            dir: "/var/backups/kodimans-panel".into(),
+            running: true,
+            stale_secs: 8 * 86_400,
+            parts: vec![
+                BackupProbePart {
+                    kind: BackupKind::Database,
+                    file: Some("panel-2026-12-05.db".into()),
+                    status: BackupProbeStatus::Ok,
+                    detail: "Kopf und Größe stimmen".into(),
+                },
+                BackupProbePart {
+                    kind: BackupKind::NginxSites,
+                    file: None,
+                    status: BackupProbeStatus::Missing,
+                    detail: "keine Sicherung".into(),
+                },
+            ],
+            sites: 2,
+            releases: 1,
+            files: 7,
+            bytes: 4096,
+            skipped: 1,
+            problems: vec!["nginx-Sites fehlt".into()],
+        };
+        let response = Response::BackupProbe(report);
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["status"], "backup_probe");
+        assert_eq!(json["data"]["parts"][0]["status"], "ok");
+        assert_eq!(json["data"]["parts"][1]["status"], "missing");
+        assert_eq!(json["data"]["parts"][1]["file"], serde_json::Value::Null);
+        assert_eq!(json["data"]["running"], true);
+        assert_eq!(serde_json::from_value::<Response>(json).unwrap(), response);
+    }
+
+    /// An unknown verdict must not decode into the nearest variant.
+    #[test]
+    fn an_unknown_probe_status_is_rejected() {
+        let json = serde_json::json!({
+            "status": "backup_probe",
+            "data": {
+                "at": null,
+                "ok": false,
+                "duration_secs": 0,
+                "dir": "/var/backups/kodimans-panel",
+                "parts": [{ "kind": "database", "file": null, "status": "skipped", "detail": "" }],
+                "sites": 0,
+                "releases": 0,
+                "files": 0,
+                "bytes": 0,
+                "skipped": 0,
+                "problems": []
+            }
+        });
+        assert!(serde_json::from_value::<Response>(json).is_err());
+    }
+
     /// A client shows the kind, so an unknown one must not decode silently.
     #[test]
     fn an_unknown_backup_kind_is_rejected() {
@@ -5032,14 +5464,19 @@ mod tests {
                 modified: Some("2026-12-01T03:00:00Z".into()),
             }],
             missing: vec!["www-2026-11-30.tgz".into()],
-            uploaded: Some("panel-2026-12-01.db".into()),
-            downloaded: None,
+            uploaded: Some("panel-2026-12-01.db.age".into()),
+            downloaded: Some("panel-2026-12-01.db".into()),
+            downloaded_encrypted: false,
+            encrypted: Some(
+                "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p".into(),
+            ),
         };
         let response = Response::RemoteBackup(report.clone());
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["status"], "remote_backup");
         assert_eq!(json["data"]["target"], "s3:bucket/kodimans");
-        assert_eq!(json["data"]["uploaded"], "panel-2026-12-01.db");
+        assert_eq!(json["data"]["uploaded"], "panel-2026-12-01.db.age");
+        assert_eq!(json["data"]["encrypted"], report.encrypted.clone().unwrap());
         assert_eq!(serde_json::from_value::<Response>(json).unwrap(), response);
         assert_eq!(Request::RemoteBackupStatus, Request::RemoteBackupStatus);
     }
@@ -5482,5 +5919,53 @@ mod tests {
         assert_eq!(json["status"], "security");
         assert_eq!(json["data"]["checks"][0]["level"], "critical");
         assert_eq!(serde_json::from_value::<Response>(json).unwrap(), response);
+    }
+
+    #[test]
+    fn a_domain_check_travels_with_its_traffic_light() {
+        let request = Request::DomainCheck {
+            domains: vec!["example.com".into(), "*.example.com".into()],
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["method"], "domain_check");
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
+
+        let response = Response::DomainCheck(DomainCheckReport {
+            caa_identity: "letsencrypt.org".into(),
+            available: true,
+            note: None,
+            domains: vec![DomainStatusReport {
+                domain: "example.com".into(),
+                light: "blocked".into(),
+                reason: Some("CAA verbietet `letsencrypt.org` (`issue` nennt: pki.goog)".into()),
+                a: vec!["203.0.113.7".into()],
+                aaaa: Vec::new(),
+                caa: vec!["0 issue \"pki.goog\"".into()],
+                caa_zone: Some("example.com".into()),
+                mx: vec!["10 mail.example.com".into()],
+                notes: vec!["Kein CAA-Record".into()],
+            }],
+        });
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["status"], "domain_check");
+        assert_eq!(json["data"]["domains"][0]["light"], "blocked");
+        assert_eq!(serde_json::from_value::<Response>(json).unwrap(), response);
+    }
+
+    /// The site-bound create carries a slug, not a name: the daemon derives
+    /// both identifiers itself, so a request cannot name a database the site
+    /// does not own.
+    #[test]
+    fn postgres_create_for_a_site_needs_the_slug() {
+        let request = Request::PostgresCreateForSite {
+            site: "demo".into(),
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["method"], "postgres_create_for_site");
+        assert_eq!(json["params"]["site"], "demo");
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
+
+        let json = serde_json::json!({ "method": "postgres_create_for_site", "params": {} });
+        assert!(serde_json::from_value::<Request>(json).is_err());
     }
 }

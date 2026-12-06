@@ -25,6 +25,7 @@ destroy-vm.sh ──qm──▶ VM + Snippet löschen
 | `verify-vm.sh` | in der VM (root) | Zustandsbericht: Package/Binaries, Units enabled+aktiv, failed Units, Rechte, UI hinter nginx, Timer, Firewall, `panelctl uptime` — Exit 1 bei Fehlern |
 | `uptime-drill.sh` | in der VM (root) | **zerstört absichtlich**: killt eine Unit (Default `nginx.service`), wartet bis `panelctl uptime` sie als `failed` meldet, startet sie wieder und wartet auf `active`; `trap` stellt die Unit auch bei Abbruch wieder her |
 | `acceptance-web.sh` | in der VM (oder von außen) | spielt die drei Wege, die eine angemeldete Sitzung brauchen: Registry-Login/-Logout, Daemon-Einstellungen mit und ohne Änderung, Firewall-Regel ohne Port. Passwort aus einer Datei (`0600`), nie als Argument; ohne `--firewall` ändert es nichts |
+| `acceptance-postgres-idempotent.sh` | in der VM (root) | klickt „Anlegen“ auf `/databases/postgres` zweimal und einmal gegen einen `NOLOGIN`-Rollenrest: prüft 303, genau eine Datenbank, das angezeigte Passwort gegen den echten Server und räumt Paar und Konto wieder ab (`--keep` behält die Datenbank) |
 | `destroy-vm.sh` | Proxmox-Host (root) | VM inklusive Disks und Snippet entfernen |
 | `cloud-init/user-data.tmpl` | – | Vorlage: User `ubuntu`, SSH-Keys, Pakete, `qemu-guest-agent` |
 
@@ -259,6 +260,55 @@ qm reboot 902
 ssh -i ~/.ssh/panel-test-key deploy@<vm-ip> \
   'sudo bash /tmp/verify-vm.sh --require ufw,panel-backup.timer'
 ```
+
+## 9. Wiederholbares Anlegen (PostgreSQL)
+
+Das Anlegen einer PostgreSQL-Datenbank ist seit Welle 25 eine Reparatur: ein
+zweiter Klick auf „Anlegen“ legt nichts doppelt an, sondern setzt `LOGIN` und
+das Passwort erneut (`SELECT format(…) WHERE NOT EXISTS (…) \gexec` plus
+`ALTER ROLE`). Dass das auf einem **echten** Cluster gilt und nicht nur im
+Skript-Text, prüft `acceptance-postgres-idempotent.sh`:
+
+```bash
+# in der VM, als root; ein PostgreSQL-Cluster muss laufen
+sudo apt install postgresql                 # falls noch nicht vorhanden
+sudo ./packaging/proxmox/acceptance-postgres-idempotent.sh
+# liefert die Site ein eigenes Zertifikat aus (Panel leitet /login auf https um),
+# dann gegen die TLS-Adresse und mit -k für das self-signed Zertifikat:
+sudo ./packaging/proxmox/acceptance-postgres-idempotent.sh \
+  --web-base https://127.0.0.1 --insecure
+```
+
+Das Skript legt dafür einen temporären Admin (`accept-w25`) mit Argon2id-Hash
+aus PHP an — das Passwort steht nie in `argv` —, meldet sich wie ein Browser an
+(CSRF-Cookie plus Formularfeld) und klickt dreimal:
+
+1. `name=w25accept` → 303, `pg_database` listet `site_w25accept` genau einmal,
+   `s_w25accept` kann sich mit dem Passwort aus `panel.db` über TCP anmelden.
+2. derselbe Klick → **303 statt 422** (vorher: `role already exists` aus
+   `ON_ERROR_STOP=1`), immer noch genau eine Datenbank, und das neue Passwort
+   trägt.
+3. `ALTER ROLE s_w25accept NOLOGIN` → erneuter Klick → `rolcanlogin` steht
+   wieder auf `t`, das Passwort des letzten Klicks trägt.
+
+Der Lauf vom 5.12.2026 ergab **23 Prüfungen ohne Fehlschlag** (dreimal
+wiederholt: erst ohne, dann mit `--keep`, dann wieder ohne — der dritte Lauf
+räumt den Bestand des `--keep`-Laufs mit ab), ein zweiter Lauf gegen das
+**installierte 0.3.8-Paket** aus dem Gastbau dasselbe Ergebnis, und einen Befund
+außerhalb des Skripts: `paneld.service` trug kein
+`AmbientCapabilities=CAP_SETUID CAP_SETGID`. systemd nimmt einem Unit mit
+`User=`, `NoNewPrivileges=` und `PrivateDevices=` den `cap_setuid` aus dem
+*permitted* Set, obwohl er im Bounding Set bleibt — `systemctl show` sah
+unauffällig aus, und der erste Klick antwortete mit 422 „runuser: cannot set
+user id: Operation not permitted“. Das Skript prüft das jetzt im Pre-flight
+(`/proc/<paneld>/status`, Bit 7) und nennt die fehlende Zeile; die Unit trägt
+sie, und der Smoke-Test liest sie ebenfalls zurück.
+
+Danach Gegenprobe: MariaDB kennt `site_w25accept` nicht (die Engine-Wahl bleibt
+getrennt), und `audit_log` hat drei `postgres_create`-Zeilen. Ohne `--keep`
+räumt der `trap` Paar, Konto und `pg_databases`-Zeile wieder ab. Das Skript ist
+kein Teil von `push-and-test.sh`: es braucht einen Cluster, den die VM nicht
+mitbringt, und ein Administratorpasswort, das es sich selbst gibt.
 
 ## Troubleshooting
 

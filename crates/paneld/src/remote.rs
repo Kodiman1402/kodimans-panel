@@ -26,6 +26,8 @@ fn report(remote: &panel_system::RemoteReport) -> RemoteBackupReport {
         missing: remote.missing.clone(),
         uploaded: remote.uploaded.clone(),
         downloaded: remote.downloaded.clone(),
+        downloaded_encrypted: remote.downloaded_encrypted,
+        encrypted: remote.encrypted.clone(),
     }
 }
 

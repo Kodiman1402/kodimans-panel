@@ -4,14 +4,23 @@
 //! generates the password; this module stores what came back, shows it and asks
 //! for confirmation before a `DROP DATABASE`. Reading the page shows
 //! credentials, so it is limited to roles that may write.
+//!
+//! Seit Welle 24 führt „Datenbank anlegen“ **nicht** mehr fest nach MariaDB:
+//! die Engine der Site (`sites.database_engine`) entscheidet. Ein PostgreSQL
+//! gebundenes Projekt bekommt `site_<stamm>`/`s_<stamm>` über
+//! `Request::PostgresCreateForSite`, die Zeile landet mit der Site in
+//! `pg_databases`, und der Betreiber sieht das Passwort auf der
+//! PostgreSQL-Seite. Alles andere auf dieser Seite (Passwortwechsel, Löschen,
+//! Dump, Restore) bleibt MariaDB — es verwaltet vorhandene Datenbanken.
 
 use std::net::SocketAddr;
+use std::str::FromStr;
 
 use axum::extract::{ConnectInfo, Extension, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Form;
-use panel_core::Slug;
+use panel_core::{DatabaseEngine, Slug};
 use panel_ipc::{Request, Response as IpcResponse};
 use serde::Deserialize;
 
@@ -177,6 +186,14 @@ pub async fn create(
         Err(response) => return *response,
     };
 
+    // Die Engine der Site entscheidet, wohin „anlegen“ führt. Der Slug bleibt
+    // derselbe, die Namen leitet in beiden Fällen der Daemon ab.
+    if DatabaseEngine::from_str(&site.database_engine).unwrap_or_default()
+        == DatabaseEngine::Postgres
+    {
+        return create_postgres(&state, &session, &ip, &slug, &site).await;
+    }
+
     match state::call(
         &state,
         &Request::DatabaseCreate {
@@ -215,6 +232,70 @@ pub async fn create(
             .await
         }
         Err(error) if error.is_unavailable() => super::daemon_down(&state, &session, &error),
+        Err(error) => internal_error(&anyhow::anyhow!(error.message())),
+    }
+}
+
+/// „Anlegen“ für eine Site, die an PostgreSQL gebunden ist.
+///
+/// Die Namen kommen aus dem Slug (im Daemon), die Zeile bekommt die Site-Id —
+/// damit ist auf der PostgreSQL-Seite sichtbar, wem die Datenbank gehört. Das
+/// Passwort steht danach auf dieser Seite, nicht in der MariaDB-Tabelle.
+async fn create_postgres(
+    state: &AppState,
+    session: &state::Session,
+    ip: &str,
+    slug: &Slug,
+    site: &Site,
+) -> Response {
+    match state::call(
+        state,
+        &Request::PostgresCreateForSite {
+            site: slug.as_str().to_string(),
+        },
+    )
+    .await
+    {
+        Ok(IpcResponse::PostgresCreated(report)) => {
+            if let Err(err) = state
+                .db
+                .save_pg_database(
+                    &report.database,
+                    &report.role,
+                    &report.password,
+                    Some(site.id),
+                    unix_now(),
+                )
+                .await
+            {
+                return internal_error(&err);
+            }
+            audit(
+                state,
+                &session.user.username,
+                "postgres_site_create",
+                Some(slug.as_str()),
+                Some(&report.database),
+                ip,
+            )
+            .await;
+            redirect("/databases/postgres?ok=created")
+        }
+        Ok(other) => {
+            tracing::error!(?other, "unexpected PostgresCreateForSite response");
+            internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
+        }
+        Err(DaemonError::Remote(error)) => {
+            render(
+                state,
+                session,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                None,
+                Some(&error.message),
+            )
+            .await
+        }
+        Err(error) if error.is_unavailable() => super::daemon_down(state, session, &error),
         Err(error) => internal_error(&anyhow::anyhow!(error.message())),
     }
 }

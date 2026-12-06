@@ -231,6 +231,109 @@ impl History {
     }
 }
 
+/// One calendar month of a site's stored traffic.
+///
+/// The reference is the *asked-for* month (usually today), not the newest
+/// stored day: a monthly allowance starts at zero on the first of the month,
+/// while the statistics window deliberately hangs off the newest day. Both
+/// are wanted, and confusing them would make a quiet site look like it used
+/// last month's traffic.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Month {
+    pub year: u16,
+    pub month: u8,
+    /// Response bodies of the month, in bytes.
+    pub bytes: u64,
+    /// Requests of the month (shown next to the bytes).
+    pub requests: u64,
+    /// Stored days of the month. A month that started two days ago has two,
+    /// and the page says so instead of implying a full month.
+    pub days: u32,
+}
+
+impl Month {
+    /// `2026-12`
+    pub fn label(&self) -> String {
+        format!("{:04}-{:02}", self.year, self.month)
+    }
+
+    /// Bytes of the month as a share of `quota`, in percent.
+    ///
+    /// More than 100 is possible and stays visible: a site that overshot by
+    /// 40 % is a different conversation than one at 101 %. A quota of zero is
+    /// the caller's bug — it has no share and is answered with 0 instead of a
+    /// division by zero.
+    pub fn share(&self, quota: u64) -> u32 {
+        if quota == 0 {
+            return 0;
+        }
+        u32::try_from(self.bytes.saturating_mul(100) / quota).unwrap_or(u32::MAX)
+    }
+
+    /// Whether the month has seen any traffic at all.
+    pub fn is_empty(&self) -> bool {
+        self.bytes == 0 && self.requests == 0
+    }
+}
+
+/// Sum the stored days that fall into the calendar month of `today`.
+pub fn month(records: &[DayRecord], today: Day) -> Month {
+    let mut sum = Month {
+        year: today.year,
+        month: today.month,
+        ..Month::default()
+    };
+
+    for record in records
+        .iter()
+        .filter(|record| record.day.year == today.year && record.day.month == today.month)
+    {
+        sum.bytes = sum.bytes.saturating_add(record.bytes);
+        sum.requests = sum.requests.saturating_add(record.requests);
+        sum.days += 1;
+    }
+
+    sum
+}
+
+/// The monthly allowance stored in `<stats>/<slug>.quota`, if any.
+///
+/// A missing file, a hand-edited line and a stored `0` all mean "unlimited".
+/// The daemon must not turn a damaged copy into a limit of zero that alarms
+/// forever; the page shows the database row, which stays the truth.
+pub fn read_quota(path: &Path) -> Option<u64> {
+    let raw = fs::read_to_string(path).ok()?;
+    let bytes: u64 = raw.trim().parse().ok()?;
+    (bytes > 0).then_some(bytes)
+}
+
+/// Write (or with `None`/`0`, remove) the monthly allowance file.
+///
+/// One number and a newline, `0600` and atomic like the history writer: the
+/// alert scan may read the file while a save is running, and half a number is
+/// a wrong limit. Removing a file that is not there is not an error — clearing
+/// an allowance twice is not a failure.
+pub fn write_quota(path: &Path, bytes: Option<u64>) -> std::io::Result<()> {
+    match bytes.filter(|bytes| *bytes > 0) {
+        Some(bytes) => {
+            use std::os::unix::fs::PermissionsExt;
+
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let tmp = path.with_extension("quota.tmp");
+            fs::write(&tmp, format!("{bytes}\n"))?;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+            fs::rename(&tmp, path)
+        }
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        },
+    }
+}
+
 /// The last `days` calendar days of `records`, relative to its newest day.
 ///
 /// The reference is the newest *stored* day for the same reason the statistics
@@ -414,6 +517,87 @@ mod tests {
         assert!(window(&[], 30).is_empty());
         // 0 would be an empty window; one day is the smallest useful answer.
         assert_eq!(window(&records, 0).len(), 1);
+    }
+
+    #[test]
+    fn the_month_sums_only_the_calendar_month_of_the_asked_day() {
+        let records = [
+            record("2026-11-30", 5, 2),
+            record("2026-12-01", 2, 1),
+            record("2026-12-02", 3, 2),
+        ];
+
+        let december = month(&records, day("2026-12-31"));
+        assert_eq!(december.label(), "2026-12");
+        assert_eq!(december.days, 2);
+        assert_eq!(december.requests, 5);
+        // `record` stores `requests * 100` bytes.
+        assert_eq!(december.bytes, 500);
+        assert_eq!(december.share(1000), 50);
+        assert_eq!(december.share(0), 0, "a quota of zero has no share");
+        assert!(!december.is_empty());
+
+        // The 30th of November is one day back and still November.
+        let november = month(&records, day("2026-11-15"));
+        assert_eq!(november.label(), "2026-11");
+        assert_eq!(november.days, 1);
+        assert_eq!(november.requests, 5);
+
+        // The same month one year later has no stored days — exactly what the
+        // first day of a month looks like.
+        let next_year = month(&records, day("2027-12-01"));
+        assert_eq!(next_year.days, 0);
+        assert!(next_year.is_empty());
+
+        // Overshooting stays visible instead of being capped at 100.
+        let december = month(&records, day("2026-12-01"));
+        assert_eq!(december.bytes, 500);
+        assert_eq!(december.share(500), 100);
+        assert_eq!(december.share(250), 200);
+    }
+
+    #[test]
+    fn a_window_and_a_month_are_different_questions() {
+        // The window hangs off the newest stored day, the month off the day
+        // that was asked for. A site that went quiet in November must not look
+        // like it used that traffic in December.
+        let records = [record("2026-11-28", 4, 1)];
+
+        assert_eq!(window(&records, 7).len(), 1);
+        assert_eq!(month(&records, day("2026-12-01")).days, 0);
+        assert_eq!(month(&records, day("2026-11-30")).days, 1);
+    }
+
+    #[test]
+    fn the_quota_file_survives_a_damaged_line_and_clears_by_removal() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/demo.quota");
+        assert_eq!(read_quota(&path), None, "a missing file is unlimited");
+
+        write_quota(&path, Some(5 * 1024 * 1024 * 1024)).unwrap();
+        assert_eq!(read_quota(&path), Some(5 * 1024 * 1024 * 1024));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "5368709120\n");
+
+        // A hand-edited or truncated copy is "unlimited", never a limit of 0
+        // that would alarm on every scan.
+        std::fs::write(&path, "kaputt\n").unwrap();
+        assert_eq!(read_quota(&path), None);
+        std::fs::write(&path, "0\n").unwrap();
+        assert_eq!(read_quota(&path), None);
+
+        // Clearing removes the file; clearing twice is not an error, and a
+        // stored zero is not a quota either.
+        write_quota(&path, None).unwrap();
+        assert!(!path.exists());
+        write_quota(&path, None).unwrap();
+        write_quota(&path, Some(0)).unwrap();
+        assert!(!path.exists(), "zero is not a quota");
     }
 
     #[test]

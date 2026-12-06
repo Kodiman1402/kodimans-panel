@@ -87,6 +87,15 @@ pub struct Site {
     /// The project unit this site runs (Node/Python/Go); `None` for a static
     /// site and for a plain reverse proxy (migration 0010).
     pub project: Option<panel_core::AppProject>,
+    /// Monthly traffic allowance in bytes (migration 0015); `None` is
+    /// unlimited. The daemon keeps its own copy in `<stats>/<slug>.quota` for
+    /// the alert scan; this column is the value the form edits.
+    pub quota_bytes: Option<u64>,
+    /// `mariadb` or `postgres` (migration 0016). Decides which engine
+    /// "Datenbank anlegen" uses for this site. The stored text is passed
+    /// through `DatabaseEngine::from_str` where it is used, so a hand-edited
+    /// value the parser does not know reads as `mariadb`.
+    pub database_engine: String,
 }
 
 /// One MariaDB database the panel created for a site.
@@ -105,9 +114,11 @@ pub struct SiteDatabase {
 
 /// One PostgreSQL database the panel created (see `migrations/0012`).
 ///
-/// Not tied to a site: the role lives in the whole cluster and the database is
-/// not a resource of `/var/www/<slug>`. The row is what makes a database
-/// *panel-owned* — the page drops only what it can show here.
+/// Not necessarily tied to a site: PostgreSQL roles are cluster-wide and a
+/// database does not have to be a resource of `/var/www/<slug>`. Since
+/// migration 0016 a database the panel created *for* a site carries that site's
+/// id; the row is what makes a database *panel-owned* — the page drops only what
+/// it can show here, and the site column says whose database it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgDatabase {
     pub id: i64,
@@ -118,6 +129,12 @@ pub struct PgDatabase {
     /// Generated password, stored so the operator can look it up again.
     pub password: String,
     pub created_at: i64,
+    /// The site the database was created for; `None` for a panel-owned one.
+    pub site_id: Option<i64>,
+    /// Slug of that site, read through a `LEFT JOIN`.
+    pub site_slug: Option<String>,
+    /// Display name of that site.
+    pub site_name: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeployRow {
@@ -147,7 +164,8 @@ macro_rules! site_columns {
     () => {
         "id, slug, name, kind, upstream, preset, tls, status, docroot, \
          last_error, git_url, git_branch, hook_token, hook_secret, \
-         git_token, git_token_user, php_version, vhost, project, proxy_routes"
+         git_token, git_token_user, php_version, vhost, project, proxy_routes, \
+         quota_bytes, database_engine"
     };
 }
 
@@ -218,6 +236,9 @@ fn pg_database_row(row: &SqliteRow) -> Result<PgDatabase> {
         db_role: row.try_get("db_role")?,
         password: row.try_get("password")?,
         created_at: row.try_get("created_at")?,
+        site_id: row.try_get("site_id")?,
+        site_slug: row.try_get("site_slug")?,
+        site_name: row.try_get("site_name")?,
     })
 }
 
@@ -253,6 +274,85 @@ pub struct NewSite<'a> {
     pub vhost: panel_core::VhostOptions,
     /// Path rules of a reverse proxy; written as JSON, see [`Site::routes`].
     pub routes: &'a [panel_core::ProxyRoute],
+    /// Monthly traffic allowance in bytes; `None` is unlimited. Already an
+    /// `i64` because that is what SQLite stores — the caller converts once.
+    pub quota_bytes: Option<i64>,
+    /// `mariadb` or `postgres` — the engine "Datenbank anlegen" uses for this
+    /// site (migration 0016). The form writes it, nothing else reads it.
+    pub database_engine: &'a str,
+}
+
+/// Ein festgehaltener Zustand einer Site (siehe `migrations/0014`).
+///
+/// Die Felder sind genau die, die ein Mensch über das Formular, das Projekt und
+/// den Zertifikatspfad ändern kann. `status`, `docroot` und die Git-Zugangsdaten
+/// fehlen absichtlich: sie sind Laufzeit bzw. Deploy-Konfiguration und werden
+/// beim Zurückrollen aus der aktuellen Zeile übernommen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteHistoryEntry {
+    pub id: i64,
+    pub site_id: i64,
+    pub slug: String,
+    pub name: String,
+    pub kind: String,
+    pub upstream: Option<String>,
+    pub preset: String,
+    pub tls: String,
+    pub php: Option<String>,
+    pub vhost: panel_core::VhostOptions,
+    pub project: Option<panel_core::AppProject>,
+    pub routes: Vec<panel_core::ProxyRoute>,
+    /// Domains exactly as they were stored when the snapshot was taken.
+    pub domains: Vec<String>,
+    /// Monthly traffic allowance at the time of the snapshot (migration 0015).
+    ///
+    /// `None` in a snapshot means "no allowance then", not "unknown": a revert
+    /// that cleared the limit has to clear it again.
+    pub quota_bytes: Option<u64>,
+    /// Database engine at the time of the snapshot (migration 0016). Old
+    /// snapshots say `mariadb`, which is what every site had then.
+    pub database_engine: String,
+    /// Short token of the change that followed the snapshot.
+    pub reason: String,
+    /// Account that triggered it.
+    pub username: String,
+    pub created_at: i64,
+}
+
+impl SiteHistoryEntry {
+    /// Der Zustand als [`Site`], damit Formular und Revert-Pfad ihn wie eine
+    /// gewöhnliche Zeile behandeln.
+    ///
+    /// `current` liefert, was der Snapshot absichtlich nicht enthält. Ein
+    /// Zurückrollen der Konfiguration darf weder das Docroot (dort liegen die
+    /// Releases) noch den Git-Deploy noch den Laufzeitstatus ändern.
+    pub fn to_site(&self, current: &Site) -> Site {
+        Site {
+            id: current.id,
+            slug: self.slug.clone(),
+            name: self.name.clone(),
+            kind: self.kind.clone(),
+            upstream: self.upstream.clone(),
+            preset: self.preset.clone(),
+            tls: self.tls.clone(),
+            php: self.php.clone(),
+            status: current.status.clone(),
+            docroot: current.docroot.clone(),
+            last_error: current.last_error.clone(),
+            domains: self.domains.clone(),
+            git_url: current.git_url.clone(),
+            git_branch: current.git_branch.clone(),
+            hook_token: current.hook_token.clone(),
+            hook_secret: current.hook_secret.clone(),
+            git_token: current.git_token.clone(),
+            git_token_user: current.git_token_user.clone(),
+            vhost: self.vhost.clone(),
+            routes: self.routes.clone(),
+            project: self.project.clone(),
+            quota_bytes: self.quota_bytes,
+            database_engine: self.database_engine.clone(),
+        }
+    }
 }
 
 /// A user as shown in the admin list; deliberately without the password hash.
@@ -846,13 +946,15 @@ impl Db {
         sqlx::query(
             "INSERT INTO sites (slug, name, kind, upstream, preset, tls, php_version, \
                                 status, docroot, last_error, vhost, proxy_routes, \
-                                created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13) \
+                                quota_bytes, database_engine, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15) \
              ON CONFLICT (slug) DO UPDATE SET name = excluded.name, kind = excluded.kind, \
                  upstream = excluded.upstream, preset = excluded.preset, tls = excluded.tls, \
                  php_version = excluded.php_version, status = excluded.status, \
                  docroot = excluded.docroot, last_error = excluded.last_error, \
                  vhost = excluded.vhost, proxy_routes = excluded.proxy_routes, \
+                 quota_bytes = excluded.quota_bytes, \
+                 database_engine = excluded.database_engine, \
                  updated_at = excluded.updated_at",
         )
         .bind(site.slug)
@@ -867,6 +969,8 @@ impl Db {
         .bind(site.last_error)
         .bind(vhost_json(&site.vhost))
         .bind(routes_json(site.routes))
+        .bind(site.quota_bytes)
+        .bind(site.database_engine)
         .bind(now)
         .execute(&mut *tx)
         .await?;
@@ -993,6 +1097,116 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    // ------------------------------------------------------- site history --
+
+    /// Wie viele Zustände je Site aufbewahrt werden.
+    ///
+    /// Fünfzig deckt „ich habe vorhin etwas verstellt“ ab und bleibt klein: ein
+    /// Snapshot ist eine Zeile mit einer Handvoll Textspalten, keine Kopie der
+    /// Dateien. Ältere fallen beim nächsten Schreiben weg — der Verlauf ist ein
+    /// Notizzettel, kein Archiv (dafür gibt es das Backup).
+    pub const SITE_HISTORY_KEEP: i64 = 50;
+
+    /// Den Zustand **vor** einer Änderung festhalten.
+    ///
+    /// Der Aufrufer ruft das auf, bevor er `sites` schreibt. Ein Snapshot nach
+    /// der Änderung wäre nur eine Kopie des Gegenwartszustands und könnte nichts
+    /// zurückrollen. `reason` ist ein kurzer Token (`site_update`,
+    /// `project_save`, …), `username` der Auslöser.
+    ///
+    /// Nicht enthalten sind `status`, `last_error`, `docroot` und die
+    /// Git-Zugangsdaten: das eine ist Laufzeitzustand, das andere gehört nicht
+    /// zur Konfiguration, die ein Mensch im Formular ändert.
+    pub async fn snapshot_site(
+        &self,
+        site: &Site,
+        reason: &str,
+        username: &str,
+        now: i64,
+    ) -> Result<()> {
+        let domains = serde_json::to_string(&site.domains).unwrap_or_else(|_| "[]".to_string());
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query(
+            "INSERT INTO site_history (site_id, slug, name, kind, upstream, preset, tls, \
+                                      php_version, vhost, project, proxy_routes, quota_bytes, \
+                                      database_engine, domains, reason, username, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        )
+        .bind(site.id)
+        .bind(&site.slug)
+        .bind(&site.name)
+        .bind(&site.kind)
+        .bind(&site.upstream)
+        .bind(&site.preset)
+        .bind(&site.tls)
+        .bind(&site.php)
+        .bind(vhost_json(&site.vhost))
+        .bind(project_json(site.project.as_ref()))
+        .bind(routes_json(&site.routes))
+        .bind(site.quota_bytes.and_then(|bytes| i64::try_from(bytes).ok()))
+        .bind(&site.database_engine)
+        .bind(domains)
+        .bind(reason)
+        .bind(username)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        // The trim runs in the same transaction: two writers cannot leave the
+        // site one row above the cap.
+        sqlx::query(
+            "DELETE FROM site_history WHERE site_id = ?1 AND id NOT IN \
+             (SELECT id FROM site_history WHERE site_id = ?1 ORDER BY id DESC LIMIT ?2)",
+        )
+        .bind(site.id)
+        .bind(Self::SITE_HISTORY_KEEP)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The stored states of one site, newest first.
+    pub async fn site_history(&self, site_id: i64, limit: i64) -> Result<Vec<SiteHistoryEntry>> {
+        let rows = sqlx::query(
+            "SELECT id, site_id, slug, name, kind, upstream, preset, tls, php_version, \
+                    vhost, project, proxy_routes, quota_bytes, database_engine, domains, \
+                    reason, username, created_at \
+             FROM site_history WHERE site_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )
+        .bind(site_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(row_to_history).collect()
+    }
+
+    /// One stored state, addressed by its own id *and* the site it belongs to.
+    ///
+    /// Both in the `WHERE`, so a crafted id cannot read the history of another
+    /// site.
+    pub async fn site_history_entry(
+        &self,
+        site_id: i64,
+        id: i64,
+    ) -> Result<Option<SiteHistoryEntry>> {
+        let row = sqlx::query(
+            "SELECT id, site_id, slug, name, kind, upstream, preset, tls, php_version, \
+                    vhost, project, proxy_routes, quota_bytes, database_engine, domains, \
+                    reason, username, created_at \
+             FROM site_history WHERE site_id = ?1 AND id = ?2",
+        )
+        .bind(site_id)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.as_ref().map(row_to_history).transpose()
     }
 
     /// Store or clear the Git source of a site.
@@ -1414,10 +1628,15 @@ impl Db {
     // --------------------------------------------------- postgres databases --
 
     /// Every PostgreSQL database the panel created, oldest first.
+    ///
+    /// The `LEFT JOIN` brings the owning site along; a database without a site
+    /// keeps its row and shows `None`.
     pub async fn pg_databases(&self) -> Result<Vec<PgDatabase>> {
         let rows = sqlx::query(
-            "SELECT id, name, db_role, password, created_at FROM pg_databases \
-             ORDER BY name",
+            "SELECT d.id, d.name, d.db_role, d.password, d.created_at, d.site_id, \
+                    s.slug AS site_slug, s.name AS site_name \
+             FROM pg_databases d LEFT JOIN sites s ON s.id = d.site_id \
+             ORDER BY d.name",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1428,8 +1647,10 @@ impl Db {
     /// One row by its full database name.
     pub async fn pg_database(&self, name: &str) -> Result<Option<PgDatabase>> {
         let rows = sqlx::query(
-            "SELECT id, name, db_role, password, created_at FROM pg_databases \
-             WHERE name = ?1",
+            "SELECT d.id, d.name, d.db_role, d.password, d.created_at, d.site_id, \
+                    s.slug AS site_slug, s.name AS site_name \
+             FROM pg_databases d LEFT JOIN sites s ON s.id = d.site_id \
+             WHERE d.name = ?1",
         )
         .bind(name)
         .fetch_all(&self.pool)
@@ -1442,23 +1663,29 @@ impl Db {
     ///
     /// `name` is the key: a second create for the same name ends in the same
     /// row with the new password, exactly like the MariaDB table keys on the
-    /// site.
+    /// site. `site_id` is the site the database was created for; `None` for a
+    /// panel-owned database. A later create from the PostgreSQL page therefore
+    /// does *not* clear the link: `COALESCE` keeps an owner that is already
+    /// recorded, and only a site-bound create can set one.
     pub async fn save_pg_database(
         &self,
         name: &str,
         db_role: &str,
         password: &str,
+        site_id: Option<i64>,
         now: i64,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO pg_databases (name, db_role, password, created_at) \
-             VALUES (?1, ?2, ?3, ?4) \
+            "INSERT INTO pg_databases (name, db_role, password, site_id, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
              ON CONFLICT (name) DO UPDATE SET db_role = excluded.db_role, \
-             password = excluded.password",
+             password = excluded.password, \
+             site_id = COALESCE(excluded.site_id, pg_databases.site_id)",
         )
         .bind(name)
         .bind(db_role)
         .bind(password)
+        .bind(site_id)
         .bind(now)
         .execute(&self.pool)
         .await?;
@@ -1587,6 +1814,45 @@ fn row_to_site(row: &SqliteRow) -> Result<Site> {
         vhost: vhost_of(row.try_get::<Option<String>, _>("vhost")?.as_deref()),
         routes: routes_of(row.try_get::<Option<String>, _>("proxy_routes")?.as_deref()),
         project: project_of(row.try_get::<Option<String>, _>("project")?.as_deref()),
+        // SQLite has no unsigned type; a negative value can only come from a
+        // hand-edited database and reads as "unlimited", never as a huge
+        // allowance.
+        quota_bytes: row
+            .try_get::<Option<i64>, _>("quota_bytes")?
+            .and_then(|bytes| u64::try_from(bytes).ok()),
+        database_engine: row.try_get("database_engine")?,
+    })
+}
+
+fn row_to_history(row: &SqliteRow) -> Result<SiteHistoryEntry> {
+    // A truncated domain list means "no domains"; the alternative would be a
+    // history page that fails for one broken snapshot and hides the rest.
+    let domains: Vec<String> = row
+        .try_get::<Option<String>, _>("domains")?
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+
+    Ok(SiteHistoryEntry {
+        id: row.try_get("id")?,
+        site_id: row.try_get("site_id")?,
+        slug: row.try_get("slug")?,
+        name: row.try_get("name")?,
+        kind: row.try_get("kind")?,
+        upstream: row.try_get("upstream")?,
+        preset: row.try_get("preset")?,
+        tls: row.try_get("tls")?,
+        php: row.try_get("php_version")?,
+        vhost: vhost_of(row.try_get::<Option<String>, _>("vhost")?.as_deref()),
+        project: project_of(row.try_get::<Option<String>, _>("project")?.as_deref()),
+        routes: routes_of(row.try_get::<Option<String>, _>("proxy_routes")?.as_deref()),
+        quota_bytes: row
+            .try_get::<Option<i64>, _>("quota_bytes")?
+            .and_then(|bytes| u64::try_from(bytes).ok()),
+        database_engine: row.try_get("database_engine")?,
+        domains,
+        reason: row.try_get("reason")?,
+        username: row.try_get("username")?,
+        created_at: row.try_get("created_at")?,
     })
 }
 
@@ -2037,6 +2303,7 @@ mod tests {
             upstream: None,
             preset: "none",
             tls: "plain",
+            database_engine: "mariadb",
             php: None,
             status: "active",
             docroot: "/srv/demo/current",
@@ -2044,6 +2311,7 @@ mod tests {
             domains,
             vhost: Default::default(),
             routes: &[],
+            quota_bytes: None,
         }
     }
 
@@ -2543,5 +2811,165 @@ mod tests {
             .unwrap();
         assert_eq!(row.commit_sha.as_deref(), Some(commit));
         assert_eq!(row.activated_at, Some(300));
+    }
+
+    /// The change log is a note, not an archive: writing beyond the cap drops
+    /// the oldest states instead of growing without bound.
+    #[tokio::test]
+    async fn the_change_log_keeps_the_newest_states() {
+        let (_dir, db) = temp_db().await;
+        let domains = demo_domains();
+        db.save_site(&demo_site(&domains), 10).await.unwrap();
+        let site = db.site_by_slug("demo").await.unwrap().unwrap();
+
+        let extra = Db::SITE_HISTORY_KEEP + 5;
+        for step in 0..extra {
+            db.snapshot_site(&site, "site_update", "admin", 100 + step)
+                .await
+                .unwrap();
+        }
+
+        let entries = db
+            .site_history(site.id, Db::SITE_HISTORY_KEEP + 10)
+            .await
+            .unwrap();
+        assert_eq!(entries.len() as i64, Db::SITE_HISTORY_KEEP);
+        // Newest first, so the oldest remaining row is the sixth one written.
+        assert_eq!(entries[0].created_at, 100 + extra - 1);
+        assert_eq!(
+            entries.last().unwrap().created_at,
+            100 + extra - Db::SITE_HISTORY_KEEP
+        );
+    }
+
+    /// The snapshot carries what the form writes and nothing that belongs to
+    /// the runtime; a restore can therefore rebuild the row from it.
+    #[tokio::test]
+    async fn a_snapshot_round_trips_into_a_site() {
+        let (_dir, db) = temp_db().await;
+        let domains = demo_domains();
+        db.save_site(&demo_site(&domains), 10).await.unwrap();
+        let before = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert_eq!(before.quota_bytes, None, "no allowance by default");
+
+        db.snapshot_site(&before, "site_update", "admin", 20)
+            .await
+            .unwrap();
+        let entry = db.site_history(before.id, 1).await.unwrap().remove(0);
+
+        // The row moves on; the snapshot keeps the old state.
+        let mut record = demo_site(&domains);
+        record.name = "Neuer Name";
+        record.tls = "acme";
+        record.quota_bytes = Some(50 * 1024 * 1024 * 1024);
+        db.save_site(&record, 30).await.unwrap();
+        let after = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert_eq!(after.name, "Neuer Name");
+        assert_eq!(after.quota_bytes, Some(50 * 1024 * 1024 * 1024));
+
+        let restored = entry.to_site(&after);
+        assert_eq!(restored.name, "Demo");
+        assert_eq!(restored.tls, "plain");
+        assert_eq!(restored.domains, domains);
+        // The allowance is part of the snapshot: reverting an edit that set it
+        // has to remove it again (migration 0015).
+        assert_eq!(restored.quota_bytes, None);
+        // Runtime and deploy data stay those of the current row.
+        assert_eq!(restored.id, after.id);
+        assert_eq!(restored.docroot, after.docroot);
+        assert_eq!(restored.status, after.status);
+    }
+
+    #[tokio::test]
+    async fn a_negative_quota_in_the_row_reads_as_unlimited() {
+        let (_dir, db) = temp_db().await;
+        let domains = demo_domains();
+        db.save_site(&demo_site(&domains), 10).await.unwrap();
+
+        // Only a hand-edited database can hold this; the page must not turn it
+        // into a huge allowance.
+        sqlx::query("UPDATE sites SET quota_bytes = -1 WHERE slug = 'demo'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let site = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert_eq!(site.quota_bytes, None);
+    }
+
+    /// Die Engine ist eine Spalte mit Vorgabe (0016), der Verlauf hält sie fest,
+    /// und eine PostgreSQL-Datenbank merkt sich ihre Site.
+    #[tokio::test]
+    async fn the_database_engine_is_stored_snapshotted_and_linked_back() {
+        let (_dir, db) = temp_db().await;
+        let domains = demo_domains();
+        db.save_site(&demo_site(&domains), 10).await.unwrap();
+
+        // A site from before the migration belongs to MariaDB.
+        let before = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert_eq!(before.database_engine, "mariadb");
+
+        let mut record = demo_site(&domains);
+        record.database_engine = "postgres";
+        db.save_site(&record, 20).await.unwrap();
+        let after = db.site_by_slug("demo").await.unwrap().unwrap();
+        assert_eq!(after.database_engine, "postgres");
+
+        // The snapshot holds the engine, so a revert to this state puts the
+        // choice back instead of keeping whatever the form says today.
+        db.snapshot_site(&after, "site_update", "admin", 30)
+            .await
+            .unwrap();
+        let entry = db.site_history(after.id, 1).await.unwrap().remove(0);
+        assert_eq!(entry.database_engine, "postgres");
+        assert_eq!(entry.to_site(&after).database_engine, "postgres");
+
+        // A database created for the site carries the link; the site is read
+        // through the LEFT JOIN, so the page can name it.
+        db.save_pg_database("site_demo", "s_demo", "geheim", Some(after.id), 40)
+            .await
+            .unwrap();
+        let rows = db.pg_databases().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].site_id, Some(after.id));
+        assert_eq!(rows[0].site_slug.as_deref(), Some("demo"));
+        assert_eq!(rows[0].site_name.as_deref(), Some("Demo"));
+
+        // A later create from the PostgreSQL page (no site) keeps the link and
+        // only replaces the password.
+        db.save_pg_database("site_demo", "s_demo", "neues", None, 50)
+            .await
+            .unwrap();
+        let row = db.pg_database("site_demo").await.unwrap().unwrap();
+        assert_eq!(row.password, "neues");
+        assert_eq!(row.site_id, Some(after.id), "COALESCE keeps the owner");
+
+        // A database without a site stays visible and panel-owned.
+        db.save_pg_database("site_extra", "s_extra", "geheim", None, 60)
+            .await
+            .unwrap();
+        let row = db.pg_database("site_extra").await.unwrap().unwrap();
+        assert_eq!(row.site_id, None);
+        assert!(row.site_slug.is_none());
+    }
+
+    /// A removed site takes its log with it: no rows that belong to nothing.
+    #[tokio::test]
+    async fn deleting_a_site_removes_its_change_log() {
+        let (_dir, db) = temp_db().await;
+        let domains = demo_domains();
+        db.save_site(&demo_site(&domains), 10).await.unwrap();
+        let site = db.site_by_slug("demo").await.unwrap().unwrap();
+        db.snapshot_site(&site, "site_update", "admin", 20)
+            .await
+            .unwrap();
+
+        assert!(db.delete_site("demo").await.unwrap());
+        let left: i64 = sqlx::query("SELECT COUNT(*) AS n FROM site_history")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+            .try_get("n")
+            .unwrap();
+        assert_eq!(left, 0);
     }
 }

@@ -6,15 +6,20 @@
 
 pub mod acme;
 pub mod backup;
+pub mod backupage;
+pub mod backupprobe;
 pub mod catalog;
 pub mod certs;
 pub mod clock;
 pub mod config;
 pub mod cron;
+pub mod ct;
 pub mod database;
 pub mod deploy;
+pub mod dns;
 pub mod docker;
 pub mod dockerdaemon;
+pub mod domaincheck;
 pub mod error;
 pub mod exec;
 pub mod fail2ban;
@@ -22,6 +27,7 @@ pub mod files;
 pub mod firewall;
 pub mod git;
 pub mod hostlog;
+pub mod hostrestore;
 pub mod integrity;
 pub mod layout;
 pub mod logs;
@@ -58,6 +64,10 @@ pub use acme::{
     AccountContacts, AcmeConfig, AcmeIssuer, ChallengeKind, DnsRecord, EabKey, Renewal,
 };
 pub use backup::{BackupFile, BackupKind};
+pub use backupage::AgeConfig;
+pub use backupprobe::{
+    PartResult as ProbePart, ProbeStatus, Report as ProbeReport, STATE_FILE as PROBE_STATE_FILE,
+};
 pub use certs::{CertIssuer, CertPaths, OpenSslCertIssuer, EXPIRY_WARNING_SECS};
 pub use clock::local_stamp;
 pub use config::{Config, ProfileKind, ReloadStyle};

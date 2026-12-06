@@ -159,14 +159,14 @@ for doc in CHANGELOG.md docs/OFFEN.md docs/INSTALL-UBUNTU.md docs/ARCHITECTURE.m
 done
 
 # Debian puts the manuals flat next to the README, the workspace keeps them under
-# docs/. Every reference in the README reads [`docs/NAME`](docs/NAME); in the
-# package that path does not exist, so those links are dead - and shipping half a
-# megabyte of manuals only to satisfy README links is not what this package is
-# for. The reference therefore becomes plain code text: without the directory
-# for a manual that is shipped (the file sits beside it), unchanged with `docs/`
-# for the ones the package leaves out (ROADMAP, RELEASE, FUNKTIONEN,
-# PLAN-WELLE-*, ABNAHME-*, WORKLOG). The name stays readable, the dead link does
-# not.
+# docs/. Every reference in the README reads [`docs/NAME`](docs/NAME) - or, in
+# prose and without a link, `docs/NAME`. In the package that path does not exist,
+# so those links are dead - and shipping half a megabyte of manuals only to
+# satisfy README links is not what this package is for. The reference therefore
+# becomes plain code text: without the directory for a manual that is shipped
+# (the file sits beside it), unchanged with `docs/` for the ones the package
+# leaves out (ROADMAP, RELEASE, FUNKTIONEN, PLAN-WELLE-*, ABNAHME-*, WORKLOG).
+# The name stays readable, the dead link does not.
 docdir="$stage/usr/share/doc/$pkg"
 readme="$docdir/README.md"
 readme_links=$(grep -c '](docs/' "$readme" || true)
@@ -180,13 +180,37 @@ done
 sed -E 's|\[[^]]*`(docs/[A-Za-z0-9._-]+\.md)`[^]]*\][(]docs/[A-Za-z0-9._-]+\.md(#[A-Za-z0-9._-]+)?[)]|`\1`|g' \
   "$readme" >"$readme_tmp"
 mv "$readme_tmp" "$readme"
+# Prose names a manual without linking it ("described in
+# `docs/ARCHITECTURE.md`"), which none of the link patterns above ever sees. For
+# a shipped manual the directory has to go here too - the file lies beside the
+# README, so `docs/ARCHITECTURE.md` would name a path the package does not have
+# while the link to the same manual a page earlier reads `ARCHITECTURE.md`.
+readme_spans=0
+for name in $docs_shipped; do
+  found=$(grep -c -F "\`docs/${name}\`" "$readme" || true)
+  readme_spans=$((readme_spans + found))
+  sed "s|\`docs/${name}\`|\`${name}\`|g" "$readme" >"$readme_tmp"
+  mv "$readme_tmp" "$readme"
+done
 # A README that still points into docs/ would be installed as-is; fail the build
-# instead of shipping it silently.
+# instead of shipping it silently. The second loop covers the prose form, which
+# the link pattern cannot see: a shipped manual must not keep the prefix.
 if grep -q '](docs/' "$readme"; then
   echo "README still links into docs/ - extend the patterns in this script" >&2
   exit 1
 fi
-echo "==> README: ${readme_links} links to docs/ rewritten for the package"
+for name in $docs_shipped; do
+  if grep -q -F "\`docs/${name}\`" "$readme"; then
+    echo "README still names \`docs/${name}\` - the file ships beside it" >&2
+    exit 1
+  fi
+done
+links_word="links"
+if [ "$readme_links" = 1 ]; then links_word="link"; fi
+spans_word="references"
+if [ "$readme_spans" = 1 ]; then spans_word="reference"; fi
+echo "==> README: ${readme_links} ${links_word} to docs/ rewritten," \
+  "${readme_spans} prose ${spans_word} shortened for the package"
 
 install -m 0755 packaging/debian/postinst "$stage/DEBIAN/postinst"
 install -m 0755 packaging/debian/prerm "$stage/DEBIAN/prerm"

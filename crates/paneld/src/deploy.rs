@@ -30,7 +30,9 @@ pub const STALE_UPLOAD_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// One archive that is still being received.
 struct Upload {
-    slug: Slug,
+    /// The site the upload was opened for; `None` for an upload that belongs
+    /// to no site ([`Uploads::begin_detached`]).
+    slug: Option<Slug>,
     path: PathBuf,
     file: std::fs::File,
     received: u64,
@@ -59,8 +61,10 @@ pub const MAX_OPEN_UPLOADS: usize = 32;
 /// ends with the value going out of scope.
 pub struct Staged {
     /// The site the upload was opened for. A restore refuses a mismatch, so an
-    /// upload id cannot be smuggled from one site to another.
-    pub slug: Slug,
+    /// upload id cannot be smuggled from one site to another. `None` means the
+    /// upload belongs to no site: only a consumer that expects no site may
+    /// take it, and the two directions refuse each other.
+    pub slug: Option<Slug>,
     pub path: PathBuf,
     /// Bytes received, so the report can name what was imported.
     pub bytes: u64,
@@ -116,11 +120,41 @@ impl Uploads {
             ));
         }
 
+        match self.open(Some(slug)) {
+            Ok(upload) => Response::DeployStarted {
+                upload,
+                max_bytes: MAX_UPLOAD_BYTES,
+            },
+            Err(response) => *response,
+        }
+    }
+
+    /// `Request::UploadBegin`: open a staging file that belongs to no site.
+    ///
+    /// A PostgreSQL restore is the first consumer: a dump is not a release of
+    /// any site, so there is no site directory to check it against. The file
+    /// lands in the same private directory under the same size limit and the
+    /// same purge; only the ownership stays `None`, and that is exactly what
+    /// [`crate::postgres::restore`] requires — an upload opened for a site can
+    /// never be imported as a database dump, and this one can never become a
+    /// release.
+    pub fn begin_detached(&self) -> Response {
+        match self.open(None) {
+            Ok(upload) => Response::UploadStarted {
+                upload,
+                max_bytes: MAX_UPLOAD_BYTES,
+            },
+            Err(response) => *response,
+        }
+    }
+
+    /// The shared part of both `begin`s: purge, bound, allocate, create.
+    fn open(&self, slug: Option<Slug>) -> std::result::Result<String, Box<Response>> {
         if let Err(err) = std::fs::create_dir_all(&self.dir) {
-            return Response::Error(RpcError::new(
+            return Err(Box::new(Response::Error(RpcError::new(
                 "io",
                 format!("cannot create `{}`: {err}", self.dir.display()),
-            ));
+            ))));
         }
         purge(&self.dir, STALE_UPLOAD_AGE);
         if let Some((evicted, bytes)) = self.evict_oldest() {
@@ -134,10 +168,10 @@ impl Uploads {
         let id = match random_hex(16) {
             Ok(id) => id,
             Err(err) => {
-                return Response::Error(RpcError::new(
+                return Err(Box::new(Response::Error(RpcError::new(
                     "io",
                     format!("cannot read /dev/urandom: {err}"),
-                ))
+                ))))
             }
         };
         // Not `.zip`: the same staging path carries SQL dumps for
@@ -152,10 +186,10 @@ impl Uploads {
         {
             Ok(file) => file,
             Err(err) => {
-                return Response::Error(RpcError::new(
+                return Err(Box::new(Response::Error(RpcError::new(
                     "io",
                     format!("cannot create `{}`: {err}", path.display()),
-                ))
+                ))))
             }
         };
         if let Err(err) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
@@ -166,7 +200,7 @@ impl Uploads {
         open.insert(
             id.clone(),
             Upload {
-                slug: slug.clone(),
+                slug,
                 path,
                 file,
                 received: 0,
@@ -175,12 +209,9 @@ impl Uploads {
         );
         drop(open);
 
-        tracing::debug!(upload = %id, slug = %slug, "upload started");
+        tracing::debug!(upload = %id, "upload started");
 
-        Response::DeployStarted {
-            upload: id,
-            max_bytes: MAX_UPLOAD_BYTES,
-        }
+        Ok(id)
     }
 
     /// `Request::DeployChunk`: append decoded bytes to a staging file.
@@ -246,6 +277,18 @@ impl Uploads {
         // Dropping the handle before the daemon re-opens the file keeps the
         // sequence "write, close, unpack" obvious.
         drop(file);
+
+        // A site-free upload is never a release: it was opened through
+        // `UploadBegin`, and only a dump consumer may take it.
+        let Some(slug) = slug else {
+            if let Err(err) = std::fs::remove_file(&path) {
+                tracing::warn!(path = %path.display(), error = %err, "cannot remove a staged archive");
+            }
+            return Response::Error(RpcError::new(
+                "validation",
+                "Dieser Upload wurde ohne Site geöffnet und lässt sich nicht als Release auspacken.",
+            ));
+        };
 
         let started = std::time::Instant::now();
         let outcome = deployer.deploy_zip(&slug, &path);

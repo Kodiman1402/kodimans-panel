@@ -1,30 +1,50 @@
 # Release-Checkliste
 
-Stand: **0.3.6 veröffentlicht** (5.12.2026: der Upload ist im Panel erreichbar —
-eine eigene Seite `/files` mit Menüpunkt, bis zu 20 Dateien je Vorgang; Anlass war
-die Rückmeldung „ich finde im Panel keine Möglichkeit, Dateien hochzuladen“). Das
-APT-Repository führt 19 Versionen, zuletzt `0.3.6`, ausgeliefert als
-`gh-pages`-Commit `f02c8f5` und von außen geprüft (Index mit 19 Paketen,
-`InRelease` vom 5.12.2026 08:36:49 UTC mit `Good signature` gegen die
-ausgelieferte `kodimans-panel-archive.asc`, `.deb` mit 10.837.922 Bytes,
-`679f6fed…`); `packaging/apt/selftest.sh` auf der VM endet mit
-`OK: signed APT repository verified`, und `verify-published.sh --version 0.3.6
---deb …` meldet gegen die echte URL `OK: published APT repository verified` —
-Signatur, Fingerprint der Startseite, `Packages(.gz)` gegen `InRelease`,
-Indexeintrag, Pool-Größe und SHA256 sowie Byte-Gleichheit mit dem gebauten
-`.deb`. Release „Kodimans Server Panel 0.3.6“ ist seit 08:38:58 UTC öffentlich
-(`draft=false`, `make_latest`, kein Prerelease) mit vier Assets — Tarball
-1.450.915 Bytes (`068da237…`, 278 Einträge unter `kodimans-panel-0.3.6/`), dessen
-`.sha256`, `.deb` (`679f6fed…`) und `SHA256SUMS` (191 Bytes); von außen meldet
-`shasum -a 256 -c SHA256SUMS` für beide `OK`. Das `.deb` ist das CI-Artefakt des
-Tags (Job `deb package + smoke test`, Lauf `47499587448`) und damit byte-identisch
-mit dem im Pool liegenden; die Test-VM hat es zusätzlich per
-`apt-get install --reinstall` aus dem Repository geholt (`apt-cache policy`:
-`*** 0.3.6 500`), danach meldet `verify-vm.sh` 46 Checks ohne Fehler. Der CI-Lauf
-zum Tag ist vollständig grün — 11 von 11 Jobs (`rustfmt`, `clippy`, `msrv`,
-`secret scan (gitleaks)`, `Security audit`, `cargo audit`, `test`,
-`deb package + smoke test`, `upgrade + purge`, `signed apt repository`,
-`source tarball`).
+Stand: **0.3.7 veröffentlicht** (5.12.2026: das README im `.deb` verweist
+nicht mehr auf Handbücher, die es dort nicht gibt — `build-deb.sh` schreibt
+die `docs/`-Verweise beim Stagen zu Code-Text um und bricht ab, wenn einer
+übrig bleibt; daneben zwei Korrekturen aus der zweiten Durchsicht, ein
+wanderndes `# target:` in System-Cronjobs und eine Obergrenze für offene
+Uploads). Das APT-Repository führt 20 Versionen, zuletzt `0.3.7`, ausgeliefert
+als `gh-pages`-Commit `50db41a` und von außen geprüft (Index mit 20 Paketen,
+`InRelease` vom 5.12.2026 13:07:20 UTC mit `Good signature` gegen die
+ausgelieferte `kodimans-panel-archive.asc`, `.deb` mit 10.834.088 Bytes,
+`c80ac6f6…`); `packaging/apt/selftest.sh` auf der VM endet mit
+`OK: signed APT repository verified`, und `verify-published.sh --version 0.3.7
+--deb …` meldet gegen die echte URL `OK: published APT repository
+verified` — Signatur, Fingerprint der Startseite, `Packages(.gz)` gegen
+`InRelease`, Indexeintrag, Pool-Größe und SHA256 sowie Byte-Gleichheit mit dem
+`.deb`. Die Test-VM hat es danach per `apt-get install --reinstall` aus dem
+Repository geholt (`apt-cache policy`: Kandidat `0.3.7`, `dpkg-query`: `0.3.7`);
+im installierten `/usr/share/doc/kodimans-panel/README.md` findet
+`grep -c '](docs/'` **0** Treffer, während der Arbeitsbaum weiter verlinkt;
+`packaging/proxmox/verify-vm.sh` meldete danach **46 Checks, 0 Fehler** (als
+`sudo -n` aus dem Hintergrund — `sudo -v` scheitert ohne Terminal, obwohl die
+VM `NOPASSWD: ALL` erlaubt). Release „Kodimans Server Panel 0.3.7“ ist
+seit 13:13:51 UTC öffentlich (`draft=false`, `make_latest`, kein Prerelease)
+mit vier Assets — Tarball 1.457.647 Bytes (`8a661872…`, 279 Einträge unter
+`kodimans-panel-0.3.7/`), dessen `.sha256`, `.deb` (`c80ac6f6…`) und
+`SHA256SUMS` (191 Bytes). Das `.deb` ist das CI-Artefakt des Tags (Job
+`deb package + smoke test`, Lauf `47522809152`) und damit byte-identisch mit dem
+im Pool liegenden; der Lauf meldete beim Stagen
+`==> README: 17 links to docs/ rewritten for the package`, und das ist der
+eigentliche Nachweis für den Umbau. Der CI-Lauf zum Tag ist vollständig
+grün — 10 von 10 Jobs (`rustfmt`, `clippy`, `msrv`,
+`secret scan (gitleaks)`, `cargo audit`, `test`, `deb package + smoke test`,
+`upgrade + purge`, `signed apt repository`, `source tarball`).
+Vorher **0.3.6** (5.12.2026: der Upload ist im Panel erreichbar — eine eigene
+Seite `/files` mit Menüpunkt, bis zu 20 Dateien je Vorgang; Anlass war die
+Rückmeldung „ich finde im Panel keine Möglichkeit, Dateien hochzuladen“).
+Damals führte das Repository 19 Versionen, zuletzt `0.3.6`, ausgeliefert als
+`gh-pages`-Commit `f02c8f5` (`InRelease` vom 5.12.2026 08:36:49 UTC, `.deb` mit
+10.837.922 Bytes, `679f6fed…`); `selftest.sh` meldete auf der VM sein `OK`,
+`verify-published.sh` gegen die echte URL ebenfalls, und die Test-VM holte das
+Paket per `apt-get install --reinstall` (`apt-cache policy`: `*** 0.3.6 500`),
+danach meldete `vm-verify.sh` 46 Checks ohne Fehler. Release „Kodimans Server
+Panel 0.3.6“ war seit 08:38:58 UTC öffentlich (`draft=false`, `make_latest`,
+kein Prerelease) mit vier Assets — Tarball 1.450.915 Bytes (`068da237…`,
+278 Einträge), dessen `.sha256`, `.deb` (`679f6fed…`) und `SHA256SUMS`; der
+CI-Lauf `47499587448` war mit 11 von 11 Jobs grün.
 Vorher **0.3.5** (5.12.2026: PHP-Erweiterungen laufen in einer transienten
 systemd-Unit, weil `paneld` mit `ProtectSystem=strict` und `NoNewPrivileges`
 selbst nicht nach `/usr` schreiben kann; der erste Lauf auf der Test-VM —
@@ -200,7 +220,10 @@ Danach der Lifecycle-Test: er installiert ein zweites `.deb` mit höherer
 Version über die laufende Installation (Vhost, Releases, `current`, `panel.db`
 und Conffile müssen unverändert bleiben), purged anschließend das Paket und
 verlangt, dass `/var/www` und `/etc/nginx` unangetastet sind, die Website weiter
-ausgeliefert wird und ein Reinstall die Site samt Historie wieder aufnimmt:
+ausgeliefert wird und ein Reinstall die Site samt Historie wieder aufnimmt.
+Letzteres gilt für eine Site **ohne** Panel-TLS: mit einem ACME- oder
+importierten Zertifikat nimmt der Purge `/etc/paneld/ssl` mit, der Vhost
+scheitert danach an `nginx -t` (`docs/OFFEN.md` §3).
 
 Er vergleicht die Versionen mit `dpkg --compare-versions` und verweigert
 gleiche Versionen als Reinstall — auf der VM muss also die **0.1.14 schon

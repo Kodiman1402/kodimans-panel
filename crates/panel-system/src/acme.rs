@@ -56,6 +56,7 @@ use panel_core::{Domain, Slug};
 use serde::{Deserialize, Serialize};
 
 use crate::certs::{self, CertError, CertPaths, ACME_RENEWAL_WINDOW_SECS};
+use crate::dns::DnsProvider;
 
 /// Directory URLs of the Let's Encrypt endpoints.
 pub const LETS_ENCRYPT_PRODUCTION: &str = "https://acme-v02.api.letsencrypt.org/directory";
@@ -220,6 +221,10 @@ struct IssuedMeta {
     /// dns-01 existed — those are http-01, which the renewer handles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     challenge: Option<ChallengeKind>,
+    /// DNS provider that published the TXT records, when one was configured.
+    /// `None` means a human did it, so the next renewal needs a human again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
 }
 
 /// How the CA validated the domain.
@@ -411,6 +416,77 @@ impl AcmeIssuer {
         Ok(paths)
     }
 
+    /// dns-01 in einem Zug: Order anlegen, TXT-Records über den Anbieter
+    /// setzen, validieren, Records wieder entfernen.
+    ///
+    /// Der Rückweg gehört zum Ablauf: scheitert `present` oder die Validierung,
+    /// werden die bereits gesetzten Records trotzdem entfernt und die offene
+    /// Order verworfen. Ein liegengebliebener Wert ließe die nächste Order mit
+    /// einer Meldung scheitern, die die CA nicht erklärt.
+    pub fn issue_dns(
+        &self,
+        domains: &[Domain],
+        cert_dir: &Path,
+        provider: &dyn DnsProvider,
+    ) -> Result<CertPaths, CertError> {
+        if domains.is_empty() {
+            return Err(CertError::Other("no domains given".into()));
+        }
+        self.config.validate()?;
+
+        let paths = CertPaths {
+            fullchain: cert_dir.join("fullchain.pem"),
+            privkey: cert_dir.join("privkey.pem"),
+        };
+        if !self.needs_issue(cert_dir, domains) {
+            tracing::debug!(
+                dir = %cert_dir.display(),
+                "existing certificate is still valid, skipping issuance"
+            );
+            return Ok(paths);
+        }
+
+        tracing::info!(
+            domains = %domain_names(domains).join(","),
+            provider = provider.kind(),
+            directory = %self.config.directory,
+            "requesting a certificate over the DNS provider"
+        );
+
+        let pending = block_on(self.begin_dns_order(domains, cert_dir))?;
+        self.write_pending(cert_dir, &pending)?;
+
+        let mut failed: Option<CertError> = None;
+        for record in &pending.records {
+            if let Err(err) = provider.present(record) {
+                failed = Some(err);
+                break;
+            }
+        }
+
+        let outcome = match failed {
+            Some(err) => Err(err),
+            None => {
+                block_on(self.complete_dns_order(cert_dir, pending.clone(), Some(provider.kind())))
+            }
+        };
+
+        // Aufräumen gehört zum Ablauf, auch wenn nichts geklappt hat: derselbe
+        // Name wird beim nächsten Versuch wieder gebraucht.
+        for record in &pending.records {
+            if let Err(err) = provider.cleanup(record) {
+                tracing::warn!(
+                    record = %record.name,
+                    error = %err,
+                    "cannot remove the challenge record"
+                );
+            }
+        }
+        self.discard_dns_order(cert_dir);
+
+        outcome
+    }
+
     /// Send the configured contact address to the account that already exists.
     ///
     /// A new account is registered once, with the address from the first order;
@@ -567,7 +643,7 @@ impl AcmeIssuer {
             ))
         })?;
 
-        block_on(self.complete_dns_order(cert_dir, pending))
+        block_on(self.complete_dns_order(cert_dir, pending, None))
     }
 
     /// Forget an unfinished dns-01 order (the site is gone, or the domain set
@@ -695,7 +771,7 @@ impl AcmeIssuer {
         let paths = certs::write_pair(cert_dir, &chain_pem, &privkey_pem)?;
         tracing::info!(fullchain = %paths.fullchain.display(), "certificate issued");
 
-        self.write_meta(cert_dir, domains, ChallengeKind::Http01)
+        self.write_meta(cert_dir, domains, ChallengeKind::Http01, None)
     }
 
     async fn begin_dns_order(
@@ -761,6 +837,7 @@ impl AcmeIssuer {
         &self,
         cert_dir: &Path,
         pending: PendingDns,
+        provider: Option<&str>,
     ) -> Result<CertPaths, CertError> {
         let account = self.account(cert_dir).await?;
         let mut order = account
@@ -832,7 +909,7 @@ impl AcmeIssuer {
             .map_err(|err| {
                 CertError::Other(format!("cannot read back the order's domains: {err}"))
             })?;
-        self.write_meta(cert_dir, &domains, ChallengeKind::Dns01)?;
+        self.write_meta(cert_dir, &domains, ChallengeKind::Dns01, provider)?;
         self.discard_dns_order(cert_dir);
 
         Ok(paths)
@@ -950,9 +1027,11 @@ impl AcmeIssuer {
     /// `/.well-known/acme-challenge/` on plain HTTP.
     ///
     /// A pair obtained over dns-01 is listed with
-    /// [`Renewal::needs_human`]: the background renewer has no way to publish
-    /// the TXT record, so it must not spend a rate-limited attempt on it.
-    pub fn pending_renewals(&self, ssl_dir: &Path) -> Vec<Renewal> {
+    /// [`Renewal::needs_human`] — unless the same provider that published the
+    /// records is still configured (`provider`), because then the renewer can
+    /// publish them itself. Without one it must not spend a rate-limited
+    /// attempt on a record nobody will write.
+    pub fn pending_renewals(&self, ssl_dir: &Path, provider: Option<&str>) -> Vec<Renewal> {
         let mut pending = Vec::new();
         let Ok(entries) = std::fs::read_dir(ssl_dir) else {
             return pending;
@@ -978,7 +1057,8 @@ impl AcmeIssuer {
             if self.needs_issue(&path, &domains) {
                 let needs_human = self
                     .challenge_of(&path)
-                    .is_some_and(|kind| kind.needs_human());
+                    .is_some_and(|kind| kind.needs_human())
+                    && !self.provider_ready(&path, provider);
                 pending.push(Renewal {
                     slug,
                     domains,
@@ -991,16 +1071,30 @@ impl AcmeIssuer {
         pending
     }
 
+    /// `true`, wenn `acme.json` einen Anbieter nennt, der genauso gerade
+    /// konfiguriert ist — nur dann darf die Erneuerung den Record selbst
+    /// setzen.
+    fn provider_ready(&self, cert_dir: &Path, configured: Option<&str>) -> bool {
+        let Some(configured) = configured else {
+            return false;
+        };
+        self.read_meta(cert_dir)
+            .and_then(|meta| meta.provider)
+            .is_some_and(|recorded| recorded == configured)
+    }
+
     fn write_meta(
         &self,
         cert_dir: &Path,
         domains: &[Domain],
         challenge: ChallengeKind,
+        provider: Option<&str>,
     ) -> Result<(), CertError> {
         let meta = IssuedMeta {
             domains: domain_names(domains),
             directory: self.config.directory.clone(),
             challenge: Some(challenge),
+            provider: provider.map(str::to_string),
         };
         let json = serde_json::to_string_pretty(&meta)
             .map_err(|err| CertError::Acme(format!("cannot encode {META_FILE}: {err}")))?;
@@ -1095,7 +1189,10 @@ fn acme_error(err: instant_acme::Error) -> CertError {
 }
 
 /// Drive the async ACME flow from the daemon's synchronous IPC handler.
-fn block_on<F: Future>(future: F) -> F::Output {
+///
+/// `pub(crate)` because the DNS provider client drives its own HTTPS calls
+/// the same way (see `crate::dns`).
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     let runtime = || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1246,7 +1343,7 @@ mod tests {
         assert!(issuer.needs_issue(&cert_dir, &domains()));
 
         issuer
-            .write_meta(&cert_dir, &domains(), ChallengeKind::Http01)
+            .write_meta(&cert_dir, &domains(), ChallengeKind::Http01, None)
             .unwrap();
         assert!(!issuer.needs_issue(&cert_dir, &domains()));
 
@@ -1275,7 +1372,7 @@ mod tests {
 
         let issuer = issuer();
         issuer
-            .write_meta(&cert_dir, &domains(), ChallengeKind::Http01)
+            .write_meta(&cert_dir, &domains(), ChallengeKind::Http01, None)
             .unwrap();
 
         // No CA is contacted here: the files are complete and fresh.
@@ -1315,14 +1412,14 @@ mod tests {
         let domains = domains();
         openssl.issue_self_signed(&domains, &demo).unwrap();
         issuer
-            .write_meta(&demo, &domains, ChallengeKind::Http01)
+            .write_meta(&demo, &domains, ChallengeKind::Http01, None)
             .unwrap();
 
         // Fresh certificate, but issued by another CA directory.
         let swap = ssl.join("swap");
         openssl.issue_self_signed(&domains, &swap).unwrap();
         AcmeIssuer::new(AcmeConfig::staging("admin@example.com"))
-            .write_meta(&swap, &domains, ChallengeKind::Http01)
+            .write_meta(&swap, &domains, ChallengeKind::Http01, None)
             .unwrap();
 
         // Metadata exists, the certificate file is gone.
@@ -1333,6 +1430,7 @@ mod tests {
                 &broken,
                 &[Domain::parse("broken.example.com").unwrap()],
                 ChallengeKind::Http01,
+                None,
             )
             .unwrap();
 
@@ -1341,7 +1439,7 @@ mod tests {
         let wildcard = vec![Domain::parse("*.example.com").unwrap()];
         openssl.issue_self_signed(&wildcard, &manual).unwrap();
         issuer
-            .write_meta(&manual, &wildcard, ChallengeKind::Dns01)
+            .write_meta(&manual, &wildcard, ChallengeKind::Dns01, None)
             .unwrap();
 
         // Self-signed only: never touched by the renewer.
@@ -1353,7 +1451,7 @@ mod tests {
         std::fs::write(ssl.join("acme-account.json"), "{}").unwrap();
 
         let pending: Vec<(String, Vec<String>)> = issuer
-            .pending_renewals(&ssl)
+            .pending_renewals(&ssl, None)
             .into_iter()
             .map(|renewal| {
                 (
@@ -1396,7 +1494,7 @@ mod tests {
             .issue_self_signed(&domains, &ssl.join("auto"))
             .unwrap();
         issuer
-            .write_meta(&ssl.join("auto"), &domains, ChallengeKind::Http01)
+            .write_meta(&ssl.join("auto"), &domains, ChallengeKind::Http01, None)
             .unwrap();
 
         // Fresh dns-01 pair that needs a new order (the pair is missing).
@@ -1404,10 +1502,10 @@ mod tests {
         let manual = ssl.join("manual");
         std::fs::create_dir_all(&manual).unwrap();
         issuer
-            .write_meta(&manual, &wildcard, ChallengeKind::Dns01)
+            .write_meta(&manual, &wildcard, ChallengeKind::Dns01, None)
             .unwrap();
 
-        let renewals = issuer.pending_renewals(&ssl);
+        let renewals = issuer.pending_renewals(&ssl, None);
         assert_eq!(renewals.len(), 1, "got: {renewals:?}");
         assert_eq!(renewals[0].slug.as_str(), "manual");
         assert!(
@@ -1456,14 +1554,14 @@ mod tests {
         let issuer = issuer();
 
         issuer
-            .write_meta(&cert_dir, &domains(), ChallengeKind::Dns01)
+            .write_meta(&cert_dir, &domains(), ChallengeKind::Dns01, None)
             .unwrap();
         let raw = std::fs::read_to_string(cert_dir.join(META_FILE)).unwrap();
         assert!(raw.contains("\"dns-01\""), "got: {raw}");
         assert_eq!(issuer.challenge_of(&cert_dir), Some(ChallengeKind::Dns01));
 
         issuer
-            .write_meta(&cert_dir, &domains(), ChallengeKind::Http01)
+            .write_meta(&cert_dir, &domains(), ChallengeKind::Http01, None)
             .unwrap();
         let raw = std::fs::read_to_string(cert_dir.join(META_FILE)).unwrap();
         assert!(raw.contains("\"http-01\""), "got: {raw}");
@@ -1477,7 +1575,7 @@ mod tests {
     #[test]
     fn pending_renewals_tolerates_a_missing_ssl_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let pending = issuer().pending_renewals(&dir.path().join("nope"));
+        let pending = issuer().pending_renewals(&dir.path().join("nope"), None);
         assert!(pending.is_empty());
     }
 
@@ -1595,5 +1693,49 @@ mod tests {
         assert_eq!(decode_base64url("aGVsbG8*"), None);
         // Five characters carry six bits of an eighth: no whole byte possible.
         assert_eq!(decode_base64url("aGVsb"), None);
+    }
+
+    /// Ein dns-01-Paar, das ein Anbieter ausgestellt hat, ist für den Erneuerer
+    /// kein Handarbeitsfall mehr — solange derselbe Anbieter läuft.
+    #[test]
+    fn a_provider_issued_pair_is_renewed_without_a_human() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssl = dir.path().join("certs");
+        std::fs::create_dir_all(&ssl).unwrap();
+        let issuer = issuer();
+        let wildcard = vec![Domain::parse("*.example.com").unwrap()];
+
+        // Vom Anbieter ausgestellt (Zertifikat fehlt noch): erneuerbar.
+        let auto = ssl.join("auto");
+        std::fs::create_dir_all(&auto).unwrap();
+        issuer
+            .write_meta(&auto, &wildcard, ChallengeKind::Dns01, Some("cloudflare"))
+            .unwrap();
+
+        // Von Hand ausgestellt: bleibt beim Menschen.
+        let manual = ssl.join("manual");
+        std::fs::create_dir_all(&manual).unwrap();
+        issuer
+            .write_meta(&manual, &wildcard, ChallengeKind::Dns01, None)
+            .unwrap();
+
+        let flag = |renewals: &[Renewal], slug: &str| {
+            renewals
+                .iter()
+                .find(|renewal| renewal.slug.as_str() == slug)
+                .map(|renewal| renewal.needs_human)
+        };
+
+        let renewals = issuer.pending_renewals(&ssl, Some("cloudflare"));
+        assert_eq!(flag(&renewals, "auto"), Some(false), "{renewals:?}");
+        assert_eq!(flag(&renewals, "manual"), Some(true), "{renewals:?}");
+
+        // Ohne konfigurierten Anbieter braucht auch `auto` einen Menschen.
+        let renewals = issuer.pending_renewals(&ssl, None);
+        assert_eq!(flag(&renewals, "auto"), Some(true), "{renewals:?}");
+
+        // Ein anderer Anbieter als der gespeicherte zählt nicht.
+        let renewals = issuer.pending_renewals(&ssl, Some("route53"));
+        assert_eq!(flag(&renewals, "auto"), Some(true), "{renewals:?}");
     }
 }

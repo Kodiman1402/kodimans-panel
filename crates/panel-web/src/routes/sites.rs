@@ -68,6 +68,9 @@ pub struct SiteForm {
     pub preset: String,
     #[serde(default)]
     pub tls: String,
+    /// `mariadb` (default) or `postgres`; the engine of the site's database.
+    #[serde(default)]
+    pub database_engine: String,
     #[serde(default)]
     pub php: String,
     /// Unchecked boxes arrive as nothing at all.
@@ -100,6 +103,9 @@ pub struct SiteForm {
     /// Path rules of a reverse proxy, one per line.
     #[serde(default)]
     pub proxy_routes: String,
+    /// Monthly traffic allowance in GiB; empty means unlimited.
+    #[serde(default)]
+    pub quota_gib: String,
     /// Protection switches; unchecked boxes arrive as nothing at all.
     #[serde(default)]
     pub protection_methods: Option<String>,
@@ -417,6 +423,11 @@ pub async fn import(
             vhost: Default::default(),
             // A scanned directory has no path rules the panel could know.
             routes: &[],
+            // An imported vhost carries no allowance the panel could know.
+            quota_bytes: None,
+            // A vhost does not know which engine once served it; MariaDB is
+            // the panel's default and the safer assumption (the form changes it).
+            database_engine: "mariadb",
         };
         if let Err(err) = state.db.save_site(&record, unix_now()).await {
             return internal_error(&err);
@@ -480,6 +491,7 @@ fn new_site<'a>(
         upstream: upstream.as_deref(),
         preset: spec.preset.as_str(),
         tls: spec.tls.as_str(),
+        database_engine: spec.database_engine.as_str(),
         php: spec.php.as_ref().map(|version| version.as_str()),
         status,
         docroot,
@@ -487,6 +499,7 @@ fn new_site<'a>(
         domains,
         vhost: spec.vhost.clone(),
         routes: &spec.routes,
+        quota_bytes: spec.quota_bytes.and_then(|bytes| i64::try_from(bytes).ok()),
     }
 }
 
@@ -501,6 +514,7 @@ impl From<SiteForm> for SiteDraft {
             upstream: form.upstream,
             preset: form.preset,
             tls: form.tls,
+            database_engine: form.database_engine,
             php: form.php,
             websocket: form.websocket.is_some(),
             assets_cache: form.assets_cache.is_some(),
@@ -514,6 +528,7 @@ impl From<SiteForm> for SiteDraft {
             rate_burst: form.rate_burst,
             rate_conns: form.rate_conns,
             proxy_routes: form.proxy_routes,
+            quota_gib: form.quota_gib,
             protection_methods: form.protection_methods.is_some(),
             protection_paths: form.protection_paths.is_some(),
             protection_scanners: form.protection_scanners.is_some(),
@@ -554,6 +569,42 @@ async fn apply_site(
     target: Option<(&Slug, &str)>,
     success: Option<&str>,
 ) -> Response {
+    apply_site_with(
+        state,
+        session,
+        ip,
+        draft,
+        target,
+        success,
+        AfterApply {
+            start_on_dns: true,
+            reason: "site_update",
+        },
+    )
+    .await
+}
+
+/// Die beiden Schalter, die „Anlegen“, „Bearbeiten“ und den Rückweg von einer
+/// ACME-Order unterscheiden.
+struct AfterApply {
+    /// `false` on the way back from a finished provider order: the pair is on
+    /// disk, so the daemon has no reason to refuse again — and if it does,
+    /// starting *another* order from here would loop (per order a certificate
+    /// request). The caller gets the rejection as a form error instead.
+    start_on_dns: bool,
+    /// Token für den Änderungsverlauf (`site_update`, `certificate`).
+    reason: &'static str,
+}
+
+async fn apply_site_with(
+    state: &AppState,
+    session: &state::Session,
+    ip: &str,
+    draft: SiteDraft,
+    target: Option<(&Slug, &str)>,
+    success: Option<&str>,
+    after: AfterApply,
+) -> Response {
     let editing = target.is_some();
     let target_slug = target.map(|(slug, _)| slug);
     let spec = match target {
@@ -573,10 +624,11 @@ async fn apply_site(
     // A domain belongs to exactly one site; catch the conflict before the
     // daemon writes anything. The site's own row (e.g. left over from a
     // rejected attempt) must not count as a conflict.
-    let existing_id = match state.db.site_by_slug(spec.slug.as_str()).await {
-        Ok(site) => site.map(|site| site.id),
+    let existing = match state.db.site_by_slug(spec.slug.as_str()).await {
+        Ok(site) => site,
         Err(err) => return internal_error(&err),
     };
+    let existing_id = existing.as_ref().map(|site| site.id);
     match state.db.domains_taken(&domains, existing_id).await {
         Ok(taken) if !taken.is_empty() => {
             let message = format!(
@@ -598,6 +650,19 @@ async fn apply_site(
         SiteKind::ReverseProxy { upstream } => Some(upstream.to_string()),
         SiteKind::Static => None,
     };
+
+    // Den bisherigen Zustand festhalten, *bevor* geschrieben wird: der Verlauf
+    // ist die Stelle, an der ein Fehlgriff im Formular rückholbar ist. Nach
+    // allen Vorprüfungen, damit ein abgelehnter Versuch keinen Eintrag erzeugt.
+    if let Some(previous) = &existing {
+        if let Err(err) = state
+            .db
+            .snapshot_site(previous, after.reason, &session.user.username, unix_now())
+            .await
+        {
+            return internal_error(&err);
+        }
+    }
 
     match state::call(state, &Request::SiteApply { spec: spec.clone() }).await {
         Ok(IpcResponse::SiteApplied(report)) => {
@@ -637,6 +702,22 @@ async fn apply_site(
             // `pending` and the order is started, so the certificate page can
             // show the TXT records.
             if error.code == "acme_dns01" {
+                if !after.start_on_dns {
+                    tracing::warn!(
+                        slug = spec.slug.as_str(),
+                        "vhost refused with acme_dns01 although a pair was just issued"
+                    );
+                    return form_error(
+                        state,
+                        session,
+                        target_slug,
+                        &draft,
+                        &format!(
+                            "Der Daemon hat den Vhost trotz vorhandenem Zertifikat abgelehnt: {}",
+                            error.message
+                        ),
+                    );
+                }
                 return start_dns_order(state, session, ip, &draft, &spec, &domains, &docroot)
                     .await;
             }
@@ -1118,6 +1199,37 @@ async fn start_dns_order(
             .await;
             redirect(&format!("/sites/{}/certificate", spec.slug))
         }
+        // Ein Anbieter in `panel.toml` hat die Records selbst gesetzt und die
+        // Order abgeschlossen; es gibt keinen zweiten Schritt. Der Vhost fehlt
+        // aber noch (ohne Paar hat der Daemon ihn abgelehnt) — derselbe Weg wie
+        // nach `dns_finish`: das Paar ist da, jetzt rendern.
+        Ok(IpcResponse::Certificate(_)) => {
+            audit(
+                state,
+                &session.user.username,
+                "certificate_dns_issued",
+                spec.slug.as_str(),
+                Some(&detail),
+                ip,
+            )
+            .await;
+
+            // `Box::pin`/`start_on_dns = false`: der Rückweg über `apply_site`
+            // darf keine zweite Order starten (siehe `apply_site_with`).
+            Box::pin(apply_site_with(
+                state,
+                session,
+                ip,
+                draft.clone(),
+                Some((&spec.slug, docroot)),
+                Some(&format!("/sites/{}/certificate", spec.slug)),
+                AfterApply {
+                    start_on_dns: false,
+                    reason: "certificate",
+                },
+            ))
+            .await
+        }
         Ok(other) => {
             tracing::error!(?other, "unexpected AcmeDnsStart response");
             internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
@@ -1200,6 +1312,36 @@ pub async fn dns_start(
             .await;
             redirect(&format!("/sites/{slug}/certificate"))
         }
+        // Ein Anbieter in `panel.toml` hat die Records selbst gesetzt und die
+        // Order abgeschlossen; es gibt keinen zweiten Schritt. Der Vhost fehlt
+        // aber noch (die Site steht als `pending`), also wie nach `dns_finish`
+        // jetzt rendern.
+        Ok(IpcResponse::Certificate(_)) => {
+            audit(
+                &state,
+                &session.user.username,
+                "certificate_dns_issued",
+                slug.as_str(),
+                Some("DNS-Challenge über den Anbieter bestätigt"),
+                &ip,
+            )
+            .await;
+
+            let draft = SiteDraft::from_site(&site);
+            apply_site_with(
+                &state,
+                &session,
+                &ip,
+                draft,
+                Some((&slug, site.docroot.as_str())),
+                Some(&format!("/sites/{slug}/certificate")),
+                AfterApply {
+                    start_on_dns: false,
+                    reason: "certificate",
+                },
+            )
+            .await
+        }
         Ok(other) => {
             tracing::error!(?other, "unexpected AcmeDnsStart response");
             internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
@@ -1267,14 +1409,20 @@ pub async fn dns_finish(
             )
             .await;
 
+            // `start_on_dns = false`: the pair is on disk, a refusal here must
+            // not start a second order (see `apply_site_with`).
             let draft = SiteDraft::from_site(&site);
-            apply_site(
+            apply_site_with(
                 &state,
                 &session,
                 &ip,
                 draft,
                 Some((&slug, site.docroot.as_str())),
                 Some(&format!("/sites/{slug}/certificate")),
+                AfterApply {
+                    start_on_dns: false,
+                    reason: "certificate",
+                },
             )
             .await
         }

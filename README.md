@@ -21,14 +21,15 @@ Debian-Paket mit zwei gehärteten systemd-Units und getrennten Benutzern.
 
 Die Kurzfassung — **jede Route, jedes Limit und jeder Sonderfall steht in
 [`docs/FUNKTIONEN.md`](docs/FUNKTIONEN.md)**, der ausführlichen Liste mit
-Befehl und Grenzwert je Punkt. Stand 0.3.7:
+Befehl und Grenzwert je Punkt. Stand 0.3.8:
 
 * **Fundament:** `paneld` (privilegiert, nur Unix-Socket `0600` + Token, kein
   Netzwerk-Listener, typisierte Allowlist-Operationen, ausgehend nur HTTPS zur
   konfigurierten ACME-Directory) und `panel-web` (unprivilegierte Axum-SSR-UI,
   bindet nur Loopback, TLS gehört vor einen Reverse-Proxy). Drei Profile: `dev`,
   `local-nginx` (macOS), `production` (Ubuntu 24.04).
-* **Zugang:** Setup-Wizard, Argon2id-Login, Zwei-Faktor-Anmeldung (TOTP),
+* **Zugang:** Setup-Wizard, Argon2id-Login, Zwei-Faktor-Anmeldung (TOTP) —
+  auf Wunsch **Pflicht für Admins** (`require_2fa_for_admins`),
   Sitzungen in SQLite mit eigener Sitzungsliste, Rollen `admin`/`operator`/
   `viewer`, CSRF-Schutz, Lockout nach Fehlversuchen, API-Tokens
   (`/account/tokens`), Audit-Log mit CSV-Export.
@@ -42,30 +43,44 @@ Befehl und Grenzwert je Punkt. Stand 0.3.7:
   über eine feste Liste im Binary, WordPress-Härtung im Vhost-Preset.
 * **TLS:** selbstsigniert, Let's Encrypt über ACME http-01 mit Erneuerung alle
   sechs Stunden, Import eines eigenen Zertifikatspaars, Zertifikatsübersicht mit
-  Restlaufzeit und Warnkachel ab 30 Tagen.
+  Restlaufzeit und Warnkachel ab 30 Tagen, **Domain-Ampel**
+  (`/sites/{slug}/check`) mit CAA-Präflight vor jeder Bestellung,
+  **Certificate-Transparency-Monitor** (`crt.sh`, einmal am Tag, Karte auf
+  `/certificates`, Alarm bei fremden Namen).
 * **Deploys:** ZIP (gestreamt, im Daemon entpackt) und Git (flach geklont, Token
   oder Deploy-Key, Webhook je Site), Releases mit atomarem `current`-Symlink,
-  Rollback per Klick, Retention, Integritätsmanifest je Release, Cron je Site.
+  Rollback per Klick, Retention, Integritätsmanifest je Release, Cron je Site
+  mit Exit-Code, Dauer, Überlappungsschutz und Warnung nach zwei Fehlschlägen.
 * **Dateien:** Dateimanager je Site (ansehen, herunterladen, bearbeiten,
   `chmod`, umbenennen, löschen, hochladen) und die eigene Seite `/files`, die den
   Upload ohne Umweg über die Site anbietet.
 * **Datenbanken:** MariaDB (Datenbank und Benutzer je Site, Rechte, Dump,
   Restore mit vorheriger Sicherung, Slow-Query-Log, nur lesende SQL-Konsole) und
-  PostgreSQL (Cluster-Karte, panel-eigene Datenbanken, Verbindungen, `pg_dump`).
+  PostgreSQL (Cluster-Karte, panel-eigene Datenbanken, Verbindungen, `pg_dump`,
+  Restore mit vorheriger Sicherung).
 * **Betrieb:** Dashboard mit Last/CPU/RAM/Disk und Warnkacheln, Monitoring mit
-  Verlauf und Alarmen, Site-Statistik bis 90 Tage inkl. Unique Visitors, Host-Logs,
+  Verlauf und Alarmen, Site-Statistik bis 90 Tage inkl. Unique Visitors und
+  **monatlichem Traffic-Kontingent** je Site (Warnung bei 80 % und 100 %), Host-Logs,
   `/system` (Prozesse beenden, Dateisysteme), `/services`, `/update` (Panel und
   Docker per apt), Firewall und Fail2ban inkl. Ping-Schalter und
   Port-Weiterleitung, SSH-Einstellungen, Härtungs-Check mit zwölf Prüfungen,
-  Backups lokal und remote (`rclone`), Einstellungen und Meldungen
-  (E-Mail/Webhook/Telegram).
+  Backups lokal und remote (`rclone`, auf Wunsch mit `age` verschlüsselt) samt
+  **wöchentlicher Restore-Probe** (Prüfsummen des aktiven Releases, Bericht auf
+  `/backups`), Einstellungen und Meldungen (E-Mail/Webhook/Telegram).
+* **Schnittstelle:** lesende JSON-API `/api/v1/sites`, `/api/v1/monitoring` und
+  `/api/v1/certificates` — dieselben Zahlen wie die Seiten, `Bearer`-Token mit
+  Scope `read`, `401`/`403` als `{"error": …}` statt als Loginseite. Für ein
+  Dashboard oder einen Cron-Job, ohne HTML zu parsen; einen Schreibweg gibt es
+  bewusst nicht.
 * **Docker:** Container (Start/Stopp/Löschen, Anlegen nur aus Vorlagen), Images,
   Volumes und Netzwerke, Registry-Zugänge, Daemon-Einstellungen, Compose-Stapel
   aus `panel.toml`.
 * **`panelctl`:** `doctor`, `ping`, `uptime`, `config`, `render`, `nginx-test`,
   `site apply|remove`, `deploy zip|git`, `release list|activate|remove`,
   `account list|password`, `update status|start|refresh`, `docker …`,
-  `service list|start|stop|restart|reload`.
+  `service list|start|stop|restart|reload`, `integrity <slug>`,
+  `restore-host` (ganzer Host aus dem Backup, drei Stufen),
+  `backup-probe [--run]` (letzte Restore-Probe prüfen oder eine starten).
 * **Paket:** `.deb` für Ubuntu 24.04 mit zwei gehärteten systemd-Units und
   getrennten Benutzern, signiertes APT-Repository mit älteren Versionen im Pool
   (Rollback per `apt-get install kodimans-panel=<version>`).
@@ -129,6 +144,21 @@ Antwort für einen Timer (0 = unverändert, 2 = Abweichung):
 sudo panelctl integrity demo                    # Release, Manifest, neu/geändert/fehlt
 sudo panelctl integrity demo >/dev/null || notify-admin.sh "Release demo geändert"
 ```
+
+Der ganze Host kommt aus dem Backup zurück — erst der Plan (nur lesen, Exit 2 wenn
+ein Teil fehlt), dann das Einspielen:
+
+```bash
+sudo panelctl restore-host --dir /var/backups/kodimans-panel        # Trockenlauf
+sudo panelctl restore-host --dir /var/backups/kodimans-panel --with-www --apply --yes
+sudo systemctl restart panel-web paneld && sudo panelctl doctor
+```
+
+`--apply` ohne `--yes` bricht ab, bevor etwas geschrieben wird; der bisherige
+Stand (Datenbank, `/etc/paneld`, `/etc/kodimans`, Site-Dateien) liegt danach als
+`vor-restore-<unix>.tgz` im Backup-Verzeichnis. Eine einzelne verstellte Site
+braucht das nicht: `/sites/{slug}/changes` zeigt ihre Änderungen und holt einen
+früheren Stand mit einem Klick zurück.
 
 Dieselben Update-Aufrufe wie die Seite `/update` gehen auch ohne Browser:
 
@@ -279,9 +309,8 @@ kein Konto“. Der Vorgang steht als `acme_account_update` im Audit-Log.
 Eine Wildcard-Domain (`*.example.com`) kann keine Zertifizierungsstelle über
 HTTP prüfen — es gibt keinen Host, der `/.well-known/acme-challenge/…`
 ausliefert. Dafür gibt es dns-01: ein TXT-Record unter
-`_acme-challenge.example.com`. Das Panel hat **keine** Zugangsdaten für eine
-DNS-Zone, deshalb läuft die Challenge in zwei Schritten, und der Record kommt von
-Hand:
+`_acme-challenge.example.com`. Ohne Zugangsdaten für die DNS-Zone läuft die
+Challenge in zwei Schritten, und der Record kommt von Hand:
 
 1. Site mit `*.example.com` und `tls = acme` speichern. Der Daemon lehnt den
    Vhost mit `acme_dns01` ab — ohne Paar gäbe es nichts zu liefern — und nennt den
@@ -311,14 +340,43 @@ Ein Fehlversuch ist harmlos: solange die Zone nicht überall verteilt ist, sagt
 die CA das, die Seite bleibt mit den Records stehen, und derselbe Knopf startet
 einen neuen Versuch.
 
-**Der Preis, ehrlich gesagt:** ein so ausgestelltes Paar erneuert `paneld`
+#### Automatisch: `[dns]` in `panel.toml`
+
+Steht ein Anbieter in der Konfiguration, setzt das Panel die Records selbst und
+schließt den Auftrag im selben Lauf ab — der zweite Schritt entfällt, und die
+Erneuerung läuft wie bei http-01 im Hintergrund. Heute gibt es Cloudflare:
+
+```toml
+[dns]
+provider = "cloudflare"   # optional, das ist der Standard
+token = "…"               # Zone:Read und DNS:Edit, auf die Zonen begrenzt
+# zone = "example.com"    # nur nötig, wenn der Name nicht passt
+```
+
+Der Token steht in `panel.toml` — derselbe Rechte-Rahmen wie das ACME-Konto
+(`0600`, geprüft vom Härtungs-Check). Ohne `zone` sucht das Panel die Zone vom
+Record-Namen abwärts (`_acme-challenge.www.example.com` → `www.example.com`,
+dann `example.com`); eine delegierte `_acme-challenge`-Subzone braucht `zone`
+ausdrücklich. Was das Panel setzt, räumt es auch wieder ab — ebenso, wenn die
+Validierung scheitert. Eine Änderung an `[dns]` greift nach einem Neustart von
+`paneld`.
+
+Das gilt auch beim **Anlegen**: eine Wildcard-Site mit `[dns]` bekommt Paar
+**und** Vhost im selben Klick — der Daemon hätte einen TLS-Vhost ohne Paar
+abgelehnt. Ohne Anbieter bleibt die Site `pending`, bis der Record steht und
+„Prüfen und ausstellen“ gedrückt ist.
+
+Den Live-Lauf gegen einen echten Token gibt es noch nicht (siehe
+[`docs/OFFEN.md`](docs/OFFEN.md), Abschnitt 2); die Logik ist gegen einen
+Fake-API-Client getestet.
+
+**Ohne Anbieter, ehrlich gesagt:** ein so ausgestelltes Paar erneuert `paneld`
 **nicht** automatisch — es kann den TXT-Record nicht setzen. `acme.json` merkt
 sich `"challenge": "dns-01"`, die Erneuerungsschleife überspringt solche Sites
 und legt stattdessen eine Warnung ab („bitte im Panel unter Zertifikat neu
 ausstellen“); fällt die Restlaufzeit unter 30 Tage, erscheint auf der
-Zertifikatsseite der Knopf **Auftrag starten**. Wer die Erneuerung automatisieren
-will, braucht eine Provider-Anbindung (Cloudflare & Co.) — die ist offen, siehe
-[`docs/OFFEN.md`](docs/OFFEN.md), Abschnitt 3.
+Zertifikatsseite der Knopf **Auftrag starten**. Mit `[dns]` entfällt das:
+`acme.json` merkt sich dann auch den Anbieter, und die Schleife erneuert selbst.
 
 ## Deploy (ZIP-Upload)
 
@@ -486,11 +544,15 @@ ist das bisherige Verhalten):
 | `db` | SQLite-Datei der UI (absolut), Default `<root>/panel.db`. Im Paket `/var/lib/kodimans-panel-web/panel.db`. |
 | `php_etc` | Wurzel des PHP-Baums, Default `/etc/php`. Pools landen unter `<php_etc>/<version>/fpm/pool.d/` (Homebrew: `<version>/php-fpm.d/`); auf macOS z. B. `/opt/homebrew/etc/php`. |
 | `trust_proxy` | `X-Forwarded-Proto` glauben: Cookies bekommen `Secure`, sobald der Proxy HTTPS meldet. Nur setzen, wenn die UI ausschließlich über den Proxy erreichbar ist. |
+| `require_2fa_for_admins` | Default `false`. `true` macht den zweiten Faktor (TOTP) für `admin`-Konten zur Pflicht: Bis zur Bestätigung führt jede andere Seite zurück auf `/account`, API-Tokens antworten `403`, und Deaktivieren ist gesperrt. Änderung greift nach `systemctl restart panel-web`; dieselbe Zeile entfernen ist der Weg zurück bei verlorenem Gerät. |
+| `ct_monitor` | Default `true`. Fragt `crt.sh` einmal am Tag, ob es für die Domains der eigenen Zertifikate Einträge gibt, die das Panel nicht bedient (fremde Namen in Certificate-Transparency-Logs). Bericht in `<root>/ct.json`, Karte auf `/certificates`, Alarm `ct:<domain>`. `false` schaltet jede Abfrage ab — dann startet kein Loop und es gibt keine Karte. |
 
 ## Sicherheitsmodell (Kurzfassung)
 
 * Nur `paneld` läuft privilegiert und hat **keinen Netzwerk-Listener**;
-  ausgehend spricht es nur HTTPS mit der konfigurierten ACME-Directory.
+  ausgehend spricht es HTTPS mit der konfigurierten ACME-Directory, mit dem
+  DNS-Anbieter aus `[dns]` (nur wenn gesetzt) und einmal am Tag mit `crt.sh`
+  (nur solange `ct_monitor` an ist).
 * Die UI erreicht den Daemon über einen Unix-Socket mit Zufallstoken; beides ist
   standardmäßig `0600`/root-only. Im Paket teilen sich `paneld` (root) und
   `panel-web` (User `panelweb`) die Gruppe `kodimans`: Socket `0660`, Token
@@ -532,7 +594,7 @@ Details: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 ## Tests
 
 ```bash
-cargo test --workspace          # 1057 Tests, inkl. echtem nginx- und php-fpm-Integrationstest
+cargo test --workspace          # 1855 Tests, inkl. echtem nginx- und php-fpm-Integrationstest
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
@@ -627,7 +689,7 @@ docs/                  Architektur, Funktionsliste, Installation (Ubuntu),
 
 Die Feature-Entwicklung läuft in Wellen. Was in welcher Welle steckt und **was
 bewusst nicht gebaut wird**, steht mit Begründung in
-[`docs/ROADMAP.md`](docs/ROADMAP.md) — Wellen 1 bis 13 sind umgesetzt, aus Welle 9
+[`docs/ROADMAP.md`](docs/ROADMAP.md) — Wellen 1 bis 17 sind umgesetzt, aus Welle 9
 fehlen nur noch die bewusst zurückgestellten Punkte 44 und 45; 52 ist in Welle 12
 nachgeholt (Code fertig, VM-Abnahme offen). Der Nachzügler 38 aus Welle 8 ist mit
 Welle 10 fertig geworden. Was heute offen ist, steht als Abhakliste mit Aufwand,
@@ -659,7 +721,19 @@ mitbringt. Was sich geändert hat, steht in [`CHANGELOG.md`](CHANGELOG.md):
 | 10 | Statistik-Verlauf, Advanced Website Protection, SSH, WordPress-Härtung, Datei-Upload und `chmod` | Punkte 47–51 fertig — Plan in [`docs/PLAN-WELLE-10.md`](docs/PLAN-WELLE-10.md) |
 | 11 | Content-Security-Policy je Site, PHP-Erweiterungen, Netz-Diagnose `/net` | Punkte 53–55 fertig; Punkt 52 an Welle 12 weitergereicht |
 | 12 | Ping-Schalter und Port-Weiterleitung (`/firewall`) | Punkt 52 fertig (Code), VM-Abnahme offen — [`docs/ABNAHME-ICMP-DNAT.md`](docs/ABNAHME-ICMP-DNAT.md) |
-| 13 | PostgreSQL als zweite Engine (lesend, dann schreibend) | Teil 1 und 2 fertig; Engine-Wahl je Site, Restore und MongoDB offen |
+| 13 | PostgreSQL als zweite Engine (lesend, dann schreibend) | Teil 1 und 2 fertig; der Restore folgte mit Welle 23, die Engine-Wahl je Site mit Welle 24; MongoDB offen |
+| 14 | Änderungsverlauf je Site, Host-Wiederaufbau aus dem Backup | fertig (Code); VM-Abnahme offen |
+| 15 | Domain-Ampel und CAA-Präflight (`/sites/{slug}/check`) | fertig (Code); VM-Abnahme gegen echtes DNS offen |
+| 16 | Cron-Gesundheit je Job (`flock`, Start-/Endmarker, Alarm) | fertig (Code); VM-Abnahme mit echtem cron offen |
+| 17 | Traffic-Kontingent je Site (Monatssumme, Warnung bei 80 %/100 %) | fertig (Code); VM-Abnahme mit echtem Traffic offen |
+| 18 | Restore-Probe (wöchentlich, Prüfsummen des aktiven Releases, Alarm) | fertig (Code); VM-Abnahme mit echtem Backup offen |
+| 19 | Remote-Kopien verschlüsseln (`age`, `[backup] age_recipient`) | fertig (Code); VM-Abnahme mit echtem Ziel offen |
+| 20 | Zweiter Faktor als Pflicht für Admins (`require_2fa_for_admins`) | fertig (Code); VM-Abnahme offen |
+| 21 | Certificate-Transparency-Monitor (`crt.sh`, Karte auf `/certificates`) | fertig (Code); VM-Abnahme mit Netz offen |
+| 22 | Schreibgeschützte JSON-API v1 (`/api/v1/{sites,monitoring,certificates}`) | fertig (Code); VM-Abnahme offen |
+| 23 | PostgreSQL-Restore (Upload, Sicherung vorher, `psql` auf stdin) | fertig (Code); VM-Abnahme offen |
+| 24 | Engine-Wahl je Site (Feld „Datenbank-Engine“, `sites.database_engine`, `/databases` entscheidet) | fertig (Code); VM-Abnahme offen |
+| 25 | PostgreSQL-Anlegen ist wiederholbar (`WHERE NOT EXISTS` + `\gexec`, `ALTER ROLE` setzt das Passwort) | fertig; auf der Test-VM abgenommen (`acceptance-postgres-idempotent.sh`) |
 
 Außerhalb der Wellen kam der **Import eines eigenen Zertifikats** dazu: ein
 Formular auf `/sites/{slug}/certificate`, der Request `CertificateImport`, der
@@ -722,16 +796,22 @@ Die Abhakliste mit Aufwand, Einstieg und Reihenfolge steht in
 bewusst zurückgestellt — jeweils mit Begründung im „Nicht enthalten“-Satz der
 Welle in [`docs/ROADMAP.md`](docs/ROADMAP.md):
 
-* **Zertifikate**: dns-01 für Wildcards ist gebaut, aber manuell — ein Mensch
-  trägt die TXT-Records ein und stößt die Erneuerung an; automatisch wird es
-  erst mit einer Provider-Anbindung (Cloudflare & Co., Zugangsdaten je Zone).
-  Offen ist außerdem eine feinere Retry-/Rate-Limit-Steuerung.
+* **Zertifikate**: dns-01 für Wildcards ist gebaut und abgenommen (TXT-Records
+  von Hand), und seit dem 5.12.2026 setzt und räumt das Panel sie selbst, wenn
+  `[dns]` in `panel.toml` einen Anbieter nennt — gebaut ist Cloudflare, weitere
+  Anbieter (Route53, Hetzner, INWX …) brauchen je ein eigenes Modul und einen
+  Lauf gegen die echte API. Offen ist außerdem eine feinere
+  Retry-/Rate-Limit-Steuerung.
 * **WordPress**: Installation und Updates aus dem Panel, Staging-Klon. Ein
   Update schreibt ins Release und gehört damit in einen Deploy.
 * **Datenbanken**: PostgreSQL ist als panel-eigene Engine gebaut (anlegen,
-  Passwort, löschen, Tabellen, Dump); offen sind die Engine-Wahl je Site, der
-  Restore eines PostgreSQL-Dumps und MongoDB. Die SQL-Konsole je Datenbank ist
-  gebaut — nur lesend.
+  Passwort, löschen, Tabellen, Dump, Restore mit vorheriger Sicherung); seit
+  Welle 24 trägt jede Site ihre Engine (`database_engine`, Feld im Site-Formular)
+  und „Datenbank anlegen“ auf `/databases` geht den passenden Weg. Anlegen ist
+  seit Welle 25 auf beiden Engines wiederholbar — Rolle und Datenbank entstehen
+  nur, wenn sie fehlen, das Passwort gilt danach — ein zweiter Klick ist eine
+  Reparatur. Offen ist MongoDB. Die SQL-Konsole je Datenbank ist gebaut — nur
+  lesend.
 * **System**: `rlimit`/`oom`-Blick auf einzelne Prozesse. `ping` und
   `traceroute` sind mit der Netz-Diagnose (`/net`) gebaut.
 * **Docker**: `exec` in einen Container, eigene Netzwerke **anlegen** und eine
@@ -744,7 +824,8 @@ Welle in [`docs/ROADMAP.md`](docs/ROADMAP.md):
   nachzuvollziehen ist, und `daemon.json` (Spiegel, Log-Rotation, cgroup-Treiber)
   gilt für jeden Container auf dem Host.
 * **Betrieb**: Auswertung mit GoAccess. Das Integritätsmanifest pro Release ist
-  mit Punkt 38 gebaut und auf `/sites/{slug}/integrity` sichtbar.
+  mit Punkt 38 gebaut und auf `/sites/{slug}/integrity` sichtbar, die
+  Restore-Probe mit Welle 18 auf `/backups`.
 * **APT-Repository**: Veröffentlichung unter einer festen Host-Adresse
   (Erzeugung, Signatur und Selbsttest sind fertig).
 

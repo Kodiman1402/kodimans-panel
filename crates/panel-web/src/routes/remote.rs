@@ -50,6 +50,12 @@ fn flash(query: &FlashQuery) -> Option<Flash<'static>> {
             ok: true,
             text: "Kopie liegt jetzt im lokalen Backup-Verzeichnis — Wiederherstellen wie gewohnt.",
         }),
+        (Some("downloaded_locked"), _) => Some(Flash {
+            ok: true,
+            text: "Kopie liegt verschlüsselt im lokalen Backup-Verzeichnis. Zum Wiederherstellen \
+                   zuerst mit `age --decrypt --identity <schlüssel>` öffnen oder in panel.toml \
+                   backup.age_identity setzen.",
+        }),
         (Some("deleted"), _) => Some(Flash {
             ok: true,
             text: "Kopie auf dem Ziel gelöscht.",
@@ -223,7 +229,7 @@ pub async fn file(
     };
 
     match state::call(&state, &request).await {
-        Ok(IpcResponse::RemoteBackup(_)) => {
+        Ok(IpcResponse::RemoteBackup(report)) => {
             audit(
                 &state,
                 &session.user.username,
@@ -233,6 +239,13 @@ pub async fn file(
                 &ip,
             )
             .await;
+            // A copy that stays encrypted is not something the restore path
+            // can use, so the redirect says which of the two happened.
+            let ok = if report.downloaded_encrypted {
+                "downloaded_locked"
+            } else {
+                ok
+            };
             redirect(&format!("/backups/remote?ok={ok}"))
         }
         Ok(other) => {

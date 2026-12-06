@@ -509,6 +509,21 @@ pub(crate) async fn begin(state: &AppState, site: &Site) -> Result<String, Failu
     }
 }
 
+/// `UploadBegin`: a staging file that belongs to **no** site.
+///
+/// A PostgreSQL dump is not a release of any site, so it cannot use
+/// [`begin`] — the daemon would refuse a slug that is not a site, and a dump
+/// staged under a site's name would be addressable from that site's deploy.
+pub(crate) async fn begin_detached(state: &AppState) -> Result<String, Failure> {
+    match state::call(state, &Request::UploadBegin).await {
+        Ok(IpcResponse::UploadStarted { upload, .. }) => Ok(upload),
+        Ok(other) => Err(Failure::Unexpected(format!(
+            "unerwartete Antwort auf UploadBegin: {other:?}"
+        ))),
+        Err(error) => Err(Failure::Daemon(error)),
+    }
+}
+
 /// `DeployChunk`: append one base64 chunk to the staging file.
 pub(crate) async fn send_chunk(
     state: &AppState,
@@ -523,6 +538,29 @@ pub(crate) async fn send_chunk(
         Ok(IpcResponse::Ok) => Ok(()),
         Ok(other) => Err(Failure::Unexpected(format!(
             "unerwartete Antwort auf DeployChunk: {other:?}"
+        ))),
+        Err(error) => Err(Failure::Daemon(error)),
+    }
+}
+
+/// `UploadChunk`: the same chunk for a site-free upload.
+///
+/// The daemon keys chunks by upload id, so a `DeployChunk` would work too —
+/// but only by accident, and a request that says "deploy" must not be the one
+/// that fills a database dump.
+pub(crate) async fn send_detached_chunk(
+    state: &AppState,
+    upload: &str,
+    bytes: &[u8],
+) -> Result<(), Failure> {
+    let request = Request::UploadChunk {
+        upload: upload.to_string(),
+        data: encode_upload_chunk(bytes),
+    };
+    match state::call(state, &request).await {
+        Ok(IpcResponse::Ok) => Ok(()),
+        Ok(other) => Err(Failure::Unexpected(format!(
+            "unerwartete Antwort auf UploadChunk: {other:?}"
         ))),
         Err(error) => Err(Failure::Daemon(error)),
     }

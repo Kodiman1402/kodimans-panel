@@ -113,6 +113,44 @@ enum Command {
         /// Site slug
         slug: String,
     },
+    /// Report the last restore probe, or start one
+    ///
+    /// Prints the stored verdict per part (database, settings, nginx sites,
+    /// website archive). Exit 2 when the last run failed, 1 when it never ran.
+    ///
+    /// `--run` starts a probe through the daemon and waits for the report: the
+    /// same job the weekly loop and the button on `/backups` start.
+    BackupProbe {
+        /// Start a new probe and wait for its report
+        #[arg(long)]
+        run: bool,
+    },
+    /// Restore the host from the backup directory
+    ///
+    /// Prints a plan by default: the newest file of each kind, its SHA-256 and
+    /// where it would go. `--apply` writes and needs `--yes` on top, because it
+    /// replaces the database of a running panel.
+    ///
+    /// Before anything is overwritten, the previous database, `/etc/paneld`,
+    /// `/etc/kodimans` and the nginx site files are packed into
+    /// `vor-restore-<unix>.tgz` in the backup directory. Nothing is deleted:
+    /// unpacking goes over the existing tree, so a file that exists only on the
+    /// host survives. `/var/www` is the large part and only part of the run with
+    /// `--with-www`.
+    RestoreHost {
+        /// Backup directory; default `/var/backups/kodimans-panel`
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Also restore `/var/www` (the large part)
+        #[arg(long)]
+        with_www: bool,
+        /// Write to the host instead of printing the plan
+        #[arg(long)]
+        apply: bool,
+        /// Confirm that database and `/etc` are replaced
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -426,7 +464,113 @@ fn main() -> Result<()> {
         Command::Docker { action } => runtime()?.block_on(docker(config, action)),
         Command::Service { action } => runtime()?.block_on(service(config, action)),
         Command::Integrity { slug } => runtime()?.block_on(integrity(config, slug)),
+        Command::BackupProbe { run } => runtime()?.block_on(backup_probe(config, run)),
+        Command::RestoreHost {
+            dir,
+            with_www,
+            apply,
+            yes,
+        } => restore_host(config, dir, with_www, apply, yes),
     }
+}
+
+/// `panelctl restore-host`: the plan first, the restore only on request.
+///
+/// Exit codes follow the rest of the CLI: 0 when the plan is complete (or the
+/// restore ran), 2 when a part is missing — a timer or a playbook then sees the
+/// difference between "nichts zu tun" and "das Backup ist unvollständig".
+fn restore_host(
+    config: Config,
+    dir: Option<PathBuf>,
+    with_www: bool,
+    apply: bool,
+    yes: bool,
+) -> Result<()> {
+    use panel_system::hostrestore;
+
+    let layout = config.layout();
+    let targets = hostrestore::Targets::from_layout(&layout, config.db_path());
+    let dir = dir.unwrap_or_else(panel_system::backup::dir);
+    println!("Backup-Verzeichnis: {}", dir.display());
+
+    let plan = hostrestore::plan(&dir, &targets, with_www)?;
+    if plan.parts.is_empty() {
+        bail!("{} enthält kein Backup", dir.display());
+    }
+
+    // One line per part: kind, file, size, hash prefix, destination. The hash
+    // is printed at all so that two runs can be compared by eye.
+    for part in &plan.parts {
+        println!(
+            "  {:<28} {:<32} {:>9}  sha256 {}…  → {}",
+            hostrestore::label(part.kind),
+            part.file.name,
+            human(part.file.bytes),
+            &part.sha256[..12],
+            part.destination.display()
+        );
+    }
+    if !with_www {
+        println!("  (Web-Verzeichnisse bleiben liegen; mit --with-www werden sie mitgesichert)");
+    }
+    for kind in &plan.missing {
+        println!("  fehlt: {}", hostrestore::label(*kind));
+    }
+
+    if !apply {
+        if plan.complete() {
+            println!("\nTrockenlauf: nichts geschrieben. Einspielen mit `--apply --yes`.");
+            return Ok(());
+        }
+        println!("\nDer Plan ist unvollständig — ein Einspielen würde nur Teile ersetzen.");
+        std::process::exit(2);
+    }
+
+    if !yes {
+        bail!(
+            "`--apply` ersetzt Datenbank, Einstellungen und Site-Dateien. \
+             Zur Bestätigung erneut mit `--yes` aufrufen."
+        );
+    }
+    if !plan.complete() {
+        bail!(
+            "Der Plan ist unvollständig ({}). Erst ein vollständiges Backup abwarten \
+             oder die fehlenden Dateien in {} ablegen.",
+            plan.missing
+                .iter()
+                .map(|kind| hostrestore::label(*kind))
+                .collect::<Vec<_>>()
+                .join(", "),
+            dir.display()
+        );
+    }
+
+    // Seconds since the epoch: sortable, unambiguous, independent of the zone.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs().to_string())
+        .unwrap_or_else(|_| "jetzt".to_string());
+
+    let report = hostrestore::apply(&plan, &targets, &stamp)?;
+    for step in &report.steps {
+        println!("{step}");
+    }
+    if let Some(copy) = &report.database_backup {
+        println!("Bisherige Datenbank liegt als {}", copy.display());
+    }
+
+    // The vhost files come back with the archive; `nginx -t` is the cheapest
+    // proof that the host can still serve them.
+    let installer = NginxInstaller::new(config);
+    match installer.test() {
+        Ok(line) => println!("nginx -t: {line}"),
+        Err(err) => println!("nginx -t meldet: {err}"),
+    }
+    println!(
+        "\nNächster Schritt: `systemctl restart panel-web paneld` (sonst arbeitet \
+         der laufende Prozess mit der alten Datenbank weiter), danach `panelctl doctor`."
+    );
+    Ok(())
 }
 
 /// `panelctl integrity <slug>`: the `/sites/{slug}/integrity` page as text.
@@ -1536,6 +1680,108 @@ async fn uptime(config: Config) -> Result<()> {
     Ok(())
 }
 
+/// Print the last restore probe — or start one and wait for it.
+///
+/// Exit 2 when the last run failed (a script can mail that), 1 when the probe
+/// never ran: "no evidence" is not "everything is fine".
+async fn backup_probe(config: Config, run: bool) -> Result<()> {
+    let mut client = connect(&config).await?;
+
+    if run {
+        match client
+            .call(&Request::BackupProbeRun)
+            .await
+            .map_err(|err| anyhow::anyhow!("{err}"))?
+        {
+            Response::BackupProbeStarted => println!("probe started, waiting for the report"),
+            Response::Error(error) => {
+                bail!("cannot start the probe: {} ({})", error.message, error.code)
+            }
+            other => bail!("unexpected reply: {other:?}"),
+        }
+
+        // The daemon answers `busy` for a started job and writes the report
+        // when it is done; polling keeps the connection short.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let report = fetch_probe(&mut client).await?;
+            if !report.running {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                bail!("the probe did not finish within 30 minutes");
+            }
+        }
+    }
+
+    let report = fetch_probe(&mut client).await?;
+    let Some(at) = report.at else {
+        println!("no restore probe has run yet — `panelctl backup-probe --run` starts one");
+        println!("backup directory: {}", report.dir);
+        std::process::exit(1);
+    };
+
+    println!(
+        "restore probe: {}",
+        if report.ok { "passed" } else { "FAILED" }
+    );
+    println!(
+        "  last run {} ({}s)",
+        local_stamp(at).unwrap_or_else(|| at.to_string()),
+        report.duration_secs
+    );
+    println!(
+        "  {} site(s), {} with a manifest, {} file(s), {} bytes, {} skipped",
+        report.sites, report.releases, report.files, report.bytes, report.skipped
+    );
+    for part in &report.parts {
+        println!(
+            "  {:<8} {:<8} {}",
+            probe_kind(part.kind),
+            probe_state(part.status),
+            part.detail
+        );
+    }
+    for problem in &report.problems {
+        println!("  - {problem}");
+    }
+
+    if !report.ok {
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
+async fn fetch_probe(client: &mut Client) -> Result<panel_ipc::BackupProbeReport> {
+    match client
+        .call(&Request::BackupProbe)
+        .await
+        .map_err(|err| anyhow::anyhow!("{err}"))?
+    {
+        Response::BackupProbe(report) => Ok(report),
+        other => bail!("unexpected reply: {other:?}"),
+    }
+}
+
+fn probe_kind(kind: panel_ipc::BackupKind) -> &'static str {
+    match kind {
+        panel_ipc::BackupKind::Database => "database",
+        panel_ipc::BackupKind::PaneldEtc => "etc",
+        panel_ipc::BackupKind::NginxSites => "nginx",
+        panel_ipc::BackupKind::Www => "www",
+        panel_ipc::BackupKind::Other => "other",
+    }
+}
+
+fn probe_state(state: panel_ipc::BackupProbeStatus) -> &'static str {
+    match state {
+        panel_ipc::BackupProbeStatus::Ok => "ok",
+        panel_ipc::BackupProbeStatus::Failed => "FAILED",
+        panel_ipc::BackupProbeStatus::Missing => "missing",
+    }
+}
+
 /// Open one connection to `paneld` with the token from the runtime directory.
 ///
 /// Every subcommand that talks to the daemon starts here, so a missing socket
@@ -1667,6 +1913,20 @@ mod tests {
             Command::Integrity { slug } if slug == "demo"
         ));
         assert!(Cli::try_parse_from(["panelctl", "integrity"]).is_err());
+    }
+
+    /// `--run` is the only thing that starts a probe; without it the command
+    /// reads, so a cron wrapper cannot kick off gigabytes by accident.
+    #[test]
+    fn the_restore_probe_reads_unless_run_is_given() {
+        assert!(matches!(
+            parse(&["panelctl", "backup-probe"]),
+            Command::BackupProbe { run: false }
+        ));
+        assert!(matches!(
+            parse(&["panelctl", "backup-probe", "--run"]),
+            Command::BackupProbe { run: true }
+        ));
     }
 
     /// Byte sizes are printed in the unit an operator reads.

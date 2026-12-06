@@ -298,6 +298,10 @@ pub struct Config {
     /// require EAB ignore them.
     pub acme_eab_kid: Option<String>,
     pub acme_eab_hmac: Option<String>,
+    /// DNS provider for dns-01 (`[dns]` in `panel.toml`). `None` means the
+    /// operator publishes the TXT records by hand — the default, because a
+    /// token would be one more secret on every host.
+    pub dns: Option<crate::dns::ProviderConfig>,
     /// Group that may read the IPC socket and token. `None` keeps both
     /// root-only (`0600`), which is fine as long as the UI runs as root too.
     /// A packaged install sets this to the group of the `panel-web` user.
@@ -324,6 +328,29 @@ pub struct Config {
     /// Shortest password the forms accept. The CLI keeps the stricter
     /// `panel_core::MIN_PASSWORD_LEN`; this only moves the UI's own floor.
     pub password_min_len: usize,
+    /// Refuse everything but the account pages to an `admin` without a
+    /// confirmed second factor.
+    ///
+    /// Off by default: the panel cannot know whether the operator has an
+    /// authenticator app at hand, and a wrong system clock makes every TOTP
+    /// code invalid — a default that locks the only admin out of his own panel
+    /// would be worse than the risk it removes. Switched on, it is enforced by
+    /// a middleware (`panel_web::routes`), so *every* page is covered and not
+    /// just the ones with a role guard; only `/account*` (where the setup
+    /// lives), the login/logout routes, `/setup` and `/healthz` stay open.
+    /// Read at start, so a change needs `systemctl restart panel-web` — and
+    /// that restart is also the documented way back out if a device is lost.
+    pub require_2fa_for_admins: bool,
+    /// Ask `crt.sh` once a day whether a certificate exists for any of the
+    /// panel's domains that the panel did not order.
+    ///
+    /// On by default: the query is read-only, the answer is cached in
+    /// `<root>/ct.json`, and a name that turns up in a CT log without its own
+    /// order is the earliest sign of a domain delegated to the wrong host. The
+    /// only thing that leaves the host is the domain name itself, which is
+    /// already public in those logs. `false` turns every query off — the page
+    /// then shows no CT card at all.
+    pub ct_monitor: bool,
     /// Addresses and ranges (`203.0.113.0/24`) that may reach the UI at all.
     ///
     /// Empty — the default — allows every address; the process still binds
@@ -411,6 +438,21 @@ pub struct Config {
     pub remote_backup_keep: u32,
     /// `rclone` binary the daemon calls.
     pub remote_backup_rclone_bin: PathBuf,
+    /// `age` recipient for the remote copies (`[backup] age_recipient`).
+    ///
+    /// `None` — the default — uploads plaintext, exactly as before. A native
+    /// `age1…` public key encrypts every upload first: the copy lands as
+    /// `<name>.age`, and the private key never touches this host. See
+    /// [`crate::backupage`].
+    pub backup_age_recipient: Option<String>,
+    /// `age` private key for decrypting a download.
+    ///
+    /// `None` leaves a downloaded copy encrypted — the operator decrypts it
+    /// where the key lives. Set, the panel turns `<name>.age` back into
+    /// `<name>` in the local directory, where the restore path finds it.
+    pub backup_age_identity: Option<PathBuf>,
+    /// `age` binary the daemon calls.
+    pub backup_age_bin: PathBuf,
     /// `docker` binary the daemon calls for `/docker`.
     pub docker_bin: PathBuf,
     /// Container name prefixes that may be started, stopped or restarted.
@@ -450,6 +492,29 @@ pub struct Config {
     pub monitor_load_per_core_hundredths: u16,
 }
 
+/// `[dns]` in `panel.toml`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DnsFile {
+    /// Only `cloudflare` today; `None` means `cloudflare`.
+    provider: Option<String>,
+    token: Option<String>,
+    /// Zone holding the records; `None` looks it up from the record name.
+    zone: Option<String>,
+}
+
+/// `[backup]` in `panel.toml`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupFile {
+    /// Native `age1…` public key; `None` uploads plaintext.
+    age_recipient: Option<String>,
+    /// Private key file for downloads; the panel hands the path to `age`.
+    age_identity: Option<PathBuf>,
+    /// `age` binary when it is not on `PATH`.
+    age_bin: Option<PathBuf>,
+}
+
 /// On-disk representation. Every field is optional so that a minimal
 /// `profile = "local-nginx"` file works.
 #[derive(Debug, Default, Deserialize)]
@@ -468,12 +533,16 @@ struct FileConfig {
     acme_directory: Option<String>,
     acme_eab_kid: Option<String>,
     acme_eab_hmac: Option<String>,
+    dns: Option<DnsFile>,
+    backup: Option<BackupFile>,
     group: Option<String>,
     db: Option<PathBuf>,
     trust_proxy: Option<bool>,
     audit_keep_days: Option<u32>,
     session_hours: Option<u32>,
     password_min_len: Option<usize>,
+    require_2fa_for_admins: Option<bool>,
+    ct_monitor: Option<bool>,
     allowed_networks: Option<Vec<String>>,
     timezone: Option<String>,
     firewall_bin: Option<PathBuf>,
@@ -568,6 +637,7 @@ impl Config {
             acme_directory: None,
             acme_eab_kid: None,
             acme_eab_hmac: None,
+            dns: None,
             group: None,
             db: None,
             trust_proxy: false,
@@ -576,6 +646,13 @@ impl Config {
             // value is a deliberate decision, not the default.
             session_hours: 12,
             password_min_len: panel_core::MIN_PASSWORD_LEN,
+            // A second factor stays a recommendation until the operator says
+            // otherwise; see the field documentation for why.
+            require_2fa_for_admins: false,
+            // The CT check reads public logs and is cheap; a name in a CT log
+            // that the panel did not order is worth a look, so it runs until an
+            // operator says otherwise.
+            ct_monitor: true,
             allowed_networks: Vec::new(),
             timezone: String::new(),
             firewall_bin: match profile {
@@ -649,6 +726,15 @@ impl Config {
                 ProfileKind::Production => PathBuf::from("/usr/bin/rclone"),
                 _ => PathBuf::from("rclone"),
             },
+            // Encryption of the remote copies stays off until an operator
+            // supplies a public key: a key that the panel invented would lock
+            // the operator out of their own backups.
+            backup_age_recipient: None,
+            backup_age_identity: None,
+            backup_age_bin: match profile {
+                ProfileKind::Production => PathBuf::from("/usr/bin/age"),
+                _ => PathBuf::from("age"),
+            },
             // Docker is read-only until an operator lists a prefix: a container
             // can hold anything, and "stop" on the wrong one is an outage.
             docker_bin: match profile {
@@ -716,6 +802,25 @@ impl Config {
         if let Some(hmac) = file.acme_eab_hmac {
             config.acme_eab_hmac = non_empty(hmac);
         }
+        if let Some(dns) = file.dns {
+            // `provider` is optional so that a token alone is enough for
+            // the only provider that exists today.
+            let raw = dns.provider.as_deref().unwrap_or("cloudflare");
+            let kind = crate::dns::ProviderKind::parse(raw)
+                .map_err(|err| SystemError::Config(err.to_string()))?;
+            let token = dns.token.and_then(non_empty).ok_or_else(|| {
+                SystemError::Config(
+                    "[dns] braucht `token` — ohne Token kann das Panel den \
+                     TXT-Record nicht setzen"
+                        .into(),
+                )
+            })?;
+            config.dns = Some(crate::dns::ProviderConfig::new(
+                kind,
+                token,
+                dns.zone.and_then(non_empty),
+            ));
+        }
         if let Some(group) = file.group {
             config.group = non_empty(group);
         }
@@ -733,6 +838,12 @@ impl Config {
         }
         if let Some(len) = file.password_min_len {
             config.password_min_len = len;
+        }
+        if let Some(require) = file.require_2fa_for_admins {
+            config.require_2fa_for_admins = require;
+        }
+        if let Some(ct) = file.ct_monitor {
+            config.ct_monitor = ct;
         }
         if let Some(networks) = file.allowed_networks {
             config.allowed_networks = networks;
@@ -821,6 +932,17 @@ impl Config {
         }
         if let Some(bin) = file.remote_backup_rclone_bin {
             config.remote_backup_rclone_bin = bin;
+        }
+        if let Some(backup) = file.backup {
+            if let Some(recipient) = backup.age_recipient {
+                config.backup_age_recipient = non_empty(recipient);
+            }
+            if let Some(identity) = backup.age_identity {
+                config.backup_age_identity = non_empty_path(identity);
+            }
+            if let Some(bin) = backup.age_bin {
+                config.backup_age_bin = bin;
+            }
         }
         if let Some(bin) = file.docker_bin {
             config.docker_bin = bin;
@@ -993,6 +1115,22 @@ impl Config {
                 return Err(SystemError::Config(
                     "acme_eab_kid and acme_eab_hmac must be set together".into(),
                 ))
+            }
+        }
+        if let Some(dns) = &self.dns {
+            if let Some(zone) = &dns.zone {
+                let looks_like_a_name = !zone.starts_with('.')
+                    && !zone.ends_with('.')
+                    && !zone.contains("..")
+                    && zone.split('.').count() >= 2
+                    && zone
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+                if !looks_like_a_name {
+                    return Err(SystemError::Config(format!(
+                        "dns.zone `{zone}` is not a zone name (example: example.com)"
+                    )));
+                }
             }
         }
         if let Some(db) = &self.db {
@@ -1184,6 +1322,38 @@ impl Config {
             return Err(SystemError::Config(
                 "remote_backup_rclone_bin must not be empty; use `rclone` to look it up on PATH"
                     .into(),
+            ));
+        }
+        // A recipient that is only nearly right encrypts into a key nobody
+        // holds. Learning that at 03:15, with the copy already written, is too
+        // late; `paneld` refuses to start instead.
+        if let Some(recipient) = &self.backup_age_recipient {
+            crate::backupage::valid_recipient(recipient).map_err(|message| {
+                SystemError::Config(format!("backup.age_recipient: {message}"))
+            })?;
+        }
+        // One half alone would look configured and do nothing: without a
+        // recipient nothing is encrypted, so an identity could never decrypt.
+        if self.backup_age_identity.is_some() && self.backup_age_recipient.is_none() {
+            return Err(SystemError::Config(
+                "backup.age_identity needs `backup.age_recipient`: without a recipient nothing \
+                 is encrypted"
+                    .into(),
+            ));
+        }
+        if let Some(identity) = &self.backup_age_identity {
+            // `age` opens the file in the daemon's working directory; a
+            // relative path would silently point somewhere else.
+            if !identity.is_absolute() {
+                return Err(SystemError::Config(format!(
+                    "backup.age_identity `{}` must be an absolute path",
+                    identity.display()
+                )));
+            }
+        }
+        if self.backup_age_bin.as_os_str().is_empty() {
+            return Err(SystemError::Config(
+                "backup.age_bin must not be empty; use `age` to look it up on PATH".into(),
             ));
         }
         if self.docker_bin.as_os_str().is_empty() {
@@ -1785,6 +1955,46 @@ mod tests {
     }
 
     #[test]
+    fn the_second_factor_is_only_required_when_the_operator_says_so() {
+        // Default: a recommendation. A wrong clock or a lost phone must not
+        // lock the only admin out of a freshly installed panel.
+        let dev = Config::for_profile(ProfileKind::Dev).unwrap();
+        assert!(!dev.require_2fa_for_admins);
+
+        let (_dir, path) = write_config(
+            r#"profile = "production"
+require_2fa_for_admins = true
+"#,
+        );
+        assert!(Config::load(&path).unwrap().require_2fa_for_admins);
+
+        // And it can be turned off again, which is the documented way back in
+        // for an admin whose device is gone.
+        let (_dir, path) = write_config(
+            r#"profile = "production"
+require_2fa_for_admins = false
+"#,
+        );
+        assert!(!Config::load(&path).unwrap().require_2fa_for_admins);
+    }
+
+    #[test]
+    fn the_ct_monitor_runs_until_the_operator_turns_it_off() {
+        // On by default: it reads public logs, writes a cached file and asks
+        // nothing of the operator.
+        let dev = Config::for_profile(ProfileKind::Dev).unwrap();
+        assert!(dev.ct_monitor);
+
+        // Off is the answer for a host whose outgoing traffic is audited.
+        let (_dir, path) = write_config(
+            r#"profile = "production"
+ct_monitor = false
+"#,
+        );
+        assert!(!Config::load(&path).unwrap().ct_monitor);
+    }
+
+    #[test]
     fn audit_retention_is_opt_in_and_rejects_zero() {
         // Default: the log stays, which is what every install had before.
         for profile in [
@@ -1956,5 +2166,128 @@ mod tests {
         let (_dir, path) = write_config("profile = \"dev\"\nnotify_mail_bin = \"\"\n");
         let err = Config::load(&path).unwrap_err();
         assert!(err.to_string().contains("notify_mail_bin"), "got: {err}");
+    }
+
+    #[test]
+    fn the_dns_section_configures_a_provider() {
+        let (_dir, path) = write_config(
+            "profile = \"dev\"\n\
+             [dns]\n\
+             provider = \"cloudflare\"\n\
+             token = \"tok\"\n\
+             zone = \"example.com\"\n",
+        );
+        let config = Config::load(&path).unwrap();
+        let dns = config.dns.expect("provider");
+        assert_eq!(dns.kind, crate::dns::ProviderKind::Cloudflare);
+        assert_eq!(dns.token, "tok");
+        assert_eq!(dns.zone.as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn a_dns_section_without_a_token_is_refused() {
+        let (_dir, path) = write_config("profile = \"dev\"\n[dns]\nprovider = \"cloudflare\"\n");
+        let err = Config::load(&path).unwrap_err();
+        assert!(err.to_string().contains("token"), "got: {err}");
+    }
+
+    #[test]
+    fn an_unknown_dns_provider_is_refused() {
+        let (_dir, path) =
+            write_config("profile = \"dev\"\n[dns]\ntoken = \"tok\"\nprovider = \"route53\"\n");
+        let err = Config::load(&path).unwrap_err();
+        assert!(err.to_string().contains("route53"), "got: {err}");
+    }
+
+    #[test]
+    fn a_nonsense_zone_is_refused() {
+        let (_dir, path) =
+            write_config("profile = \"dev\"\n[dns]\ntoken = \"tok\"\nzone = \"example\"\n");
+        let err = Config::load(&path).unwrap_err();
+        assert!(err.to_string().contains("dns.zone"), "got: {err}");
+    }
+
+    #[test]
+    fn without_a_dns_section_nothing_changes() {
+        let (_dir, path) = write_config("profile = \"dev\"\n");
+        assert!(Config::load(&path).unwrap().dns.is_none());
+    }
+
+    #[test]
+    fn the_backup_section_configures_encryption() {
+        let (_dir, path) = write_config(
+            "profile = \"dev\"\n\
+             [backup]\n\
+             age_recipient = \"age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p\"\n\
+             age_identity = \"/root/backup-identity.txt\"\n\
+             age_bin = \"/usr/local/bin/age\"\n",
+        );
+        let config = Config::load(&path).unwrap();
+        assert_eq!(
+            config.backup_age_recipient.as_deref(),
+            Some("age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p")
+        );
+        assert_eq!(
+            config.backup_age_identity.as_deref(),
+            Some(std::path::Path::new("/root/backup-identity.txt"))
+        );
+        assert_eq!(config.backup_age_bin, PathBuf::from("/usr/local/bin/age"));
+    }
+
+    #[test]
+    fn without_a_backup_section_the_uploads_stay_plain() {
+        let (_dir, path) = write_config("profile = \"dev\"\n");
+        let config = Config::load(&path).unwrap();
+        assert!(config.backup_age_recipient.is_none());
+        assert!(config.backup_age_identity.is_none());
+        assert_eq!(config.backup_age_bin, PathBuf::from("age"));
+    }
+
+    #[test]
+    fn a_recipient_that_cannot_be_a_key_is_refused() {
+        for bad in [
+            "age1kb3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p",
+            "alice@example.com",
+        ] {
+            let (_dir, path) = write_config(&format!(
+                "profile = \"dev\"\n[backup]\nage_recipient = \"{bad}\"\n"
+            ));
+            let err = Config::load(&path).unwrap_err();
+            assert!(
+                err.to_string().contains("backup.age_recipient"),
+                "{bad}: {err}"
+            );
+        }
+
+        // An empty value means "off", not a typo to shout about.
+        let (_dir, path) = write_config("profile = \"dev\"\n[backup]\nage_recipient = \"\"\n");
+        assert!(Config::load(&path).unwrap().backup_age_recipient.is_none());
+    }
+
+    #[test]
+    fn an_identity_without_a_recipient_is_refused() {
+        let (_dir, path) = write_config(
+            "profile = \"dev\"\n[backup]\nage_identity = \"/root/backup-identity.txt\"\n",
+        );
+        let err = Config::load(&path).unwrap_err();
+        assert!(err.to_string().contains("age_recipient"), "got: {err}");
+    }
+
+    #[test]
+    fn a_relative_identity_is_refused() {
+        let (_dir, path) = write_config(
+            "profile = \"dev\"\n[backup]\n\
+             age_recipient = \"age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p\"\n\
+             age_identity = \"backup-identity.txt\"\n",
+        );
+        let err = Config::load(&path).unwrap_err();
+        assert!(err.to_string().contains("absolute"), "got: {err}");
+    }
+
+    #[test]
+    fn an_empty_age_binary_is_refused() {
+        let (_dir, path) = write_config("profile = \"dev\"\n[backup]\nage_bin = \"\"\n");
+        let err = Config::load(&path).unwrap_err();
+        assert!(err.to_string().contains("backup.age_bin"), "got: {err}");
     }
 }

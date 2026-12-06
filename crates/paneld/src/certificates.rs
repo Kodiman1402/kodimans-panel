@@ -10,9 +10,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use panel_core::Slug;
 use panel_ipc::{
-    CertState, CertificateListReport, CertificateReport, DnsTxtRecord, Response, RpcError,
+    CertState, CertificateListReport, CertificateReport, CtDomain, CtReport, CtState, DnsTxtRecord,
+    Response, RpcError,
 };
-use panel_system::{certs, AcmeIssuer, Layout, EXPIRY_WARNING_SECS};
+use panel_system::{certs, ct, AcmeIssuer, Layout, EXPIRY_WARNING_SECS};
+
+use crate::DaemonState;
 
 /// File nginx serves as the certificate chain.
 const CHAIN_FILE: &str = "fullchain.pem";
@@ -46,7 +49,10 @@ pub fn status(layout: &Layout, acme: Option<&AcmeIssuer>, raw_slug: &str) -> Res
 /// anything else is not a site certificate nginx could serve. A handful of
 /// SANs per site keeps the frame far below `MAX_FRAME_LEN` even for hundreds
 /// of sites, so unlike the log report there is nothing to truncate here.
-pub fn list(layout: &Layout, acme: Option<&AcmeIssuer>) -> Response {
+///
+/// `ct_enabled` is `panel.toml`'s `ct_monitor`: with it off the page shows no
+/// Certificate-Transparency card at all, so the cached report is not sent.
+pub fn list(layout: &Layout, acme: Option<&AcmeIssuer>, ct_enabled: bool) -> Response {
     let now = now();
     let mut reports = Vec::new();
 
@@ -68,7 +74,60 @@ pub fn list(layout: &Layout, acme: Option<&AcmeIssuer>) -> Response {
     }
 
     sort_by_urgency(&mut reports);
-    Response::Certificates(CertificateListReport { certs: reports })
+    Response::Certificates(CertificateListReport {
+        certs: reports,
+        ct: if ct_enabled {
+            Some(ct_report(layout, now))
+        } else {
+            None
+        },
+    })
+}
+
+/// The last Certificate-Transparency round for the page.
+///
+/// A host that never ran one gets `at: None` and an empty list — the card then
+/// says "not checked yet" instead of pretending a clean result, which is the
+/// difference between "the mirror has nothing" and "nobody asked".
+fn ct_report(layout: &Layout, now: i64) -> CtReport {
+    let report = ct::read_state(&layout.root);
+    CtReport {
+        at: report.as_ref().map(|stored| stored.at),
+        stale: report
+            .as_ref()
+            .map(|stored| stored.stale(now))
+            .unwrap_or(false),
+        stale_secs: ct::STALE_SECS,
+        interval_secs: ct::INTERVAL_SECS,
+        domains: report
+            .as_ref()
+            .map(|stored| {
+                stored
+                    .domains
+                    .iter()
+                    .map(|check| CtDomain {
+                        domain: check.domain.clone(),
+                        slugs: check.slugs.clone(),
+                        state: ct_state(check.state),
+                        entries: check.entries,
+                        issuers: check.issuers.clone(),
+                        newest: check.newest.clone(),
+                        foreign: check.foreign.clone(),
+                        detail: check.detail.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        error: report.and_then(|stored| stored.error),
+    }
+}
+
+fn ct_state(state: ct::CheckState) -> CtState {
+    match state {
+        ct::CheckState::Ok => CtState::Ok,
+        ct::CheckState::Foreign => CtState::Foreign,
+        ct::CheckState::Error => CtState::Error,
+    }
 }
 
 /// `true` when `dir/fullchain.pem` exists, whatever kind of entry it is.
@@ -279,6 +338,144 @@ fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// How often the loop asks whether a CT round is due. Cheap: one small file.
+const CT_TICK: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Let the host settle after a restart before the first round reads every
+/// chain and talks to a third party.
+const CT_FIRST_DELAY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Start the Certificate-Transparency monitor.
+///
+/// A fixed `sleep` of a day would push the next round further out with every
+/// restart; this loop compares the clock with the stored report (like the
+/// restore probe), so the schedule survives restarts and a host that was off
+/// simply checks after boot. With `ct_monitor = false` nothing is started at
+/// all — no thread, no query.
+pub fn spawn(state: std::sync::Arc<DaemonState>) {
+    if !state.config.ct_monitor {
+        tracing::debug!("ct monitor is switched off in panel.toml");
+        return;
+    }
+
+    tokio::spawn(async move {
+        tokio::time::sleep(CT_FIRST_DELAY).await;
+        loop {
+            if ct::due(&state.layout.root, now()) {
+                let inner = std::sync::Arc::clone(&state);
+                match tokio::task::spawn_blocking(move || ct_pass(&inner)).await {
+                    Ok(report) if report.error.is_none() => tracing::info!(
+                        domains = report.domains.len(),
+                        foreign = report.foreign(),
+                        "ct round finished"
+                    ),
+                    Ok(report) => tracing::warn!(
+                        error = ?report.error,
+                        "ct round could not reach the mirror"
+                    ),
+                    Err(err) => tracing::error!(error = %err, "ct task failed"),
+                }
+            }
+            tokio::time::sleep(CT_TICK).await;
+        }
+    });
+}
+
+/// One round against the real mirror, with the notifications it implies.
+fn ct_pass(state: &DaemonState) -> ct::Report {
+    let api = match ct::CrtshApi::new() {
+        Ok(api) => api,
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot build the crt.sh client");
+            return ct::Report {
+                at: now(),
+                domains: Vec::new(),
+                error: Some(err.to_string()),
+            };
+        }
+    };
+
+    let report = ct_round(&state.layout, &api, now());
+
+    for check in &report.domains {
+        let topic = format!("ct:{}", check.domain);
+        if check.state != ct::CheckState::Foreign {
+            // The condition is gone (or never existed): the next confirmation
+            // is worth a "done" message, and a query error is not a reason to
+            // keep an old warning alive.
+            crate::alerts::clear_event(state, &topic);
+            continue;
+        }
+        crate::alerts::record_event(
+            state,
+            panel_system::Notice::new(
+                panel_system::NotifyLevel::Warning,
+                topic,
+                format!(
+                    "Certificate Transparency kennt für `{}` Zertifikate mit Namen, die das \
+                     Panel nicht bedient: {}. Prüfen, ob die Ausstellung erwartet war.",
+                    check.domain,
+                    check.foreign.join(", ")
+                ),
+            ),
+        );
+    }
+
+    report
+}
+
+/// One round: read the SANs, ask the source, store the report.
+///
+/// `now` is a parameter and the source is a trait, so a test can run a round
+/// against a fixed answer without a network or a clock.
+fn ct_round(layout: &Layout, source: &dyn ct::CtSource, now: i64) -> ct::Report {
+    let targets = ct_targets(layout);
+    let report = ct::round(source, &targets, now);
+    if let Err(err) = ct::write_state(&layout.root, &report) {
+        tracing::warn!(error = %err, "cannot store the ct report");
+    }
+    report
+}
+
+/// The SANs of every readable chain below `<ssl>`.
+///
+/// A certificate the daemon cannot read is skipped: it cannot say which names
+/// it serves, and guessing from the slug would ask the mirror about a name
+/// that may belong to someone else.
+fn ct_targets(layout: &Layout) -> Vec<ct::Target> {
+    let mut targets = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&layout.ssl) else {
+        return targets;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let Ok(slug) = Slug::parse(&entry.file_name().to_string_lossy()) else {
+            continue;
+        };
+        let fullchain = layout.cert_dir(&slug).join(CHAIN_FILE);
+        // `inspect` follows symlinks; refuse them here for the same reason the
+        // status page does.
+        let regular = std::fs::symlink_metadata(&fullchain)
+            .map(|meta| meta.is_file())
+            .unwrap_or(false);
+        if !regular {
+            continue;
+        }
+        match certs::inspect(Path::new(OPENSSL), &fullchain) {
+            Ok(facts) if !facts.names.is_empty() => targets.push(ct::Target {
+                slug: slug.to_string(),
+                names: facts.names,
+            }),
+            Ok(_) => tracing::debug!(slug = %slug, "certificate names no SAN, ct skips it"),
+            Err(err) => tracing::debug!(slug = %slug, error = %err, "cannot read the chain"),
+        }
+    }
+    targets.sort_by(|a, b| a.slug.cmp(&b.slug));
+    targets
 }
 
 #[cfg(test)]
@@ -660,7 +857,7 @@ mod tests {
         std::fs::write(bad.join(CHAIN_FILE), "irrelevant").unwrap();
         std::fs::write(layout.ssl.join("acme-account.json"), "{}").unwrap();
 
-        let Response::Certificates(list) = self::list(&layout, None) else {
+        let Response::Certificates(list) = self::list(&layout, None, false) else {
             panic!("expected a certificate list");
         };
 
@@ -674,7 +871,7 @@ mod tests {
         let (_dir, layout) = layout();
         std::fs::remove_dir_all(&layout.ssl).unwrap();
 
-        let Response::Certificates(list) = self::list(&layout, None) else {
+        let Response::Certificates(list) = self::list(&layout, None, false) else {
             panic!("expected a certificate list");
         };
         assert!(list.certs.is_empty());
@@ -717,5 +914,77 @@ mod tests {
             order,
             ["gone", "due-soon", "due-late", "broken", "absent", "alpha", "zeta"]
         );
+    }
+
+    /// A mirror that answers from a table — no network in a test.
+    struct Fixed(Vec<ct::Entry>, std::sync::Mutex<Vec<String>>);
+
+    impl ct::CtSource for Fixed {
+        fn query(&self, domain: &str) -> panel_system::Result<Vec<ct::Entry>> {
+            self.1.lock().unwrap().push(domain.to_string());
+            Ok(self.0.clone())
+        }
+    }
+
+    /// The round asks about the names the chains really serve, and stores the
+    /// report where the page reads it.
+    #[test]
+    fn a_ct_round_asks_about_the_san_names_and_stores_the_report() {
+        let (_dir, layout) = layout();
+        if !self_signed(&layout, "source") {
+            return;
+        }
+
+        let source = Fixed(
+            vec![ct::Entry {
+                id: 1,
+                issuer: "CA".into(),
+                not_before: "2026-01-01T00:00:00".into(),
+                not_after: "2026-04-01T00:00:00".into(),
+                names: vec!["example.com".into(), "mail.example.com".into()],
+            }],
+            std::sync::Mutex::new(Vec::new()),
+        );
+
+        let report = ct_round(&layout, &source, 1_800_000_000);
+
+        assert_eq!(
+            *source.1.lock().unwrap(),
+            vec!["example.com".to_string()],
+            "`www.` is folded into the apex, one query per name"
+        );
+        assert_eq!(report.domains.len(), 1);
+        assert_eq!(report.domains[0].domain, "example.com");
+        assert_eq!(report.domains[0].slugs, vec!["source".to_string()]);
+        // The pair serves `example.com` and `www.example.com`, not `mail.…`.
+        assert_eq!(
+            report.domains[0].foreign,
+            vec!["mail.example.com".to_string()]
+        );
+
+        // The page gets this from `<root>/ct.json`.
+        let stored = ct::read_state(&layout.root).expect("stored report");
+        assert_eq!(stored, report);
+        assert!(!ct::due(&layout.root, 1_800_000_000 + 60));
+    }
+
+    /// `list` only sends a CT report while the monitor is switched on.
+    #[test]
+    fn the_overview_sends_no_ct_report_when_the_monitor_is_off() {
+        let (_dir, layout) = layout();
+
+        let Response::Certificates(off) = list(&layout, None, false) else {
+            panic!("expected a certificate list");
+        };
+        assert!(off.ct.is_none(), "ct_monitor = false means no card");
+
+        let Response::Certificates(on) = list(&layout, None, true) else {
+            panic!("expected a certificate list");
+        };
+        let ct = on.ct.expect("the card is sent");
+        assert_eq!(ct.at, None, "the monitor never ran on this host");
+        assert!(ct.domains.is_empty());
+        assert_eq!(ct.stale_secs, ct::STALE_SECS);
+        assert_eq!(ct.interval_secs, ct::INTERVAL_SECS);
     }
 }

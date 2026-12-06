@@ -329,6 +329,13 @@ pub struct Run {
     /// UTC timestamp the job wrote (`2026-12-01T03:00:00Z`), empty when the
     /// line came from a job written by an older panel version.
     pub at: String,
+    /// Start stamp of the same run (`2026-12-01T03:00:00Z`).
+    ///
+    /// Only the per-site wrapper writes one (see [`crate::cron`]); a run
+    /// without a start line has no duration and says nothing about it.
+    pub started: Option<String>,
+    /// Seconds between start and end, when both stamps are known.
+    pub duration_secs: Option<i64>,
 }
 
 /// The last `limit` runs in the log, oldest first.
@@ -367,6 +374,10 @@ pub(crate) fn parse_run(line: &str) -> Option<Run> {
         name: validate_name(&name).ok()?,
         code,
         at,
+        // A plain `kodimans-exit=` line carries no start; pairing it with one
+        // is the caller's job (only the per-site log has start lines).
+        started: None,
+        duration_secs: None,
     })
 }
 

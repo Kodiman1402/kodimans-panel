@@ -679,6 +679,9 @@ pub trait Host: Send + Sync {
     fn write(&self, path: &Path, text: &str) -> Result<()>;
     /// `ufw reload` — lädt alle `*.rules`-Dateien neu.
     fn reload(&self) -> Result<()>;
+    /// Ruft `iptables <args>` auf und liefert `stdout`. `None` heißt: `iptables`
+    /// ist nicht installiert — dann gibt es auch keine Regel zu räumen.
+    fn iptables(&self, args: &[&str]) -> Result<Option<String>>;
 }
 
 /// Der echte Host: `std::fs` und `/usr/sbin/ufw`.
@@ -728,11 +731,157 @@ impl Host for CommandHost {
             stderr: if stderr.is_empty() { stdout } else { stderr },
         })
     }
+
+    fn iptables(&self, args: &[&str]) -> Result<Option<String>> {
+        let binary = Path::new("iptables");
+        let output = match Command::new(binary).args(args).output() {
+            Ok(output) => output,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(SystemError::io(binary, err)),
+        };
+        if output.status.success() {
+            return Ok(Some(String::from_utf8_lossy(&output.stdout).to_string()));
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Err(SystemError::Command {
+            cmd: format!("iptables {}", args.join(" ")),
+            stderr: if stderr.is_empty() { stdout } else { stderr },
+        })
+    }
 }
 
 /// Liest den Zustand des Hosts. `None` heißt: `ufw` ist nicht installiert.
 pub fn read_state(host: &dyn Host, paths: &Paths) -> Result<Option<State>> {
     Ok(host.read(&paths.before)?.map(|text| parse(&text)))
+}
+
+/// Nimmt die DNAT-Regeln des Panels aus der laufenden `PREROUTING`-Kette.
+///
+/// `ufw reload` baut die `*nat`-Tabelle **nicht** neu auf: die Zeilen aus
+/// `before.rules` werden bei jedem Laden angehängt. Ohne dieses Aufräumen
+/// stünde eine geänderte Weiterleitung hinter ihrer alten Fassung, und weil
+/// `iptables` die erste passende Regel nimmt, gälte weiter die alte — die
+/// neue wäre angelegt und wirkungslos (auf der Test-VM nachgemessen: zwei
+/// DNAT-Zeilen für denselben Port, `curl` lief ins Leere). Entfernt wird nur,
+/// was genau dem Muster dieses Moduls entspricht; fremde Regeln (Docker)
+/// bleiben stehen.
+///
+/// Aufzurufen **vor** dem Reload: danach legt `ufw` genau die Regeln aus der
+/// neuen Datei an, ohne Dubletten.
+fn prune_nat(host: &dyn Host) -> Result<()> {
+    for chain in ["PREROUTING", "POSTROUTING"] {
+        let Some(rules) = host.iptables(&["-t", "nat", "-S", chain])? else {
+            return Ok(());
+        };
+        for line in rules.lines() {
+            let Some(args) = delete_args(line) else {
+                continue;
+            };
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            host.iptables(&args)?;
+        }
+    }
+    Ok(())
+}
+
+/// Baut aus einer `iptables -S`-Zeile die `-D`-Argumente — oder `None`, wenn
+/// die Zeile nicht das Muster dieses Moduls trägt.
+///
+/// Erlaubt sind genau zwei Formen, je mit `tcp` oder `udp`:
+///
+/// ```text
+/// -A PREROUTING  [-i IF] -p P [-m P] --dport N -j DNAT --to-destination IPv4[:PORT]
+/// -A POSTROUTING -d IPv4/32 -p P [-m P] --dport N -j MASQUERADE
+/// ```
+///
+/// Alles andere (Docker-Ketten, andere Ziele, Kommentare) wird nicht angefasst:
+/// ein zu breites Muster würde beim Aufräumen fremde Regeln löschen.
+fn delete_args(line: &str) -> Option<Vec<String>> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let chain = *tokens.get(1)?;
+    if tokens.first()? != &"-A" || !matches!(chain, "PREROUTING" | "POSTROUTING") {
+        return None;
+    }
+    let mut port = false;
+    let mut source = false;
+    let mut destination = false;
+    let mut target = false;
+    let mut index = 2;
+    while index < tokens.len() {
+        match tokens[index] {
+            "-p" | "-m" => {
+                index += 1;
+                if !matches!(tokens.get(index)?, &"tcp" | &"udp") {
+                    return None;
+                }
+            }
+            "-i" if chain == "PREROUTING" => {
+                index += 1;
+                let iface = tokens.get(index)?;
+                if !iface
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+                {
+                    return None;
+                }
+            }
+            "-d" if chain == "POSTROUTING" => {
+                index += 1;
+                let value = tokens.get(index)?;
+                value.strip_suffix("/32")?.parse::<Ipv4Addr>().ok()?;
+                source = true;
+            }
+            "--dport" => {
+                index += 1;
+                tokens.get(index)?.parse::<u16>().ok()?;
+                port = true;
+            }
+            "-j" => {
+                index += 1;
+                let expected = if chain == "PREROUTING" {
+                    "DNAT"
+                } else {
+                    "MASQUERADE"
+                };
+                if tokens.get(index)? != &expected {
+                    return None;
+                }
+                target = true;
+            }
+            "--to-destination" if chain == "PREROUTING" => {
+                index += 1;
+                let value = tokens.get(index)?;
+                let (host, port_part) = match value.split_once(':') {
+                    Some((host, port)) => (host, Some(port)),
+                    None => (*value, None),
+                };
+                host.parse::<Ipv4Addr>().ok()?;
+                if let Some(port) = port_part {
+                    port.parse::<u16>().ok()?;
+                }
+                destination = true;
+            }
+            _ => return None,
+        }
+        index += 1;
+    }
+    let complete = if chain == "PREROUTING" {
+        port && target && destination
+    } else {
+        port && target && source
+    };
+    if !complete {
+        return None;
+    }
+    let mut args = vec![
+        "-t".to_string(),
+        "nat".to_string(),
+        "-D".to_string(),
+        chain.to_string(),
+    ];
+    args.extend(tokens[2..].iter().map(|token| token.to_string()));
+    Some(args)
 }
 
 /// Schreibt den Zustand und lädt `ufw` neu — mit Rückweg.
@@ -764,22 +913,24 @@ pub fn apply(host: &dyn Host, paths: &Paths, state: &State) -> Result<()> {
     }
 
     host.write(&paths.before, &next)?;
-    match host.reload() {
+    let applied = prune_nat(host).and_then(|()| host.reload());
+    match applied {
         Ok(()) => Ok(()),
         Err(err) => {
             let restored = host
                 .write(&paths.before, &before)
+                .and_then(|()| prune_nat(host))
                 .and_then(|()| host.reload());
             Err(match restored {
                 Ok(()) => SystemError::Other(format!(
-                    "`ufw reload` hat die neue Regel abgelehnt ({err}) — die alte \
+                    "Die neue Regel ließ sich nicht setzen ({err}) — die alte \
                      `/etc/ufw/before.rules` ist wiederhergestellt und geladen. \
                      Es wurde nichts geändert."
                 )),
                 Err(rollback) => SystemError::Other(format!(
-                    "`ufw reload` ist gescheitert ({err}), und das Zurückschreiben der alten \
-                     Datei ebenfalls ({rollback}). Die Sicherung liegt unter {}. Bitte sofort \
-                     von Hand prüfen: `ufw reload`.",
+                    "Die neue Regel ließ sich nicht setzen ({err}), und das Zurückschreiben \
+                     der alten Datei ebenfalls ({rollback}). Die Sicherung liegt unter {}. \
+                     Bitte sofort von Hand prüfen: `ufw reload`.",
                     backup.display()
                 )),
             })
@@ -858,6 +1009,10 @@ COMMIT
         reloads: Mutex<usize>,
         /// Lässt die ersten N Reloads scheitern (für den Rückweg-Test).
         fail_reloads: usize,
+        /// Die `nat`-Ketten des Kerns, in ihrer Reihenfolge.
+        kernel: Mutex<Vec<String>>,
+        /// Gezählte Löschungen — belegt, dass wirklich aufgeräumt wurde.
+        deletes: Mutex<usize>,
     }
 
     impl FakeHost {
@@ -872,6 +1027,8 @@ COMMIT
                 files: Mutex::new(files),
                 reloads: Mutex::new(0),
                 fail_reloads: 0,
+                kernel: Mutex::new(Vec::new()),
+                deletes: Mutex::new(0),
             }
         }
 
@@ -880,6 +1037,14 @@ COMMIT
                 fail_reloads: reloads,
                 ..Self::new()
             }
+        }
+
+        /// Derselbe Host, aber mit bereits geladenen Regeln im Kern — so sieht
+        /// es aus, wenn `ufw reload` eine frühere Fassung angehängt hat.
+        fn with_kernel(rules: &[&str]) -> Self {
+            let host = Self::new();
+            *host.kernel.lock().unwrap() = rules.iter().map(|rule| rule.to_string()).collect();
+            host
         }
 
         fn text(&self, path: &str) -> String {
@@ -893,6 +1058,15 @@ COMMIT
 
         fn reloads(&self) -> usize {
             *self.reloads.lock().unwrap()
+        }
+
+        /// Die noch geladenen Regeln der Ketten, in Kern-Reihenfolge.
+        fn kernel(&self) -> Vec<String> {
+            self.kernel.lock().unwrap().clone()
+        }
+
+        fn deletes(&self) -> usize {
+            *self.deletes.lock().unwrap()
         }
     }
 
@@ -910,14 +1084,59 @@ COMMIT
         }
 
         fn reload(&self) -> Result<()> {
-            let mut reloads = self.reloads.lock().unwrap();
-            *reloads += 1;
-            if *reloads <= self.fail_reloads {
-                return Err(SystemError::Other(
-                    "iptables-restore: line 42 failed".into(),
-                ));
+            {
+                let mut reloads = self.reloads.lock().unwrap();
+                *reloads += 1;
+                if *reloads <= self.fail_reloads {
+                    return Err(SystemError::Other(
+                        "iptables-restore: line 42 failed".into(),
+                    ));
+                }
+            }
+            // `ufw reload` baut die `*nat`-Tabelle nicht neu auf, es hängt die
+            // Zeilen aus `before.rules` an das Ende der Kette — genau daher
+            // kam der Fehler, den `prune_nat` behebt.
+            let text = self.text("/etc/ufw/before.rules");
+            let mut kernel = self.kernel.lock().unwrap();
+            for line in text.lines() {
+                let line = line.trim();
+                if line.starts_with("-A PREROUTING") || line.starts_with("-A POSTROUTING") {
+                    kernel.push(line.to_string());
+                }
             }
             Ok(())
+        }
+
+        fn iptables(&self, args: &[&str]) -> Result<Option<String>> {
+            let mut kernel = self.kernel.lock().unwrap();
+            match args {
+                ["-t", "nat", "-S", chain] => Ok(Some(
+                    kernel
+                        .iter()
+                        .filter(|line| line.split_whitespace().nth(1) == Some(chain))
+                        .map(|line| format!("{line}\n"))
+                        .collect(),
+                )),
+                ["-t", "nat", "-D", chain, rest @ ..] => {
+                    let spec = rest.join(" ");
+                    let position = kernel
+                        .iter()
+                        .position(|line| *line == format!("-A {chain} {spec}"));
+                    match position {
+                        Some(index) => {
+                            kernel.remove(index);
+                            *self.deletes.lock().unwrap() += 1;
+                            Ok(Some(String::new()))
+                        }
+                        None => Err(SystemError::Other(
+                            "iptables: Bad rule (does a matching rule exist in that chain?)".into(),
+                        )),
+                    }
+                }
+                other => Err(SystemError::Other(format!(
+                    "unerwarteter iptables-Aufruf: {other:?}"
+                ))),
+            }
         }
     }
 
@@ -1184,5 +1403,152 @@ COMMIT
         let err = apply(&host, &paths(), &State::default()).unwrap_err();
         assert!(err.to_string().contains("before.rules"), "{err}");
         assert!(host.read(&paths().before).unwrap().is_none());
+    }
+    /// Der Kern hält die alte Fassung einer Weiterleitung noch, die Datei
+    /// trägt schon die neue: `ufw reload` hängt nur an, also stünde die alte
+    /// vorn und gewänne. `apply` muss sie vorher aus dem Kern nehmen.
+    #[test]
+    fn a_changed_forward_is_not_shadowed_by_its_old_rule() {
+        let host = FakeHost::with_kernel(&[
+            "-A PREROUTING -p tcp -m tcp --dport 19000 -j DNAT --to-destination 192.168.178.5:5000",
+            "-A POSTROUTING -d 192.168.178.5/32 -p tcp -m tcp --dport 5000 -j MASQUERADE",
+        ]);
+        let state = State {
+            forwards: vec![
+                Forward::new(Proto::Tcp, 19000, "192.168.178.119", 8080, true, None).unwrap(),
+            ],
+            ..ping_off()
+        };
+
+        apply(&host, &paths(), &state).unwrap();
+
+        assert_eq!(host.deletes(), 2, "alte DNAT- und MASQUERADE-Zeile");
+        let kernel = host.kernel();
+        assert_eq!(kernel.len(), 2, "{kernel:?}");
+        assert!(
+            kernel[0].contains("192.168.178.119:8080"),
+            "die neue Regel steht vorn: {kernel:?}"
+        );
+        assert!(
+            !kernel.iter().any(|line| line.contains("192.168.178.5")),
+            "die alte ist weg: {kernel:?}"
+        );
+    }
+
+    #[test]
+    fn removing_the_last_forward_takes_its_rules_out_of_the_kernel() {
+        let state = State {
+            forwards: vec![forward()],
+            ..ping_off()
+        };
+        let host = FakeHost::with_kernel(&[
+            "-A PREROUTING -i eth0 -p tcp -m tcp --dport 8080 -j DNAT --to-destination 10.0.0.5:80",
+            "-A POSTROUTING -d 10.0.0.5/32 -p tcp -m tcp --dport 80 -j MASQUERADE",
+        ]);
+        host.write(&paths().before, &splice(BEFORE, &state).unwrap())
+            .unwrap();
+
+        apply(&host, &paths(), &ping_off()).unwrap();
+
+        assert_eq!(host.deletes(), 2);
+        assert!(host.kernel().is_empty(), "{:?}", host.kernel());
+    }
+
+    #[test]
+    fn foreign_nat_rules_are_left_alone() {
+        let host = FakeHost::with_kernel(&[
+            "-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER",
+            "-A PREROUTING -p tcp -m tcp --dport 19000 -j DNAT --to-destination 192.168.178.5:5000",
+            "-A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE",
+        ]);
+        let state = State {
+            forwards: vec![
+                Forward::new(Proto::Tcp, 19000, "192.168.178.119", 8080, false, None).unwrap(),
+            ],
+            ..ping_off()
+        };
+
+        apply(&host, &paths(), &state).unwrap();
+
+        assert_eq!(host.deletes(), 1, "nur die eigene DNAT-Zeile");
+        let kernel = host.kernel();
+        assert!(
+            kernel.iter().any(|line| line.contains("-j DOCKER")),
+            "{kernel:?}"
+        );
+        assert!(
+            kernel.iter().any(|line| line.contains("docker0")),
+            "{kernel:?}"
+        );
+    }
+
+    #[test]
+    fn delete_args_accepts_only_the_panels_own_shape() {
+        assert!(delete_args(
+            "-A PREROUTING -p tcp --dport 19000 -j DNAT --to-destination 192.168.178.5:5000"
+        )
+        .is_some());
+        assert!(delete_args(
+            "-A PREROUTING -i eth0 -p udp -m udp --dport 53 -j DNAT --to-destination 10.0.0.5"
+        )
+        .is_some());
+        assert!(delete_args(
+            "-A POSTROUTING -d 192.168.178.5/32 -p tcp -m tcp --dport 5000 -j MASQUERADE"
+        )
+        .is_some());
+
+        // Fremde Formen bleiben unangetastet.
+        assert!(delete_args("-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER").is_none());
+        assert!(
+            delete_args("-A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE").is_none()
+        );
+        assert!(delete_args(
+            "-A PREROUTING -p tcp --dport 19000 -j DNAT --to-destination 1.2.3.4:80 \
+             -m comment --comment x"
+        )
+        .is_none());
+        assert!(delete_args(
+            "-A PREROUTING -p icmp --dport 19000 -j DNAT --to-destination 1.2.3.4:80"
+        )
+        .is_none());
+        assert!(delete_args(
+            "-A PREROUTING -p tcp --dport 19000 -j DNAT --to-destination 2001:db8::1"
+        )
+        .is_none());
+    }
+
+    /// Ohne `iptables` (Sandkasten, abgespecktes System) darf `apply` nicht
+    /// scheitern — es gibt dann nichts zu räumen.
+    #[test]
+    fn a_missing_iptables_is_not_an_error() {
+        struct NoIptables(FakeHost);
+
+        impl Host for NoIptables {
+            fn read(&self, path: &Path) -> Result<Option<String>> {
+                self.0.read(path)
+            }
+            fn write(&self, path: &Path, text: &str) -> Result<()> {
+                self.0.write(path, text)
+            }
+            fn reload(&self) -> Result<()> {
+                self.0.reload()
+            }
+            fn iptables(&self, _args: &[&str]) -> Result<Option<String>> {
+                Ok(None)
+            }
+        }
+
+        let host = NoIptables(FakeHost::with_kernel(&[
+            "-A PREROUTING -p tcp -m tcp --dport 19000 -j DNAT --to-destination 192.168.178.5:5000",
+        ]));
+        let state = State {
+            forwards: vec![
+                Forward::new(Proto::Tcp, 19000, "192.168.178.119", 8080, true, None).unwrap(),
+            ],
+            ..ping_off()
+        };
+
+        apply(&host, &paths(), &state).unwrap();
+        assert_eq!(host.0.reloads(), 1);
     }
 }

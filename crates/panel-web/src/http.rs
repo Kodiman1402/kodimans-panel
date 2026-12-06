@@ -122,6 +122,45 @@ pub fn plain(status: StatusCode, body: &str) -> Response {
     response
 }
 
+/// JSON answer for the machine endpoints under `/api/`.
+///
+/// `no-store` for the same reason as [`html`] — an answer carries host names,
+/// certificate subjects and timings — and `nosniff`, so a browser that was
+/// talked into opening the URL cannot treat the body as a document. No CSP: a
+/// JSON body is not a document that could run anything.
+///
+/// Serialising our own types cannot fail (no map with a non-string key, no
+/// float), but the `Err` arm still answers in JSON: a client that receives an
+/// HTML error page has to guess what happened, a client that receives
+/// `{"error": …}` does not.
+pub fn json<T: serde::Serialize>(status: StatusCode, body: &T) -> Response {
+    let bytes = match serde_json::to_vec(body) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::error!(error = %err, "cannot serialise a JSON answer");
+            br#"{"error":"Antwort nicht serialisierbar"}"#.to_vec()
+        }
+    };
+    let mut response =
+        (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+/// The one shape every `/api/` refusal has: a status code and a sentence.
+///
+/// Used by the handlers and by both middlewares, so an API client never has to
+/// parse a login page to learn that its address is filtered or its admin still
+/// owes the second factor.
+pub fn api_error(status: StatusCode, message: &str) -> Response {
+    json(status, &serde_json::json!({ "error": message }))
+}
+
 /// Attachment download: a body the browser must save, not render.
 ///
 /// `no-store` keeps a copy of the log out of the disk cache, `nosniff` stops a

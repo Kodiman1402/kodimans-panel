@@ -22,7 +22,7 @@ use panel_core::Slug;
 use panel_ipc::{
     Response, RpcError, SiteHistoryDay, SiteStatsHistoryReport, MAX_SITE_HISTORY_DAYS,
 };
-use panel_system::sitestats;
+use panel_system::sitestats::{self, Day};
 use panel_system::stathistory::{self, DayRecord, History};
 use panel_system::{Layout, SystemError};
 
@@ -138,6 +138,25 @@ pub fn collect(layout: &Layout, slug: &Slug) -> panel_system::Result<Vec<DayReco
 
 /// Answer `Request::SiteStatsHistory`.
 pub fn report(layout: &Layout, raw_slug: &str, days: u32) -> Response {
+    report_at(layout, raw_slug, days, today())
+}
+
+/// The calendar day the panel counts in: UTC, like the stored history.
+///
+/// The history keeps the day *as written in the log*; the month a quota is
+/// measured in is the one the daemon is in. Both are plain dates, so a host
+/// with a local time zone a few hours ahead reports the new month a few hours
+/// early — honest and identical for every site on the host.
+fn today() -> Day {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or_default();
+    Day::from_epoch_day(secs / 86_400)
+}
+
+/// [`report`] with an explicit "today", so the month sums are testable.
+pub fn report_at(layout: &Layout, raw_slug: &str, days: u32, today: Day) -> Response {
     let slug = match Slug::parse(raw_slug) {
         Ok(slug) => slug,
         Err(err) => return Response::Error(RpcError::from_validation(&err)),
@@ -147,10 +166,12 @@ pub fn report(layout: &Layout, raw_slug: &str, days: u32) -> Response {
     let path = layout.stats_log(&slug);
     let missing = !path.exists();
     let history = History::new(path.clone());
+    let quota = stathistory::read_quota(&layout.quota_file(&slug));
 
     match history.read() {
         Ok(records) => {
             let stored_days = records.len();
+            let month = stathistory::month(&records, today);
             Response::SiteStatsHistory(SiteStatsHistoryReport {
                 slug: slug.to_string(),
                 path: path.display().to_string(),
@@ -171,6 +192,10 @@ pub fn report(layout: &Layout, raw_slug: &str, days: u32) -> Response {
                     .collect(),
                 stored_days,
                 missing,
+                month_bytes: month.bytes,
+                month: month.label(),
+                month_days: month.days,
+                quota_bytes: quota,
             })
         }
         Err(err) => {
@@ -328,6 +353,66 @@ mod tests {
         };
         assert_eq!(wide.window_days, MAX_SITE_HISTORY_DAYS);
         assert_eq!(wide.days.len(), 2);
+    }
+
+    #[test]
+    fn the_report_carries_the_month_of_the_asked_day_and_the_allowance() {
+        let (_dir, layout) = layout();
+        site(
+            &layout,
+            "demo",
+            &[
+                access_line(
+                    "203.0.113.7",
+                    "30/Nov/2026:23:00:00 +0000",
+                    "/alt",
+                    200,
+                    "curl/8",
+                ),
+                access_line(
+                    "203.0.113.7",
+                    "01/Dec/2026:10:00:00 +0000",
+                    "/neu",
+                    200,
+                    "curl/8",
+                ),
+            ]
+            .concat(),
+        );
+        round(&layout);
+
+        let slug = Slug::parse("demo").unwrap();
+        panel_system::stathistory::write_quota(&layout.quota_file(&slug), Some(10_000_000))
+            .unwrap();
+
+        let today = Day::parse_iso("2026-12-05").unwrap();
+        let Response::SiteStatsHistory(found) = report_at(&layout, "demo", 2, today) else {
+            panic!("expected a history report");
+        };
+        assert_eq!(found.month, "2026-12", "the asked day, not the newest one");
+        assert_eq!(found.month_days, 1, "only the 1st of December is stored");
+        assert_eq!(found.month_bytes, found.days[1].bytes);
+        assert_eq!(found.days.len(), 2, "the window still shows November");
+        assert_eq!(found.quota_bytes, Some(10_000_000));
+
+        // November is a different month with a different sum.
+        let november = Day::parse_iso("2026-11-30").unwrap();
+        let Response::SiteStatsHistory(found) = report_at(&layout, "demo", 2, november) else {
+            panic!("expected a history report");
+        };
+        assert_eq!(found.month, "2026-11");
+        assert_eq!(found.month_days, 1);
+        assert_eq!(found.month_bytes, found.days[0].bytes);
+
+        // Without a quota file the answer is "unlimited", not 0.
+        let Response::SiteStatsHistory(found) =
+            report_at(&layout, "frisch", 30, Day::parse_iso("2026-12-05").unwrap())
+        else {
+            panic!("expected a history report");
+        };
+        assert_eq!(found.quota_bytes, None);
+        assert_eq!(found.month_days, 0);
+        assert_eq!(found.month_bytes, 0);
     }
 
     #[test]

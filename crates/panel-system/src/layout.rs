@@ -55,6 +55,14 @@ pub struct Layout {
     /// (`/var/log/kodimans` in production) because the jobs run as the site's
     /// user and nginx's log directory belongs to root:adm.
     pub cron_logs: PathBuf,
+    /// Directory for the per-job lock files (`<root>/cron-state`).
+    ///
+    /// Below `root` on every profile: a lock is the panel's own bookkeeping,
+    /// not a system-wide convention like `/var/lock`. The wrapper holds it for
+    /// the duration of a run (`flock -n`), which is what keeps a slow job from
+    /// stacking up and what lets the page say "still running" without trusting
+    /// a log line that a killed process never wrote.
+    pub cron_state: PathBuf,
     pub db: PathBuf,
     /// Deploy keys and the pinned `known_hosts` for `ssh://` sources
     /// (`<root>/git`: `0711` so the UI can `stat` a key, keys themselves `0600`).
@@ -198,6 +206,10 @@ impl Layout {
             php_run,
             cron_dir,
             cron_logs,
+            // The locks live next to the panel's state, not next to the logs:
+            // `logrotate` rotates everything below `cron_logs`, and a rotated
+            // (replaced) lock file is a lock nobody holds any more.
+            cron_state: root.join("cron-state"),
             units,
             sshd_dir,
             // `root` is `/var/lib/paneld` in production, so the history lives
@@ -328,6 +340,20 @@ impl Layout {
         self.stats.join(format!("{}.log", slug.as_str()))
     }
 
+    /// `<stats>/<slug>.quota` — the monthly traffic allowance, as the daemon
+    /// reads it.
+    ///
+    /// The daemon writes the file when a site is applied (one number and a
+    /// newline, `0600`) and removes it when the allowance is cleared. It sits
+    /// next to the history on purpose: both are numbers about the same site,
+    /// both survive a restart, and neither belongs to the web user. The
+    /// database stays the source of truth — this is the copy that lets the
+    /// alert scan work without opening `panel.db`, exactly like `/etc/cron.d`
+    /// carries the jobs the database owns.
+    pub fn quota_file(&self, slug: &Slug) -> PathBuf {
+        self.stats.join(format!("{}.quota", slug.as_str()))
+    }
+
     /// `<cron_dir>/kodimans-<slug>` — the file cron(8) reads.
     ///
     /// The `kodimans-` prefix keeps the panel's jobs apart from the
@@ -340,6 +366,17 @@ impl Layout {
     /// `<cron_logs>/<slug>.cron.log` — stdout/stderr of the site's jobs.
     pub fn cron_log(&self, slug: &Slug) -> PathBuf {
         self.cron_logs.join(format!("{}.cron.log", slug.as_str()))
+    }
+
+    /// `<cron_state>/<slug>/<name>.lock` — the lock one job holds while it runs.
+    ///
+    /// `name` is a [`crate::cron::validate_name`] result: lowercase letters,
+    /// digits, `-` and `_`, never a path separator, so the join cannot escape
+    /// the site's directory.
+    pub fn cron_lock(&self, slug: &Slug, name: &str) -> PathBuf {
+        self.cron_state
+            .join(slug.as_str())
+            .join(format!("{name}.lock"))
     }
 
     /// `www/<slug>/protect` — htpasswd and the file the vhost includes.
@@ -437,6 +474,11 @@ impl Layout {
         // on a page that still looks fine.
         std::fs::create_dir_all(&self.cron_dir)?;
         std::fs::create_dir_all(&self.cron_logs)?;
+        // The lock directory is the panel's own state and stays `0755`: the
+        // jobs only ever *read* their lock file (cron hands it to them as
+        // `root:<user>`, `0640`), so nothing below this directory has to be
+        // writable for `www-data`.
+        std::fs::create_dir_all(&self.cron_state)?;
         // In production `/etc/systemd/system` exists; creating it is idempotent
         // and keeps a sandbox working without a special case.
         std::fs::create_dir_all(&self.units)?;
@@ -522,6 +564,10 @@ mod tests {
             layout.cron_log(&slug()),
             root.join("nginx/logs/demo.cron.log")
         );
+        // The stored history and the monthly allowance live next to each
+        // other: numbers about the site, read by the daemon only.
+        assert_eq!(layout.stats_log(&slug()), root.join("stats/demo.log"));
+        assert_eq!(layout.quota_file(&slug()), root.join("stats/demo.quota"));
         assert!(layout.socket_path().starts_with(&layout.root));
     }
 

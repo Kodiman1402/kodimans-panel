@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{Result, SystemError};
 
 /// Where `panel-backup` writes its copies unless `PANEL_BACKUP_DIR` says
@@ -33,7 +35,8 @@ pub const DEFAULT_KEEP_DAYS: u32 = 14;
 pub const UNIT: &str = "panel-backup.service";
 
 /// Which part of the panel a file holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BackupKind {
     /// `panel-YYYY-MM-DD[_HHMMSS].db` — consistent SQLite snapshot.
     Database,

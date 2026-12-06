@@ -414,14 +414,15 @@ pub fn restore(
         Ok(slug) => slug,
         Err(response) => return *response,
     };
-    if staged.slug != slug {
-        return Response::Error(RpcError::new(
-            "not_found",
-            format!(
-                "Der Upload gehört zu Site `{}`, nicht zu `{slug}`.",
-                staged.slug
+    if staged.slug.as_ref() != Some(&slug) {
+        let message = match &staged.slug {
+            Some(owner) => format!("Der Upload gehört zu Site `{owner}`, nicht zu `{slug}`."),
+            None => format!(
+                "Der Upload wurde ohne Site geöffnet und lässt sich nicht als Dump für `{slug}` \
+                 einspielen."
             ),
-        ));
+        };
+        return Response::Error(RpcError::new("not_found", message));
     }
     let (db, _) = match ids(&slug) {
         Ok(ids) => ids,
@@ -958,7 +959,7 @@ mod tests {
         let path = dir.join("staged.upload");
         std::fs::write(&path, "-- restored state\n").unwrap();
         Staged {
-            slug: Slug::parse(site).unwrap(),
+            slug: Some(Slug::parse(site).unwrap()),
             path,
             bytes,
         }

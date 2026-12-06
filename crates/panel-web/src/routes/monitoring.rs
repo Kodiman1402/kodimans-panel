@@ -72,8 +72,9 @@ pub async fn page(
 ///
 /// `?hours=0` and `?hours=99999` fall back to the default instead of being
 /// forwarded: the daemon clamps anyway, but the page would then show a window
-/// its own switcher cannot express.
-fn window(requested: Option<u32>) -> u32 {
+/// its own switcher cannot express. The JSON API uses the same rule, so the
+/// same URL means the same window on both.
+pub(super) fn window(requested: Option<u32>) -> u32 {
     match requested {
         Some(hours) if WINDOWS.contains(&hours) => hours,
         _ => 24,

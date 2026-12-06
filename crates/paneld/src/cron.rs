@@ -11,8 +11,8 @@
 
 use panel_core::Slug;
 use panel_ipc::{
-    CronJobReport, CronListReport, CronRunReport, Response, RpcError, SystemCronJobReport,
-    SystemCronReport,
+    CronJobReport, CronJobStateReport, CronListReport, CronRunReport, Response, RpcError,
+    SystemCronJobReport, SystemCronReport,
 };
 use panel_system::{cron, systemcron, Layout};
 
@@ -46,6 +46,10 @@ fn known_site(layout: &Layout, raw_slug: &str) -> Result<Slug, RpcError> {
 fn report(layout: &Layout, slug: &Slug, user: &str) -> Result<CronListReport, RpcError> {
     let jobs = cron::load(layout, slug)
         .map_err(|err| RpcError::new(crate::error_code(&err), err.to_string()))?;
+    // The verdict is computed here, not in the browser: "two failures in a
+    // row" is a rule, and rules belong to the daemon.
+    let now = unix_now();
+    let states = cron::states(layout, slug, &jobs, now);
 
     Ok(CronListReport {
         slug: slug.to_string(),
@@ -60,7 +64,36 @@ fn report(layout: &Layout, slug: &Slug, user: &str) -> Result<CronListReport, Rp
                 command: job.command,
             })
             .collect(),
+        states: states
+            .into_iter()
+            .map(|state| state_report(state, now))
+            .collect(),
     })
+}
+
+/// Seconds since the epoch; a clock before 1970 counts as "now".
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+fn state_report(state: cron::JobState, now: i64) -> CronJobStateReport {
+    let last_age_secs = state
+        .last
+        .as_ref()
+        .and_then(|run| panel_system::cron::stamp_secs(&run.at))
+        .map(|at| now.saturating_sub(at));
+
+    CronJobStateReport {
+        name: state.name,
+        last: state.last.map(run_report),
+        failures: state.failures,
+        running_for_secs: state.open_for_secs,
+        last_age_secs,
+        aborted: state.aborted,
+    }
 }
 
 fn failure(err: &panel_system::SystemError) -> Response {
@@ -179,6 +212,8 @@ fn run_report(run: panel_system::systemcron::Run) -> CronRunReport {
         name: run.name,
         code: run.code,
         at: run.at,
+        started: run.started,
+        duration_secs: run.duration_secs,
     }
 }
 
@@ -570,5 +605,42 @@ mod tests {
             1,
             "a zero limit is clamped, not \"no runs\""
         );
+    }
+
+    #[test]
+    fn the_job_list_carries_the_state_of_each_job() {
+        let (_dir, layout) = site();
+        let slug = Slug::parse("demo").unwrap();
+        assert!(matches!(
+            save(&layout, "www-data", "demo", "nightly", "0 3 * * *", "true"),
+            Response::CronSaved { .. }
+        ));
+
+        std::fs::create_dir_all(&layout.cron_logs).unwrap();
+        std::fs::write(
+            layout.cron_log(&slug),
+            "kodimans-start=2026-12-01T03:00:00Z nightly\n\
+             kodimans-exit=1 2026-12-01T03:00:10Z nightly\n\
+             kodimans-start=2026-12-02T03:00:00Z nightly\n\
+             kodimans-exit=2 2026-12-02T03:00:30Z nightly\n",
+        )
+        .unwrap();
+
+        let Response::CronJobs(report) = list(&layout, "www-data", "demo") else {
+            panic!("expected a job list");
+        };
+        assert_eq!(report.jobs.len(), 1);
+        assert_eq!(report.states.len(), 1);
+
+        let state = &report.states[0];
+        assert_eq!(state.name, "nightly");
+        assert_eq!(state.failures, 2, "two non-zero exits in a row");
+        assert_eq!(state.last.as_ref().map(|run| run.code), Some(2));
+        assert_eq!(
+            state.last.as_ref().and_then(|run| run.duration_secs),
+            Some(30)
+        );
+        assert!(state.running_for_secs.is_none(), "nothing is running");
+        assert!(!state.aborted);
     }
 }

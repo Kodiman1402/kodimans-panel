@@ -25,8 +25,12 @@ Browser ──HTTPS──▶ panel-web (unprivilegiert, Axum, SQLite)
   schnelles Feedback. Es hat keine Rechte an `/etc/nginx` oder `/var/www`.
 * **paneld** ist die einzige Komponente mit Privilegien. Es öffnet keinen
   TCP-Port, akzeptiert nur das `Request`-Enum aus `panel-ipc` und validiert
-  jede Anfrage erneut. Ausgehend spricht es ausschließlich HTTPS mit der
-  konfigurierten ACME-Directory-URL (Let's Encrypt oder Pebble/Staging).
+  jede Anfrage erneut. Ausgehend spricht es ausschließlich HTTPS: mit der
+  konfigurierten ACME-Directory-URL (Let's Encrypt oder Pebble/Staging), mit der
+  API des DNS-Anbieters aus `[dns]` (nur wenn gesetzt) und — solange
+  `ct_monitor` an ist — einmal am Tag mit `crt.sh`. Alle drei Wege laufen über
+  denselben Stack (`hyper` + `rustls`, `ring`, System-Wurzelzertifikate) und
+  haben ein eigenes Zeitlimit.
 * Warum kein `SO_PEERCRED`: unter Linux möglich, unter macOS nicht. Stattdessen
   Socket-Rechte plus Zufallstoken in `run/ipc.token`, zusätzlich
   konstantzeitiger Vergleich. Default ist `0600`/root-only; mit `group` in
@@ -56,9 +60,9 @@ Innerhalb des Crates:
 
 | Modul | Inhalt |
 | --- | --- |
-| `routes/` | Router-Tabelle, gemeinsame Guards (`guard_session`/`guard_write`/`guard_admin`), `account` (Wizard, Login, Logout, Passwort, Sitzungen), `status` (Dashboard, `/healthz`, `/api/diagnose`), `sites` (CRUD), `deploy` (ZIP, Rollback, Release löschen), `git` (Git-Quelle, Webhook), `audit`, `users` (Konten/Rollen) |
+| `routes/` | Router-Tabelle, gemeinsame Guards (`guard_session`/`guard_write`/`guard_admin`), `account` (Wizard, Login, Logout, Passwort, Sitzungen), `status` (Dashboard, `/healthz`), `api` (JSON v1: `/api/v1/sites`, `/api/v1/monitoring`, `/api/v1/certificates` und das ältere `/api/diagnose` — lesend, `Scope::Read`, eine Prüfung in `allow_read`), `sites` (CRUD), `deploy` (ZIP, Rollback, Release löschen), `git` (Git-Quelle, Webhook), `audit`, `users` (Konten/Rollen) |
 | `state.rs` | `AppState`, `Session` (inkl. `can_write`/`is_admin`), `client_ip` (Proxy-Adresse nur bei `trust_proxy` und Loopback-Peer, sonst der Peer), ein einziger IPC-Aufrufpfad (`call`/`diagnose`) mit `DaemonError` |
-| `http.rs` | Antwort-Helfer: Security-Header, Cookies, CSRF-Prüfung, Fehlerseiten, Anhang-Downloads (`/audit.csv`) |
+| `http.rs` | Antwort-Helfer: Security-Header, Cookies, CSRF-Prüfung, Fehlerseiten, JSON-Antworten (`json`, `api_error` — auch für `/api/`-Ablehnungen aus den Middlewares), Anhang-Downloads (`/audit.csv`) |
 | `csv.rs` | RFC-4180-Ausgabe des Audit-Logs: Quoting, CRLF, Formel-Schutz (`'` vor `=`, `+`, `-`, `@`) |
 | `siteform.rs` | Formular → `SiteSpec` inkl. deutscher Feldmeldungen; `tls` kennt `plain`, `self_signed`, `acme` und `imported` |
 | `db.rs` | SQLite-Zugriffe (Users, Sessions, Settings, Audit, Sites + Domains, Deploys, Rollen-/Sitzungsverwaltung) |
@@ -91,7 +95,37 @@ Audit-Einträge: `site_apply`, `site_apply_failed`, `site_update`,
 `site_update_failed`, `site_remove`, `site_remove_failed`, `site_deploy`,
 `site_release_activate`, `site_release_remove`, `site_git_save`,
 `site_git_pull`, `site_git_pull_failed`, `site_git_token`, `site_git_hook`,
-`site_git_hook_denied`.
+`site_git_hook_denied`, `site_revert`, `site_revert_failed`.
+
+## Änderungsverlauf einer Site (`site_history`)
+
+Jede Änderung an einer Site hinterlässt den Zustand **davor**: eine Zeile in
+`site_history` (Migration `0014`), geschrieben von `Db::snapshot_site`
+unmittelbar vor dem Schreiben — im Formular (`apply_site_with`, nach allen
+Vorprüfungen), beim Projekt (`remember`) und auf dem Rückweg von einer
+ACME-Order. Kein Trigger: `site_domains` wird bei jedem Speichern gelöscht und
+neu geschrieben, ein `AFTER UPDATE ON sites` sähe deshalb schon die neuen
+Domains; die Domainliste liegt darum als JSON in der Zeile. Aufbewahrt werden
+`Db::SITE_HISTORY_KEEP` = 50 Zustände je Site, getrimmt in derselben
+Transaktion wie der Insert.
+
+`GET /sites/{slug}/changes` baut aus den Einträgen (neueste zuerst) eine Kette —
+Gegenwart, Eintrag 1, 2, … — und vergleicht benachbarte Glieder feldweise
+(`view::site_changes`): Name, Typ/Upstream, Domains (+/−), Preset, TLS, PHP,
+Weiterleitung, WebSocket, Asset-Cache, Upload-Limit, Timeout, Bandbreite,
+Rate-Limit, Schutzregeln, CSP, Pfadregeln, Projekt. Ein Textdiff über den
+JSON-Blob wäre billiger, aber unlesbar.
+
+`POST /sites/{slug}/changes/restore` holt einen Eintrag über
+`SiteHistoryEntry::to_site`: Snapshot-Felder, aber Id, `docroot`, `status`,
+`last_error` und die Git-Zugangsdaten aus der aktuellen Zeile (ein
+Konfigurations-Rückweg darf den Deploy nicht abschalten und zeigt nicht auf ein
+Verzeichnis, in dem die Releases nicht liegen). Danach derselbe Weg wie das
+Formular: `SiteDraft::from_site` → `to_spec_for` → `Request::SiteApply` →
+`save_site`. Der Revert schreibt **vorher** einen eigenen Snapshot
+(`reason = site_revert`), sonst wäre er einseitig. Domains, die inzwischen einer
+anderen Site gehören, lehnen Route und UNIQUE-Index ab; ein abgelehnter Daemon
+lässt die Zeile stehen und setzt nur `last_error`.
 
 ## Konten, Rollen und Sitzungen
 
@@ -180,6 +214,21 @@ Passwort und beantwortet Erfolg mit einem **signierten Fünf-Minuten-Cookie**
 statt mit einer Sitzung. `POST /login/2fa` prüft Code oder Wiederherstellungscode
 und erst dann entsteht die Sitzung; der Pending-Cookie wird gelöscht. Die
 Fehlversuchsbremse ist dieselbe wie beim Passwort (Konto+Client, Client).
+
+**Die Pflicht ist eine Middleware, kein Guard.** `require_2fa_for_admins` in
+`panel.toml` (Default `false`) macht den Faktor für die Rolle `admin` zur
+Bedingung. Durchgesetzt wird sie von `two_factor_gate` in
+`panel-web/src/routes/mod.rs`, das *innen* neben `network_gate` liegt (erst die
+Adresse, dann der Faktor) und deshalb auch die Seiten ohne Rollen-Guard erfasst —
+`/sites`, `/monitoring`, `/backups` fragen nur „ist da eine Sitzung". Erlaubt
+bleiben `/account*` (dort steht die Einrichtung), `/login*`, `/logout`, `/setup`
+und `/healthz`; alles andere antwortet mit `303 /account`, ein Bearer-Token mit
+`403`. Der Zustand wird nicht in der Sitzung zwischengespeichert: `user_by_id`
+liest `totp_confirmed_at` bei jeder Anfrage, damit endet die Sperre ohne neue
+Anmeldung. `two_factor_disable` verweigert mit `422` und
+`totp_disable_failed`/`required by configuration`, solange die Pflicht gilt; der
+Weg zurück ist die Zeile in `panel.toml` plus Neustart von `panel-web` — der
+einzige, den eine gestohlene Sitzung nicht nehmen kann.
 
 Acht Wiederherstellungscodes (`XXXXX-XXXXX`, 50 Bit, Alphabet ohne `0/O/1/I`)
 werden beim Bestätigen genau einmal angezeigt und als Argon2-Hash gespeichert;
@@ -474,10 +523,17 @@ Speicher, und der kennt Sites nicht.
 `panel_system::notify` ist die halbe Seite, die nicht die Oberfläche ist: Wer
 nicht hinsieht, erfährt von einem vollen Speicher nichts. `paneld` scannt alle
 zehn Minuten (`crates/paneld/src/alerts.rs`) Backup-Alter, Zertifikate,
-Speicherplatz, Firewall-Zustand, ACME-Fehler sowie den Erreichbarkeits-Cache
-(`site-down:<slug>` ab drei Fehlschlägen, `unit-failed:<unit>` aus
-`systemctl is-failed`) und vergleicht das Ergebnis mit dem Zustand in
-`<root>/notify.json`.
+Speicherplatz, Firewall-Zustand, ACME-Fehler, die Cron-Zustände je Job sowie den
+Erreichbarkeits-Cache (`site-down:<slug>` ab drei Fehlschlägen,
+`unit-failed:<unit>` aus `systemctl is-failed`) und vergleicht das Ergebnis mit
+dem Zustand in `<root>/notify.json`. Seit Welle 17 kommt `quota:<slug>` dazu:
+der Scan liest die Kontingent-Datei und die gespeicherte Historie, summiert den
+Kalendermonat und warnt ab 80 %, kritisch ab 100 % — ein Thema je Site, damit
+der Monatsanfang (die Summe fällt auf null) genau eine Meldung aufhebt.
+Seit Welle 18 kommt `backup-probe` dazu: kritisch, wenn die wöchentliche
+Restore-Probe Befunde hatte, Warnung, wenn der letzte Lauf älter als acht Tage
+ist. Ein leeres Backup-Verzeichnis bleibt bei `backup-missing` — zwei Meldungen
+für denselben Zustand würden nur beide ungelesen lassen.
 
 Die Buchhaltung ist pro **Thema**, nicht pro Lauf: ein neues Thema wird einmal
 gemeldet (ab `notify_min_level`), ein verschwundenes einmal als erledigt. Ohne
@@ -851,10 +907,89 @@ braucht:
   Backup-Verzeichnis; von dort greift der bestehende `SiteRestore`-Weg. Das
   Panel baut keine zweite Wiederherstellung.
 
+### Verschlüsselung vor dem Upload (`age`)
+
+Die Kopien enthalten die Sitzungstabelle, die Passwort-Hashes und die privaten
+Schlüssel unter `/etc/paneld`. `rclone` schützt den Transport; die Bytes, die im
+Bucket liegen, schützt es nicht. `panel_system::backupage` verschlüsselt deshalb
+**die Datei, die gerade hochgeht** — nicht das Verzeichnis:
+
+```
+<backup>/www-2026-12-05.tgz
+   └─ age --encrypt --recipient age1… ──► <backup>/.upload/www-2026-12-05.tgz.age
+                                            └─ rclone copyto ──► s3:bucket/…/www-2026-12-05.tgz.age
+                                            └─ gelöscht (Erfolg wie Fehler)
+```
+
+* **Der Empfänger steht in `panel.toml`** (`[backup] age_recipient`), der private
+  Schlüssel bleibt beim Betreiber. Geprüft wird in `Config::validate` **und** vor
+  jedem Upload: ein fast richtiger Schlüssel verschlüsselt in einen Schlüssel,
+  den niemand hat, und das fällt erst an dem Tag auf, an dem die Kopie gebraucht
+  wird. Erlaubt sind nur native `age1…`-Empfänger (62 Zeichen, bech32) — ein
+  SSH-Public-Key oder ein `age`-Plugin ist ein anderer Pfad *innerhalb* von `age`
+  und geht über ein Wrapper-Skript in `age_bin`.
+* **Das Staging liegt im Backup-Verzeichnis**, nicht in `/tmp`: `/tmp` ist meist
+  ein tmpfs, und ein `www-*.tgz` ist Gigabytes groß. `backup::list` listet nur
+  reguläre Dateien, die `.upload`-Unterebene erscheint also nie auf `/backups`;
+  die Datei wird nach dem Upload gelöscht, im Fehlerfall ebenso — ein Chiffrat
+  ist eine zweite Kopie derselben Geheimnisse.
+* **Kein Rückfall auf Klartext.** Fehlt `age` oder scheitert der Aufruf, wird
+  nichts hochgeladen; der Grund steht in `note` neben dem `rclone`-Zustand (beide
+  Binaries können gleichzeitig kaputt sein). Ein stiller Klartext-Upload wäre der
+  eine Fehler, den niemand bemerkt.
+* **Aufbewahrung kennt den Zusatz.** `is_backup_name` akzeptiert `…age`, sonst
+  bliebe jede ältere Kopie für immer im Ziel; „lokal, aber nicht auf dem Ziel“
+  vergleicht denselben Namen mit und ohne Suffix.
+* **Herunterladen entschlüsselt nur mit Schlüssel.** `backup_age_identity` macht
+  aus `…age` wieder den Namen, den `SiteRestore` kennt, und löscht das Chiffrat;
+  ohne Identität bleibt die Kopie verschlüsselt (`downloaded_encrypted`, Flash
+  `downloaded_locked`) — die Seite verspricht dann keinen Restore. Liegt der
+  private Schlüssel auf dem Host, gehört er **nicht** unter `/root`: `paneld` hat
+  `ProtectHome=yes` und sieht `/root` nicht; `/etc/paneld` mit `0600 root` geht.
+* **Lokal bleibt alles Klartext.** Restore-Probe (Welle 18), `restore-host` und
+  der Download lesen die lokalen Kopien; eine Probe, die erst entschlüsseln
+  müsste, prüfte außerdem das falsche. `0700 root` auf dem Host ist ein anderes
+  Versprechen als ein fremder Bucket — deshalb zwei Zustände statt einem.
+
 Der Bericht ist ein Zustand, kein Fehler: ohne Ziel (`configured: false`), ohne
 `rclone` oder bei unlesbarem Ziel steht der Grund in `note`, und die Seite
 erklärt, welche zwei Schlüssel das ändern. Jede Aktion steht im Audit
 (`backup_remote_upload`, `_prune`, `_download`, `_delete`).
+
+## Wiederaufbau des Hosts (`panelctl restore-host`)
+
+`panel_system::hostrestore` beantwortet die Frage, die nach einem verlorenen
+Host bleibt: Welche vier Dateien aus `/var/backups/kodimans-panel` gehören
+wohin, und in welcher Reihenfolge? `plan` liest nur: pro Art (`panel-*.db`,
+`paneld-etc-*.tgz`, `nginx-sites-*.tgz`, `www-*.tgz`) die neueste Datei,
+SHA-256 und Ziel; ein fehlender Teil landet in `missing` und macht den Plan
+unvollständig (Exit 2, damit ein Skript „kein Backup“ von „Backup kaputt“
+unterscheiden kann). `apply` schreibt, und zwar erst, nachdem jede Prüfsumme ein
+zweites Mal gestimmt hat — der Abstand zwischen Plan und Apply ist die Lücke, in
+der ein `panel-backup`-Lauf die Datei ersetzen könnte.
+
+Ziele kommen aus `Layout`: `config.db_path()` für die Datenbank,
+`etc_base()` für die beiden `/etc`-Archive (`/etc/paneld/ssl` → `/etc` in
+Production, `<root>` im Sandbox-Profil) und `layout.www`. Vor dem Schreiben
+wandern Datenbank, `/etc/paneld`, `/etc/kodimans` und `layout.sites_available`
+in ein `vor-restore-<unix>.tgz`; `/var/www` ist ausgenommen, weil es groß ist
+und der alte Stand als vorheriges Release jeder Site ohnehin bleibt.
+
+Die Datenbank wird **kopiert**, nicht entpackt (die Kopie ist ein konsistenter
+SQLite-Snapshot), und `-wal`/`-shm` werden entfernt: ein altes WAL würde beim
+nächsten Öffnen ein Log auf die neue Datei anwenden. Die Archive werden über den
+Bestand entpackt — nichts wird gelöscht, eine Datei, die nur auf dem Host
+existiert, überlebt. Bei `/etc` bleiben die Dateirechte erhalten (private
+Schlüssel sind `0600`), bei `/var/www` nicht (ein Setuid-Bit hat in einem
+Web-Root nichts zu suchen). Ein Eintrag mit `..` bricht ab, ein Symlink mit
+absolutem Ziel oder `..` wird übersprungen und im Bericht gezählt — das
+`current -> releases/<release>` der Sites bleibt also, ein `current ->
+/etc/shadow` nicht.
+
+Der Befehl fasst weder Pakete noch Konten noch `panel.toml` an: das ist
+Grundsystem. Nach dem Lauf gehören `systemctl restart panel-web paneld` und
+`panelctl doctor` dazu, weil der laufende Prozess sonst mit der alten Datenbank
+weiterarbeitet.
 
 ## SFTP-Konten
 
@@ -1194,13 +1329,34 @@ Verwaltet wird auf `/databases/postgres`: anlegen (Datenbank, Rolle, `GRANT` in
 einem Skript), Passwort wechseln, löschen, Tabellen mit Größen, die Verbindungen
 des Clusters und `pg_dump` als Download.
 
-**Panel-eigen heißt: nicht Site-Ressource.** `site_databases` hängt an einem
-Slug, `pg_databases` (Migration 0012) nicht. Eine PostgreSQL-Datenbank gehört
-dem Panel, wenn es sie angelegt hat; die Zeile merkt sich Name (`site_<stamm>`),
-Rolle (`s_<stamm>`) und das erzeugte Passwort, damit der Operator es wieder
-nachlesen kann. Gelöscht wird die Zeile erst, wenn der Daemon den Drop bestätigt
-hat — ein fehlgeschlagener Drop versteckt die Datenbank nicht. Eine
-Engine-Wahl in `SiteSpec` gibt es bewusst nicht (siehe Roadmap, Welle 13).
+**Panel-eigen heißt: nicht zwingend Site-Ressource.** `site_databases` hängt an
+einem Slug, `pg_databases` (Migration 0012) nicht. Eine PostgreSQL-Datenbank
+gehört dem Panel, wenn es sie angelegt hat; die Zeile merkt sich Name
+(`site_<stamm>`), Rolle (`s_<stamm>`) und das erzeugte Passwort, damit der
+Operator es wieder nachlesen kann. Gelöscht wird die Zeile erst, wenn der Daemon
+den Drop bestätigt hat — ein fehlgeschlagener Drop versteckt die Datenbank
+nicht.
+
+**Seit Welle 24 hat eine Site eine Engine.** `SiteSpec::database_engine`
+(`mariadb` als Vorgabe, `postgres`) reist in jedem `SiteApply` mit — der Spec
+ist die Grenze zwischen Web und Daemon — und wird in `sites.database_engine`
+(Migration 0016) gespeichert; `site_history` hält sie im Snapshot fest, damit
+ein Rückschritt die Wahl von damals wiederherstellt. Der Vhost-Renderer liest
+das Feld nicht: nginx kennt keine Datenbanken, und ein Wechsel darf eine
+laufende Site nicht anfassen. Die Folge steht auf `/databases`: „Datenbank
+anlegen“ liest die Engine der Site und schickt entweder `DatabaseCreate`
+(MariaDB) oder `PostgresCreateForSite` — dort leitet der Daemon
+`site_<stamm>`/`s_<stamm>` aus dem Slug ab (`pgsql::names_for`, `pair`) und
+verlangt ein Site-Verzeichnis (`site_exists`), genau wie `database::resolve`.
+`pg_databases.site_id` (`REFERENCES sites (id) ON DELETE SET NULL`) ist die
+Verbindung zurück: `LEFT JOIN` in beiden Abfragen, Spalte „Site“ auf der
+Übersicht, Besitzer auf der Detailseite, und `save_pg_database` hält eine
+vorhandene Bindung per `COALESCE` fest. `SET NULL` und nicht `CASCADE`, weil die
+Zeile der einzige Beleg ist, dass es die Datenbank gibt — eine gelöschte Site
+darf keine Datenbank verstecken, die noch auf dem Cluster liegt. Ein Wechsel der
+Engine verschiebt keine Daten: die alte Datenbank bleibt samt Zeile bedienbar
+(Passwort, Dump, Restore, Löschen), und der Weg hinüber ist ein Dump und ein
+Restore.
 
 Die Namensgrenze steht an **einer** Stelle: `pgsql::pair(database, rolle)`
 prüft beide Namen zusammen, `site_<stamm>` gehört zu `s_<stamm>`, sonst nichts.
@@ -1234,11 +1390,48 @@ Vier Dinge unterscheiden den Zugriff von dem auf MariaDB:
   in der Datenbank, in der es läuft), `DROP ROLE` — in dieser Reihenfolge, weil
   eine Rolle, die noch Objekte besitzt, nicht verschwindet.
 
+**Anlegen ist wiederholbar (Welle 25).** PostgreSQL hat kein `CREATE … IF NOT
+EXISTS`, und mit `ON_ERROR_STOP=1` wäre der zweite Klick ein 422 — ein halb
+angelegter Zustand (Rolle ohne Datenbank, Rolle mit `NOLOGIN`) ließe sich dann
+nur über die Shell auflösen. `create_script` fragt deshalb vorher: die Rolle
+entsteht nur, wenn `pg_roles` sie nicht kennt, die Datenbank nur, wenn
+`pg_database` sie nicht kennt. Beides läuft als `SELECT format(…) WHERE NOT
+EXISTS (…) \gexec`: die Anweisung entsteht als **Text**, und `psql` führt die
+Zeile aus — ein `DO`-Block ginge nicht, weil `CREATE DATABASE` nicht in einer
+Transaktion laufen darf. Danach setzt `ALTER ROLE … WITH LOGIN PASSWORD` in
+jedem Fall Login und Passwort; ein zweiter Aufruf ist damit eine Reparatur, und
+das Passwort, das die Seite zeigt, gilt. `%I`/`%L` zitieren Name und Passwort,
+`pg_databases` schreibt die Zeile ohnehin per `ON CONFLICT … DO UPDATE` —
+vorher war nur das Skript nicht so weit.
+
 Der Bericht hat **drei** Zustände, nicht zwei: `available` beschreibt den
 Client (`psql`), `reachable` den Server. Ein Host ohne `psql` und ein Host,
 dessen Cluster nicht antwortet, brauchen unterschiedliche Ratschläge, und beides
 ist ein Zustand mit Begründung in `note` — kein Fehler, der die MariaDB-Seite
 mitnehmen dürfte.
+
+**Der Rückweg** (`Request::PostgresRestore`) ist der einzige Weg, auf dem ein
+Dump zurückkommt, und er ist absichtlich unbequem: `restore` sichert zuerst
+(`Runner::dump_to` → `<dumps>/site_<stamm>-sicherung-<unix>.sql`, `create_new`
+mit `0600`, bei Fehler gelöscht — eine halbe Sicherung sieht aus wie eine und
+ist keine) und spielt **nur** ein, wenn diese Sicherung gelungen ist. Der Import
+läuft über `Runner::import`: `psql` mit dem Skript auf **stdin**, nicht `-f` —
+`pg_dump` schreibt `COPY … FROM stdin`, die Datenzeilen gehören in denselben
+Strom, und `-f` würde den Pfad für jeden lokalen Benutzer in `ps` zeigen.
+`check_script_file` liest den Staging-File vorher zeilenweise und lehnt die
+`psql`-Befehle ab, die clientseitig laufen und als Systembenutzer `postgres`
+Dateien oder die Shell anfassen (`\!`, `\copy`, `\i`, `\ir`, `\include`, `\o`,
+`\out`, `\w`, `\write`, `\e`, `\edit`); erlaubt bleibt, was `pg_dump` schreibt
+(`\.`, `\restrict`, `\unrestrict`). Verglichen wird das **erste Wort**, weil
+`\echo` harmlos und `\e` es nicht ist.
+
+Ein Dump gehört zu **keiner** Site, deshalb kommt er über die site-freie
+Upload-Strecke (`UploadBegin`/`UploadChunk`, `Staged.slug == None`) und nicht
+über `DeployBegin`. Die Verbraucher schließen sich gegenseitig aus:
+`DeployCommit` packt keinen site-freien Upload aus, `DatabaseRestore` nimmt
+keinen an, `PostgresRestore` keinen site-gebundenen. Der Name der Sicherung
+steht in der Fehlermeldung, im Audit-Detail (`postgres_restore`) und im
+Journal — nach einem halb eingespielten Dump ist das der einzige Anhaltspunkt.
 
 Die Aktivitätsseite ist **lesend**: `pg_terminate_backend` auf der falschen PID
 beendet die Sitzung eines Menschen, deshalb gibt es dort keinen Knopf. Der
@@ -1324,15 +1517,54 @@ Metadaten stehen als Kommentar über der Zeile (`# job:`, `# kind:`,
 `parse(render(jobs)) == jobs` ist ein Test, und eine Zeile ohne Metadaten
 erscheint nicht als editierbarer Job.
 
-**Letzte Läufe.** Cron mailt nur Ausgaben, es protokolliert keinen Exit-Code.
-Jede gerenderte Zeile endet deshalb mit
-`; echo "kodimans-exit=$? $(date -u +\%Y-…Z) <name>" >> <log>` — `\%` ist in
-einer `cron.d`-Datei ein escaptes Prozentzeichen, cron gibt `%` an die Shell
-zurück. `cron::runs`/`systemcron::runs` lesen diese Zeilen (höchstens 50, älteste
-zuerst) und die Seite zeigt sie unter der Tabelle; ein Job aus einer älteren
-Panel-Version hat einfach noch keine Zeile, was „noch kein Lauf“ heißt und nicht
-„nie gelaufen“. Der Schreibzugriff auf den System-Cron ist admin-only, weil die
-Jobs als `root` laufen.
+**Was ein Lauf hinterlässt.** Cron mailt nur Ausgaben, es protokolliert keinen
+Exit-Code — und „der Job ist eingerichtet“ sieht damit genauso aus wie „der Job
+scheitert seit März“. Jede Site-Zeile ist deshalb ein kleiner Wrapper:
+
+```text
+cd '<current>' && flock -n '<root>/cron-state/<slug>/<name>.lock' \
+  /bin/sh -c '<payload>' >> '<log>' 2>&1
+```
+
+Der Payload schreibt `kodimans-start=<stamp> <name>`, führt den Befehl aus und
+schreibt `kodimans-exit=<code> <stamp> <name>` hinterher; `\%` ist in einer
+`cron.d`-Datei ein escaptes Prozentzeichen, cron gibt `%` an die Shell zurück.
+Der Befehl selbst wird mit einfachen Anführungszeichen gequotet, `$(…)`, `&&`
+und Pipes behalten also ihre Bedeutung.
+
+`flock -n` hält eine Sperre für die Dauer des Laufs. Ein Job, der länger läuft
+als sein Zeitplan, wird nicht doppelt gestartet, und der übersprungene Tick
+schreibt gar nichts — kein Fehlschlag, den es nicht gab. Die Sperrdatei legt
+`cron::store` an (`0640 root:<Gruppe des Job-Users>`, ohne auflösbare Gruppe
+`0644`), weil der Wrapper nur sperrt und nie erzeugt; ein gelöschter Job nimmt
+seine Sperre mit. Dieselbe Sperre fragt `cron::running` mit `File::try_lock`
+(also `flock(2)`) ab und beantwortet damit „läuft gerade“.
+
+`cron::history` paart Start und Ende zu einem `Run` (die Dauer kommt aus den
+beiden Stempeln), `cron::states` zählt die Fehlschläge in Folge und
+unterscheidet drei Fälle: **ok/Exit n** (letzter Lauf beendet), **läuft seit …**
+(Start ohne Ende *und* Sperre gehalten) und **abgebrochen** (Start ohne Ende,
+Sperre frei — der Prozess wurde beendet, per `SIGKILL`, OOM oder Reboot).
+Gelesen werden nur die letzten 256 KiB des Logs: ein Marker steht immer am Ende
+eines Laufs, und ein Jahr Ausgabe bei jedem Aufruf zu lesen wäre teuer ohne
+Erkenntnis. `cron::runs` liefert dieselben Läufe für die Tabelle „Letzte
+Läufe“ (höchstens 50, älteste zuerst); ein Job aus einer älteren Panel-Version
+hat dort einfach keine Startzeile, was „keine Dauer bekannt“ heißt und nicht
+„nie gelaufen“. Dateien im alten Format liest `parse` weiter und schreibt der
+nächste Speichervorgang um — das ist die ganze Migration.
+
+Die Seite `/sites/{slug}/cron` zeigt den Zustand je Job in der Spalte „Letzter
+Lauf“ (Farbe **und** Wort, nie Farbe allein) und `alerts.rs` schickt nach zwei
+Fehlschlägen in Folge eine Warnung mit dem Topic
+`cron-failed:<slug>:<name>` — ein Topic je Job, damit die Erholung genau eine
+Meldung aufhebt.
+
+Der **System-Cron** behält den einfachen Suffix `; echo "kodimans-exit=…"`:
+seine Jobs laufen als `root`, ein `mysqldump` oder ein `systemctl start` stapelt
+sich nicht in Sekunden, und ein Lock für root-Jobs wäre eine eigene Entscheidung
+mit eigener Abnahme. `systemcron::runs` liest die Zeilen unverändert. Der
+Schreibzugriff auf den System-Cron ist admin-only, weil die Jobs als `root`
+laufen.
 
 ## TLS und ACME (Let's Encrypt)
 
@@ -1422,16 +1654,60 @@ zurück, wenn die Datei fehlt oder nicht mehr lädt. Sonst sähe ein eben
 gespeicherter Wert bis zum nächsten Neustart aus, als sei er nicht gespeichert —
 falsch für eine Adresse, die der Daemon sofort benutzt.
 
+### Provider für dns-01 (`[dns]`)
+
+Steht `[dns]` in `panel.toml`, setzt das Panel die TXT-Records selbst und
+schließt die Order im selben Lauf ab (`AcmeIssuer::issue_dns`):
+
+1. Order anlegen und Records berechnen (`begin_dns_order`, gespeichert in
+   `<ssl>/<slug>/acme-pending.json`),
+2. `DnsProvider::present` je Record,
+3. validieren und das Paar schreiben (`complete_dns_order`),
+4. `DnsProvider::cleanup` je Record — **auch** wenn Schritt 3 scheitert, sonst
+   blockiert der liegengebliebene Wert die nächste Order, und die CA erklärt
+   den Fehler nicht.
+
+`panel_system::dns` kennt heute einen Anbieter: `cloudflare` (API v4, Bearer-
+Token mit `Zone:Read` und `DNS:Edit`, auf die Zonen begrenzt). Ohne `zone` sucht
+das Panel die Zone vom Record-Namen abwärts (`_acme-challenge.www.example.com`
+→ `www.example.com`, dann `example.com`); für eine delegierte
+`_acme-challenge`-Subzone muss `zone` gesetzt sein. `Config::load` prüft die
+Sektion beim Start: `token` ist Pflicht, `provider` kennt nur `cloudflare`,
+`zone` muss ein Name mit mindestens zwei Teilen sein. Ein Fehler beim Aufbau des
+Clients zur Laufzeit ist dagegen nur eine Warnung (`paneld::dns_now`) — ohne
+Anbieter fällt der Daemon auf den manuellen Zwei-Schritt-Weg zurück.
+
+Die API-Aufrufe laufen über `hyper` + `rustls` mit den Wurzeln des Hosts
+(`rustls-native-certs`), Zeitlimit 20 s je Aufruf. `ApiClient` ist ein Trait,
+damit die Tests ohne Netz laufen: Zonen-Kandidaten, Pfad und Body der Aufrufe,
+die `success`-Hülle der Antwort und der Cleanup nach einer gescheiterten
+Validierung. `acme.json` merkt sich `"provider": "cloudflare"`.
+`AcmeIssuer::pending_renewals` setzt `needs_human` nur dann nicht, wenn genau
+dieser Anbieter gerade konfiguriert ist; ein Paar, das ein Mensch ausgestellt
+hat (kein `provider` in der Datei), bleibt Handarbeit.
+
+Die Oberfläche schließt sich an: `Request::AcmeDnsStart` antwortet mit
+`Certificate` statt `AcmeDnsChallenge`, und `panel-web` rendert den Vhost im
+selben Aufruf (`apply_site_with(..., start_on_dns = false)`), weil der Daemon
+ihn ohne Paar mit `acme_dns01` abgelehnt hatte. Der Schalter ist kein Beiwerk:
+`apply_site` startet bei `acme_dns01` eine Order, und der Rückweg
+`apply_site → start_dns_order → apply_site` wäre ohne ihn eine Schleife mit
+einem Zertifikatswunsch je Runde. `/audit` unterscheidet `certificate_dns_issued`
+(Anbieter) von `certificate_dns_start` + `certificate_dns_finish` (Handbetrieb);
+`panelctl site dns-start` gibt bei einer fertigen Order das Paar aus und
+verweist für den Vhost auf `site apply`.
+
 ### Grenzen
 
 * http-01 braucht einen Host, der auf Port 80 erreichbar ist. Für Wildcards
   (`*.example.com`) gibt es dns-01: `start_dns_order` legt den Auftrag an und
   gibt die TXT-Records heraus, `finish_dns_order` setzt ihn fort und
   vergleicht die Werte mit den gezeigten (`<ssl>/<slug>/acme-pending.json`).
-  Das Panel hat **keine** DNS-Zugangsdaten; der Record kommt von Hand, und
-  `acme.json` merkt sich `"challenge": "dns-01"`, damit die Erneuerungsschleife
-  solche Paare überspringt statt einen Auftrag zu starten, den niemand
-  abschließen kann. Dateien ohne das Feld (alle vor 0.3.4) gelten als http-01.
+  Ohne `[dns]` hat das Panel **keine** DNS-Zugangsdaten; der Record kommt von
+  Hand, und `acme.json` merkt sich `"challenge": "dns-01"`, damit die
+  Erneuerungsschleife solche Paare überspringt statt einen Auftrag zu starten,
+  den niemand abschließen kann. Mit `[dns]` fällt beides weg (siehe oben).
+  Dateien ohne das Feld (alle vor 0.3.4) gelten als http-01.
 * Fehlt `acme_email`, ist ACME aus: Dashboard-Warnung, `acme` bleibt `null` im
   Diagnose-Report, `tls = acme` wird abgelehnt. Die Adresse lässt sich auf
   `/settings` nachtragen; sie gilt dann für neue Bestellungen.
@@ -1469,6 +1745,10 @@ auseinanderlaufen.
 | Runtime | `<root>/run` (0700, mit `group` 0750) | `/run/paneld` |
 | SSH-Deploy-Keys | `<root>/git` (0711, `keys/<slug>` 0600, `known_hosts` 0644) | `/var/lib/paneld/git` |
 | Statistik-Verlauf | `<root>/stats/<slug>.log` (Verzeichnis 0700, Datei 0600) | `/var/lib/paneld/stats` |
+| Traffic-Kontingent (Kopie des Daemons) | `<root>/stats/<slug>.quota` (Datei 0600, eine Zeile) | `/var/lib/paneld/stats` |
+| Restore-Probe (Bericht + Sperre) | `<root>/backup-probe.json` und `backup-probe.lock` (0600) | `/var/lib/paneld` |
+| Certificate Transparency (Bericht) | `<root>/ct.json` (0600, atomar) | `/var/lib/paneld` |
+| Chiffrat beim Upload (`age`) | `<backup>/.upload/<name>.age`, nach dem Upload gelöscht | `/var/backups/kodimans-panel/.upload` |
 | DB | `<root>/panel.db` | `/var/lib/paneld/panel.db` (Paket: `db = …` → `/var/lib/kodimans-panel-web/panel.db`) |
 
 `db` in `panel.toml` überschreibt den DB-Pfad für alle drei Binaries
@@ -1513,6 +1793,25 @@ Site-Roots liegt, erzeugt einen temporären Symlink und ersetzt `current` per
 6. Nach Erfolg schreibt `panel-web` eine Zeile in `deploys` (Release, Quelle
    `zip`, entpackte Bytes, `activated_at`) und einen `site_deploy`-Audit-Eintrag;
    die Deploy-Seite zeigt das aktive Release und die letzten Releases.
+
+**Derselbe Staging-Pool, zwei Arten von Besitz.** `Uploads` (in
+`crates/paneld/src/deploy.rs`) hält mehr als ZIP-Deploys: ein SQL-Dump für
+`DatabaseRestore` läuft durch dieselben Nachrichten, und ein PostgreSQL-Dump
+braucht sie ohne Site. Deshalb ist `Staged.slug` ein `Option<Slug>`:
+
+* `DeployBegin{slug}` → `Some(slug)`; nur `DeployCommit` nimmt den Upload, und
+  nur ein `Some` wird ausgepackt.
+* `UploadBegin` → `None`; `DatabaseRestore` und `PostgresRestore` nehmen ihn,
+  `DeployCommit` und der jeweils andere Restore lehnen ihn ab — ein Upload, der
+  für eine Site geöffnet wurde, lässt sich nicht als Datenbank-Dump einspielen,
+  und umgekehrt.
+
+Verzeichnis (`<root>/uploads`), `0600`, Deckel (`MAX_UPLOAD_BYTES`),
+Verdrängung (`MAX_OPEN_UPLOADS`) und Purge sind für beide derselbe Code
+(`Uploads::open`); nur die Besitzprüfung unterscheidet sie. Ein Dump gehört zu
+keiner Site, weil `pg_databases` keinen Slug hat — einen zu erfinden wäre die
+Alternative gewesen, und dann wäre ein Release über einen fremden Namen
+erreichbar.
 
 ### Git-Deploy und Webhook (`GitPull`)
 
@@ -1825,6 +2124,24 @@ Rotation überlebt — und der einzige Zähler, den das Panel selbst führt.
    Bytes, bester Tag) und die Tages-Tabelle mit Balken; `missing`, ein leeres
    Fenster und ein Lesefehler sind drei verschiedene Aussagen. `?format=csv`
    exportiert exakt die Zeilen der Seite über `csv::history`.
+8. **Monatssumme.** `stathistory::month(records, today)` summiert die
+   gespeicherten Tage des Kalendermonats, in dem „heute“ liegt — bewusst nicht
+   das Fenster, das am neuesten Tag hängt: ein Monatskontingent beginnt am
+   Ersten bei null, und eine Site, die seit November still ist, darf nicht den
+   November-Verbrauch als Dezember ausgeben. Der Report trägt ihn als
+   `month`/`month_bytes`/`month_days`, damit das Web nicht über ein Fenster
+   summieren muss, das der Nutzer mit `?days=7` selbst wählt.
+9. **Kontingent.** Die Zeile `sites.quota_bytes` (Migration `0015`, `NULL` =
+   unbegrenzt) ist die Wahrheit, `site_history.quota_bytes` hält sie im
+   Snapshot fest. Weil `paneld` `panel.db` nie öffnet, reist der Wert im
+   `SiteSpec` (Grenzen 1 MiB … 1 PiB, geprüft in `SiteSpec::validate`) und der
+   Daemon legt seine Kopie in `<root>/stats/<slug>.quota` ab — eine Zeile,
+   `0600`, atomar, entfernt beim Leeren und beim Löschen der Site. Dieselbe
+   Bauform wie `/etc/cron.d`: die Datenbank besitzt den Wert, der Daemon liest
+   eine Datei, und beide können auseinanderlaufen (die Verlaufsseite nennt den
+   Unterschied). Die Karte „Kontingent <Monat>“ zeigt den Prozentwert (grau,
+   bernstein ab 80 %, rot ab 100 %, nie gekappt); der Alarm `quota:<slug>` kommt
+   aus demselben Vergleich (siehe [Benachrichtigungen](#benachrichtigungen)).
 
 
 ### Dateien einer Site (`SiteFiles`, `SiteFilePreview`, `SiteFileChunk`)
@@ -1997,6 +2314,33 @@ Rotation überlebt — und der einzige Zähler, den das Panel selbst führt.
    also mit Pipe-Drain und Gruppen-Kill: apt startet `dpkg` und `http`, und ein
    Helfer, der einen Timeout überlebt, hielte die Pipe offen.
 
+### DNS-Präflight (`DomainCheck`)
+
+1. `GET /sites/<slug>/check` fragt den Daemon nach allen Domains der Site; der
+   Daemon öffnet ein UDP-Paket je Typ an den ersten Nameserver aus
+   `/etc/resolv.conf` (drei Einträge, glibc-Reihenfolge) und liest höchstens
+   1500 Bytes. Ohne EDNS, ohne DNSSEC: die Frage ist „gibt es A/AAAA/CAA/MX“.
+2. Der Parser prüft die Antwort-ID (ein fremdes oder verspätetes Paket wird
+   verworfen, nicht geglaubt), folgt Namenskompression mit einem Zähler gegen
+   Zeigerschleifen und überspringt unbekannte Typen anhand ihrer Länge — der
+   einzige Weg, durch ein gekürztes Paket zu kommen, ohne zu raten. Jeder Fehler
+   ist eine Meldung, nie ein Panik.
+3. Die Ampel ist absichtlich konservativ: **rot** nur für eine beobachtete
+   Tatsache (NXDOMAIN, keine Adresse, CAA verbietet die CA, `issue ";"`,
+   unbekanntes Feld mit Critical-Flag), **gelb** für alles Ungefragte
+   (Timeout, SERVFAIL, kein Resolver). Der Präflight blockiert eine Bestellung
+   nur bei Rot — ein Host mit kaputtem Resolver soll keine Zertifikate
+   verhindern, deren Ausstellung sonst klappen würde.
+4. CAA nach RFC 8659: vom FQDN aufwärts bis zur ersten Zone mit Records
+   (`www.example.com` → `example.com` → …), `issuewild` gilt für Wildcards und
+   nur, wenn vorhanden; ein unbekanntes Feld mit Critical-Flag (`flags & 0x80`)
+   verbietet, `iodef` nicht. Parameter nach `;` (`accounturi=…`) schmälern das
+   Konto, nicht die CA.
+5. Zwei Aufrufer, eine Funktion: die Seite (Antwort `DomainCheckReport` mit
+   Records, Zone und Notizen) und `renew_expiring`/`apply_site` (nur die
+   Blockade-Meldung, Code `dns`). Der Daemon fragt, weil `panel-web` keine
+   Sockets öffnet — dieselbe Regel wie bei `NetProbe`.
+
 ### Netz-Diagnose (`NetDiagnose`)
 
 1. `GET /net` zeigt zwei Formulare, `POST /net/probe` schickt `kind` und
@@ -2069,8 +2413,54 @@ Rotation überlebt — und der einzige Zähler, den das Panel selbst führt.
    über Howard Hinnants `days_from_civil` in Unix-Sekunden umgerechnet; Tests
    prüfen die Anker (1970-01-01, 2000-03-01, 2024-02-29) und dass kaputte
    Angaben `None` ergeben statt eines falschen Datums.
+7. Seit Welle 21 trägt dieselbe Antwort einen zweiten Teil:
+   `CertificateListReport.ct`. Der Bericht kommt aus `<root>/ct.json`, das der
+   Loop in `paneld` (`certificates::spawn`) einmal am Tag schreibt — die Seite
+   selbst fragt nie das Netz. `None` heißt „Monitor abgeschaltet“, `Some` mit
+   `at: None` heißt „noch nicht gelaufen“; eine leere Tabelle wäre von einem
+   sauberen Ergebnis nicht zu unterscheiden. Details unter
+   [Certificate Transparency](#certificate-transparency-ctjson).
 
-### Eigenes Zertifikat importieren (`CertificateImport`)
+### Certificate Transparency (`ct.json`)
+
+1. **Warum überhaupt.** Jedes öffentlich vertraute Zertifikat steht in einem
+   CT-Log. Ein Name dort, den niemand hier bestellt hat, ist der früheste
+   Hinweis auf eine falsch delegierte Domain. Der Monitor ist ein Leser dieser
+   Logs über den Spiegel `crt.sh` — kein Schreibweg, keine Zertifikatsprüfung
+   des Panels.
+2. **Wer fragt.** `certificates::spawn` in `paneld` — derselbe Bauplan wie die
+   Restore-Probe: erster Lauf zehn Minuten nach dem Start, danach stündlich die
+   Frage „ist es due?“ (`ct::due`, `ct.json` älter als 24 h). Kein `sleep` über
+   einen Tag, damit ein Neustart den Termin nicht verschiebt. Mit
+   `ct_monitor = false` startet der Loop gar nicht.
+3. **Welche Namen.** `ct_targets` liest `<ssl>/*/fullchain.pem` mit derselben
+   Symlink-Regel wie `CertificateStatus` und nimmt die SANs; `www.` und `*.`
+   werden auf den Apex gefaltet (`query_name`), sodass ein Zertifikat für
+   `example.com` und `www.example.com` **eine** Abfrage auslöst. Höchstens 20
+   Domains je Lauf, sortiert.
+4. **Was gefiltert wird.** `crt.sh` sucht `q=` als Teilstring; `example.com`
+   liefert auch `notexample.com`. `covers` behält nur Einträge, deren Name die
+   gefragte Domain ist oder darunter liegt. „Fremd“ sind Namen aus diesen
+   Einträgen, die das eigene Paar nicht bedient (`serves`: exakt oder über ein
+   `*.`-Wildcard genau eine Ebene tiefer). Ein CT-Wildcard auf der eigenen
+   Domain ist per Definition fremd — genau der Fall, für den der Monitor da ist.
+5. **Was gespeichert wird.** `<root>/ct.json` (`0600`, `…tmp` + `rename`, wie
+   `backup-probe.json`): Zeitpunkt, je Domain Trefferzahl, Aussteller (max. 3),
+   jüngstes `notAfter`, bis zu fünf fremde Namen und ein Satz Befund. Schlägt
+   **jede** Abfrage fehl, trägt der Bericht den Grund in `error`; schlägt nur
+   eine fehl, ist das ein Zustand dieser Domain.
+6. **Wie es auf die Seite kommt.** `certificates::list` hängt den Bericht an
+   `CertificateListReport.ct`; `view::ct_card` rendert Datum, Tabelle und die
+   Sätze für „gescheitert“, „noch nicht geprüft“ und „älter als zwei Tage“.
+   Der Web-Prozess liest die Datei nie selbst.
+7. **Was der Loop meldet.** Je Domain mit fremden Namen ein `Notice`
+   (`ct:<domain>`, Warnung); verschwindet der Befund, räumt `clear_event` den
+   Alarm ab. Ein Abfragefehler löscht keinen alten Alarm — er ist kein Beweis,
+   dass der Name weg ist.
+8. **Grenzen.** Fremder Dienst ohne Zusage (langsam, gelegentlich überlastet,
+   nur selbst eingesammelte Logs), CT ist nachträglich, und eine Site, deren
+   Kette der Daemon nicht lesen kann, wird nicht gefragt. Die Tests laufen
+   deshalb gegen eine feste Antwort (`CtSource`), nie gegen das Netz.
 
 1. `POST /sites/<slug>/certificate/import` (CSRF, `admin` oder `operator`)
    trägt genau zwei Felder, `fullchain` und `privkey`; `DefaultBodyLimit` liegt
@@ -2183,6 +2573,82 @@ Rotation überlebt — und der einzige Zähler, den das Panel selbst führt.
    `time_t`-Bereichs oder Zone ohne Kürzel) fällt auf UTC zurück, damit nie
    `1900-01-01` erscheint. Der Dateiname bleibt die zweite Quelle: sein Datum
    schreibt der Helfer mit `date +%Y-%m-%d`, also ebenfalls in der Zone der VM.
+
+### Restore-Probe (`BackupProbe`, `BackupProbeRun`)
+
+Ein Backup, das sich nicht zurückspielen lässt, ist keines — und bis Welle 18
+merkte man das erst an dem Tag, an dem man es brauchte. Die Probe liest die
+vier Teile des jüngsten Laufs und beantwortet je Teil eine Frage: *würde ein
+Restore daraus funktionieren?*
+
+1. **Sie entpackt nichts.** `panel_system::backupprobe` streamt jedes Archiv
+   durch `gzip`+`tar` und liest jeden Eintrag bis zum Ende — ein abgeschnittenes
+   gzip und ein tar, das mitten in einer Datei endet, scheitern genau hier.
+   Nichts wird geschrieben: eine Probe kann den Host nicht füllen, den sie
+   schützen soll, und die Reihenfolge der Einträge im Archiv spielt keine Rolle.
+   Ein Pfad mit `..`, absolut oder mit leerem Bestandteil bricht die Prüfung ab
+   (`clean_name`, derselbe Riegel wie beim Restore).
+2. **Die Datenbank-Kopie wird geöffnet, nicht geglaubt.** Ein `.db`-Snapshot ist
+   eine gewöhnliche SQLite-Datei: `SQLite format 3\0`, Seitengröße (512 … 65536,
+   Zweierpotenz) und — wenn der Zähler in Byte 24…28 zu Byte 92…96 passt — die
+   Seitenzahl im Kopf müssen zur Dateigröße passen. Das fängt die beiden Arten,
+   wie eine Kopie in der Praxis bricht: ein abgebrochener Schreibvorgang (volle
+   Platte) und eine Datei, die gar keine Datenbank ist. Wenn `sqlite3`
+   installiert ist, fragt die Probe zusätzlich `PRAGMA integrity_check` — der
+   Helfer benutzt dasselbe Werkzeug, ein Host, der ein Backup schreiben kann,
+   kann also auch eines prüfen. Fehlt `sqlite3`, sagt der Bericht das, statt
+   „ok“ zu behaupten.
+3. **Die beiden Konfigurationsarchive** werden gelesen und auf ihren Inhalt
+   geprüft: `paneld-etc-*.tgz` muss `paneld/` oder `kodimans/` enthalten,
+   `nginx-sites-*.tgz` ein `nginx/sites-available/` — sonst käme ein Restore
+   ohne Zertifikate bzw. ohne Vhosts zurück. Sondereinträge (Geräte, FIFOs)
+   werden gezählt und übersprungen.
+4. **Das Website-Archiv: das aktive Release, nicht der ganze Baum.** Alle
+   Releases aller Sites zu hashen kostete wöchentlich Gigabytes für eine Aussage,
+   die niemand braucht. Der erste Durchlauf sammelt nur die kleinen Fakten —
+   das Ziel von `<slug>/current` (ein Symlink im Archiv, nie angelegt), die
+   Manifeste `<slug>/manifests/<release>.json` und die Release-Namen. Der zweite
+   Durchlauf hasht die Dateien des **aktiven** Releases (Fallback: neuester
+   Name, wie `restore::extract_site`) und vergleicht sie mit dem Manifest, das
+   der Deploy geschrieben hat. Eine Datei, die das Manifest nicht kennt, wird
+   übergangen; eine, die es kennt und die fehlt oder anders ist, ist ein Befund.
+   Eine Site ohne Manifest zählt als **übersprungen**, nicht als geprüft — das
+   ehrliche „ich kann es nicht besser wissen“ statt eines grünen Hakens.
+5. **Grenzen.** 200 000 Einträge je Archiv (`MAX_ENTRIES`, wie beim Restore),
+   1 GiB dekomprimiert und gehasht (`MAX_BYTES`; ein Manifest deckt höchstens
+   512 MiB je Site), 8 MiB je Manifest, 20 Befundzeilen. Ein erschöpftes Budget
+   ist ein Befund, kein stilles Weiterlaufen: eine halbe Prüfung ist keine
+   Zusage.
+6. **Der Bericht ist eine Datei, keine Zeile.** `<root>/backup-probe.json`
+   (`0600`, atomar über `.json.tmp` + `rename`) — `paneld` öffnet `panel.db`
+   nicht, dieselbe Bauform wie `<stats>/<slug>.quota` und `notify.json`. Ein
+   kaputter oder halb geschriebener Bericht liest sich als „noch nie gelaufen“;
+   die nächste Probe überschreibt ihn. `Request::BackupProbe` schickt den
+   Bericht plus das laufende Flag, `Request::BackupProbeRun` startet einen Lauf.
+7. **Wöchentlich, neustartfest, nie doppelt.** Der Loop in
+   `crate::backups::spawn` vergleicht stündlich die Uhr mit `at` im Bericht und
+   startet, wenn der Lauf eine Woche her ist (oder nie lief); ein fester
+   `sleep(7 Tage)` würde bei jedem Neustart weiter nach hinten rutschen. Die
+   Sperre ist ein `flock` auf `<root>/backup-probe.lock` — `File::try_lock`,
+   dasselbe Mittel wie beim Cron-Wrapper. Sie wird **vor** dem Start genommen,
+   damit das „busy“ schon stimmt, wenn es gesendet wird; ein zweiter Klick
+   bekommt `busy` statt einer zweiten Runde über dieselben Dateien. Der Knopf
+   auf `/backups` ist dann `disabled`, solange eine Probe läuft.
+8. **Der Alarm ist ein Vergleich.** `backup-probe` ist kritisch, wenn der letzte
+   Lauf Befunde hatte, und eine Warnung, wenn der letzte Lauf älter als acht
+   Tage ist (eine Woche plus ein Tag Luft für einen Host, der aus war). Ein
+   Verzeichnis ohne jede Sicherung bleibt bei `backup-missing`: zwei Meldungen
+   für dasselbe leere Verzeichnis bringen Menschen nur bei, beide zu ignorieren.
+9. **Was die Probe nicht beweist:** dass nginx die Konfiguration gegen das
+   installierte nginx akzeptiert, dass ein Paket installiert ist, oder dass die
+   Datenbank in der Version öffnet, gegen die `panel-web` gebaut ist. Sie
+   beweist, dass die Bytes da, vollständig und seit dem Deploy unverändert sind.
+10. Ohne Browser: `panelctl backup-probe` druckt den letzten Bericht (Exit 2
+    bei Befund, 1 wenn nie gelaufen), `--run` startet eine Probe und wartet auf
+    den Bericht. Auf der Seite steht derselbe Bericht als Karte über der Liste,
+    mit einer Zeile je Teil und den Befunden; der Start landet als
+    `backup_probe` im Audit-Log, ein `busy` als `?err=probe_busy` ohne
+    Audit-Zeile (es ist kein Schreibvorgang).
 
 ### Restore einer Site (`SiteRestore`)
 
@@ -2361,9 +2827,12 @@ Sandbox-Profile bleiben unverändert.
 * **ACME**: http-01 über `instant-acme` (Feature `ring`, damit kein CMake nötig
   ist) ist umgesetzt, ebenso EAB (`acme_eab_kid`/`acme_eab_hmac`), ein
   Rate-Limit-Backoff nach Fehlversuchen und seit 0.3.4 dns-01 für Wildcards —
-  zweistufig und von Hand, weil das Panel keine DNS-Zugangsdaten hat. Offen ist
-  eine Provider-Anbindung (`DnsProvider`, Cloudflare & Co.), mit der auch ein
-  Wildcard-Paar wieder automatisch erneuert werden kann.
+  ohne `[dns]` zweistufig und von Hand, weil das Panel dann keine
+  DNS-Zugangsdaten hat. Seit dem 5.12.2026 gibt es die Provider-Anbindung
+  (`DnsProvider`, Cloudflare über `[dns]`): sie setzt die Records selbst,
+  schließt die Order in einem Lauf ab und erneuert ein Wildcard-Paar auch ohne
+  Menschen. Offen ist an diesem Punkt nur noch der Lauf gegen die echte API
+  (`OFFEN.md`, Abschnitt 2) und weitere Anbieter.
 * **Dateibesitz**: Jedes neue Release geht nach dem Deploy an `web_user`
   (`chown_tree`, siehe „Besitzrechte“), Symlinks inklusive und ohne einem Link
   zu folgen. Dateien, die außerhalb eines Releases liegen, bleiben Handarbeit

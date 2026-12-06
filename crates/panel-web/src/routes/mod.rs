@@ -5,6 +5,7 @@
 //! verified in exactly one place.
 
 pub mod account;
+pub mod api;
 pub mod audit;
 pub mod backups;
 pub mod certificates;
@@ -14,10 +15,12 @@ pub mod databases;
 pub mod dbinfo;
 pub mod deploy;
 pub mod docker;
+pub mod domain;
 pub mod fail2ban;
 pub mod files;
 pub mod firewall;
 pub mod git;
+pub mod history;
 pub mod integrity;
 pub mod logs;
 pub mod monitoring;
@@ -228,6 +231,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/", get(status::index))
         .route("/healthz", get(status::healthz))
         .route("/api/diagnose", get(status::api_diagnose))
+        // Read-only JSON API v1: the numbers the pages show, for a dashboard or
+        // a cron job. Deliberately no `POST` — writing would need CSRF, audit
+        // and a second design (see `docs/ARCHITECTURE.md`).
+        .route("/api/v1/sites", get(api::sites))
+        .route("/api/v1/monitoring", get(api::monitoring))
+        .route("/api/v1/certificates", get(api::certificates))
         // Read-only history of the host metrics; open to every session.
         .route("/monitoring", get(monitoring::page))
         // Read-only hardening check; the daemon measures, this page renders.
@@ -298,6 +307,13 @@ pub fn router(state: Arc<AppState>) -> Router {
             // Read-only: validity, issuer and SANs of the site's certificate.
             "/sites/{slug}/certificate",
             get(sites::certificate),
+        )
+        .route(
+            // Read-only: the DNS traffic light of the site's domains (A, AAAA,
+            // CAA, MX). The daemon asks the resolver of the host; every role
+            // may look, because finding a broken entry is not a change.
+            "/sites/{slug}/check",
+            get(domain::check),
         )
         .route(
             // Write: verifies and installs an uploaded chain/key pair, then
@@ -563,6 +579,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/databases/postgres/detail", get(postgres::detail))
         .route("/databases/postgres/dump", get(postgres::dump))
         .route(
+            "/databases/postgres/restore",
+            post(postgres::restore).layer(DefaultBodyLimit::max(deploy::MAX_BODY_BYTES)),
+        )
+        .route(
             // Tables, sizes and the server's connections; the dump is a
             // separate route because it is a download and is audited.
             "/databases/{slug}",
@@ -603,6 +623,11 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(backups::start),
         )
         .route(
+            // Starts the restore probe; admin or operator only, audited.
+            "/backups/probe",
+            post(backups::probe),
+        )
+        .route(
             // Restores one site from a www-*.tgz archive into a new release.
             "/backups/restore",
             post(backups::restore),
@@ -628,6 +653,13 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/sites/{slug}/integrity",
             get(integrity::page).post(integrity::accept),
         )
+        .route(
+            // The change log of one site: reading is open to every session,
+            // restoring a stored state is a POST (see `history::restore`).
+            "/sites/{slug}/changes",
+            get(history::page),
+        )
+        .route("/sites/{slug}/changes/restore", post(history::restore))
         .route(
             "/sites/{slug}/delete",
             get(sites::delete_confirm).post(sites::destroy),
@@ -683,10 +715,89 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(users::delete_confirm).post(users::destroy),
         )
         .with_state(state)
+        // The second-factor gate sits *inside* the address filter: an address
+        // that is not allowed must not even learn whether a session exists.
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&gate),
+            two_factor_gate,
+        ))
         // Outermost layer: the address filter must run before a handler can
         // touch the database, the daemon or a form.
         .layer(axum::middleware::from_fn_with_state(gate, network_gate))
         .fallback(fallback)
+}
+
+/// Send an admin without a confirmed second factor to the one page that can
+/// change that.
+///
+/// `require_2fa_for_admins` in `panel.toml` turns the TOTP setup from a
+/// recommendation into a condition. A middleware and not a check inside
+/// `guard_*`: the pages that matter most are the read-only ones (`/sites`,
+/// `/monitoring`, `/backups`), and those carry no role guard — they only ask
+/// whether a session exists.
+///
+/// Reachable stays the way out of the state and nothing else: `/account*`
+/// (the setup lives there), the login and logout routes, `/setup` (before the
+/// first account exists) and `/healthz` (a proxy's probe must not fail because
+/// of a missing second factor). Everything else answers with a redirect — or,
+/// for a bearer token that no browser sent and no page can redirect, with a
+/// `403` and a sentence the operator can act on.
+///
+/// The session is read a second time here, the handler reads it again; that
+/// cost is paid only while the requirement is switched on. A database error
+/// yields no session and therefore no gate: the handlers behind it fail the
+/// same way, and a check that turned a broken database into "forbidden for
+/// everyone" would hide the real problem.
+async fn two_factor_gate(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !state.config.require_2fa_for_admins {
+        return next.run(request).await;
+    }
+
+    let path = request.uri().path();
+    // Read before the first `next.run(request)`: afterwards the request is
+    // moved, and a borrow of its path would not live long enough.
+    let is_api = path.starts_with("/api/");
+    let open = path == "/healthz"
+        || path == "/logout"
+        || path == "/account"
+        || path.starts_with("/account/")
+        || path.starts_with("/login")
+        || path.starts_with("/setup");
+    if open {
+        return next.run(request).await;
+    }
+
+    let Some(session) = state::session(&state, request.headers()).await else {
+        return next.run(request).await;
+    };
+    if session.user.role != "admin" || session.user.totp_confirmed_at.is_some() {
+        return next.run(request).await;
+    }
+
+    // An API client asked for JSON and cannot follow a redirect in a meaningful
+    // way: tell it in its own language instead of sending the login page it
+    // would then have to parse. This branch comes first because a bearer token
+    // on `/api/` is exactly that client.
+    if is_api {
+        return crate::http::api_error(
+            StatusCode::FORBIDDEN,
+            "Für Admin-Konten ist ein zweiter Faktor Pflicht (require_2fa_for_admins) — \
+             einmal im Browser unter /account/2fa einrichten",
+        );
+    }
+    if session.token.is_some() {
+        return crate::http::plain(
+            StatusCode::FORBIDDEN,
+            "Für Admin-Konten ist ein zweiter Faktor Pflicht (require_2fa_for_admins).\n\
+             Einmal im Browser unter /account/2fa einrichten — bis dahin antwortet die\n\
+             API für dieses Konto nur auf den Konto-Seiten.\n",
+        );
+    }
+    redirect("/account")
 }
 
 /// Refuse every request whose client address is outside `allowed_networks`.
@@ -720,6 +831,13 @@ async fn network_gate(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .allows(parsed);
     if !allowed {
+        if request.uri().path().starts_with("/api/") {
+            return crate::http::api_error(
+                StatusCode::FORBIDDEN,
+                "diese Adresse ist nicht im Adressfilter der Einstellungen — \
+                 ein Administrator muss sie unter /settings freigeben",
+            );
+        }
         return html(
             StatusCode::FORBIDDEN,
             view::notice(

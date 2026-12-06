@@ -114,14 +114,24 @@ sudo ./packaging/smoke-test.sh
 
 Der Smoke-Test erwartet laufende Units (`nginx`, `paneld`, `panel-web`), prüft
 Socket-/Token-Rechte, `/healthz`, `panelctl doctor|ping` und legt eine
-Wegwerf-Site an und wieder weg. Dazu kommen die beiden Zustände, die man ohne
+Wegwerf-Site an und wieder weg. Aus der Unit liest er zurück, was sonst erst im
+Betrieb auffällt: `ReadWritePaths` (Firewall, Cron, SSH, Einstellungen) und — seit
+dem PostgreSQL-Befund vom 5.12.2026 — ob `paneld` **effektiv** `CAP_SETUID` hat.
+`AmbientCapabilities` fehlte bis einschließlich 0.3.7, und `systemctl show`
+nannte die Fähigkeit
+weiter ins Bounding Set, während jeder PostgreSQL-Klick mit „runuser: cannot set
+user id“ antwortete; nur `/proc/<paneld>/status` unterscheidet die beiden
+Zustände. Dazu kommen die beiden Zustände, die man ohne
 Anmeldung prüfen kann: `/backups` und `/audit.csv` müssen ohne Sitzung nach
 `/login` umleiten. Für die Audit-Retention setzt er einmalig
 `audit_keep_days = 1`, schreibt eine 90 Tage alte Zeile in `audit_log`, startet
 `panel-web` neu und verlangt, dass die Zeile weg und ein `audit_prune`-Eintrag
 da ist — danach stellt der `EXIT`-Trap Conffile und Unit wieder her, auch wenn
-eine Prüfung fehlschlägt. Er ist absichtlich idempotent und bricht beim ersten
-Fehler ab, damit CI das Journal anhängen kann.
+eine Prüfung fehlschlägt. Eine bereits vorhandene `audit_keep_days`-Zeile
+entfernt er vorher: `/settings` schreibt den Schlüssel in die Conffile, und zwei
+Kopien sind ein `duplicate key`, an dem `panel-web` gar nicht mehr startet. Er
+ist absichtlich idempotent und bricht beim ersten Fehler ab, damit CI das
+Journal anhängen kann.
 
 ## Upgrade und Purge prüfen
 

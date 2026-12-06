@@ -270,6 +270,10 @@ mod tests {
             window_days: 30,
             retention_days: 90,
             interval_secs: 600,
+            month_bytes: 2560,
+            month: "2026-12".into(),
+            month_days: 2,
+            quota_bytes: Some(1024 * 1024 * 1024),
             days: vec![
                 SiteHistoryDay {
                     day: "2026-12-01".into(),

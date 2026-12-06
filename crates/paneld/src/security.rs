@@ -936,7 +936,9 @@ fn admin_2fa(admins: &[SecurityAdmin]) -> SecurityCheck {
             admins.len()
         ),
         "Unter `/account/2fa` ein TOTP-Geheimnis einrichten; erst der bestätigte \
-         Code zählt hier als Schutz.",
+         Code zählt hier als Schutz. Wer den Faktor erzwingen will, setzt \
+         `require_2fa_for_admins = true` in `panel.toml` — dann führt ein \
+         Admin-Konto ohne bestätigten Faktor nur noch auf `/account`.",
     )
 }
 
@@ -1437,6 +1439,13 @@ mod tests {
         ]);
         assert_eq!(open.level, SecurityLevel::Warn);
         assert!(open.finding.contains("ops"));
+        // The way to enforce the factor is named, so nobody has to search the
+        // documentation for it.
+        assert!(
+            open.action.contains("require_2fa_for_admins"),
+            "{}",
+            open.action
+        );
         assert!(
             !open.finding.contains("root"),
             "a protected account is not named: {}",

@@ -590,6 +590,9 @@ async fn render_account(
         enabled: session.user.totp_confirmed_at.is_some(),
         pending: session.user.totp_secret.is_some() && session.user.totp_confirmed_at.is_none(),
         recovery_left,
+        // Only the admin role is bound by `require_2fa_for_admins`; operators
+        // and viewers keep every page without a second factor.
+        required: state.config.require_2fa_for_admins && session.user.role == "admin",
     };
 
     let csrf = session.csrf(state);
@@ -824,6 +827,7 @@ async fn render_two_factor(
                 enabled,
                 pending: secret.is_some(),
                 recovery_left,
+                required: state.config.require_2fa_for_admins && user.role == "admin",
                 secret,
                 uri: uri.as_deref(),
                 error,
@@ -1013,6 +1017,34 @@ pub async fn two_factor_disable(
             &session,
             StatusCode::UNPROCESSABLE_ENTITY,
             Some("Zwei-Faktor-Authentifizierung ist nicht aktiv."),
+            None,
+        )
+        .await;
+    }
+
+    // `require_2fa_for_admins` would be one POST away from being void if the
+    // session it protects could switch the factor off. The way out is the
+    // config file and a restart — the same path that helps when the device is
+    // lost, and the only one a stolen session cannot take.
+    if state.config.require_2fa_for_admins && session.user.role == "admin" {
+        audit(
+            &state,
+            &session.user.username,
+            "totp_disable_failed",
+            None,
+            Some("required by configuration"),
+            &ip,
+        )
+        .await;
+        return render_two_factor(
+            &state,
+            &session,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some(
+                "Der zweite Faktor ist für Admin-Konten Pflicht (require_2fa_for_admins) und \
+                 lässt sich hier nicht abschalten. Wer ihn abbestellen will, entfernt den \
+                 Schlüssel in panel.toml und startet panel-web neu.",
+            ),
             None,
         )
         .await;

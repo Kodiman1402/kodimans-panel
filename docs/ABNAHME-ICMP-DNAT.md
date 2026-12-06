@@ -92,6 +92,56 @@ ablehnt: alte Datei zurückschreiben, erneut laden, Fehler melden. Die Sicherung
 liegt zusätzlich unter `/etc/ufw/before.rules.kodimans.bak` (einmalig, vor der
 ersten Änderung).
 
+## 6a. Durchgeführt am 5.12.2026 (0.3.7) — mit einem Befund
+
+Auf der Test-VM (`kodiman-panel-test`, 203.0.113.120, Ubuntu 24.04, `ufw`
+active, Konto `DeepSeek`), Weiterleitungsziel NAS `203.0.113.5:5000`, Client
+der Mac im selben Netz. Ausgangslage: `before.rules` 2537 B, kein `*nat`, kein
+Panel-Block, `# ok icmp codes for INPUT` in Zeile 33, `ip_forward=1`.
+
+| Schritt | Ergebnis |
+|---------|----------|
+| 2 Ping aus | Marker Zeile 33/39, dazwischen **fünf** `-A`-Zeilen, Block über Zeile 41; `ping` vom Mac **100 % Verlust**; Loopback und eigene IP antworten; `echo-reply` kommt durch (VM pingt den Mac, 2/2); `/audit` zeigt `firewall_icmp` + „Ping verworfen"; `ufw status verbose` unverändert |
+| 3 Ping an | `grep -c kodimans-panel` → 0, `diff` gegen die Sicherung **leer**, kein `echo-request -j DROP` mehr in `iptables-save`, `ping` 2/2 |
+| 4 Weiterleitung | `DNAT` + `MASQUERADE` im `*nat`-Block, `sysctl.conf` Zeile 43 `net/ipv4/ip_forward=1`, `ufw status` ohne FWD-Zeile; `curl` vom Mac auf `:19000` → **200**, Antwort **byte-identisch** mit dem direkten Zugriff auf die NAS |
+| 5 Entfernen | Marker 0, kein `*nat`-Abschnitt mehr, `diff` leer, `curl :19000` → keine Verbindung, Sicherung `.kodimans.bak` liegt |
+| 6 Rückweg | nicht nötig — Datei kam bei jedem Schritt von selbst zurück |
+
+**Der Befund:** `iptables-save -t nat | grep -c DNAT` war nach Schritt 5 **1**,
+nicht 0. Ursache ist `ufw` selbst: `reload` baut die `*nat`-Tabelle nicht neu
+auf, sondern **hängt** die Zeilen aus `before.rules` an. Die alte Regel blieb
+also im Kern stehen. Das ist nicht nur Kosmetik — nachgemessen: eine danach
+**neu** angelegte Weiterleitung auf denselben Port (19000 → Mac:8080) landete
+hinter der alten (19000 → NAS:5000), und weil `iptables` die erste passende
+Regel nimmt, griff weiter die alte. `curl :19000` lief ins Leere (000), obwohl
+Datei und Seite die neue Regel zeigten. Die MASQUERADE-Zeile in
+`POSTROUTING` blieb ebenso liegen (sie würde lokal erzeugten Verkehr zu diesem
+Ziel mit-SNATen).
+
+Behoben in `crates/panel-system/src/ufwfiles.rs`: `prune_nat` nimmt **vor** dem
+`ufw reload` die DNAT-Zeilen (`PREROUTING`) und die MASQUERADE-Zeilen
+(`POSTROUTING`) aus dem Kern — aber nur, was exakt dem Muster dieses Moduls
+entspricht (`-p tcp|udp`, `--dport`, `-j DNAT --to-destination IPv4[:PORT]`
+bzw. `-d IPv4/32 … -j MASQUERADE`). Fremde Regeln (Docker) bleiben stehen.
+Danach legt `ufw` genau die Regeln aus der Datei an, ohne Dubletten. Der
+Rückweg beim gescheiterten Reload räumt ebenso. Tests:
+`a_changed_forward_is_not_shadowed_by_its_old_rule` (ohne den Fix rot: 0 statt
+2 Löschungen), `removing_the_last_forward_takes_its_rules_out_of_the_kernel`,
+`foreign_nat_rules_are_left_alone`, `delete_args_accepts_only_the_panels_own_shape`.
+
+Damit ist die Zeile „`sudo iptables-save -t nat | grep -c DNAT` → `0`" aus
+Schritt 5 ab dem Paket mit diesem Fix erfüllt. Mit 0.3.7 gilt sie nicht: dort
+bleibt eine Regel stehen, bis der Host neu startet (wirkungslos, solange keine
+FORWARD-Erlaubnis für ihr Ziel existiert — die entfernt `ufw reload` schon).
+
+Zwei Punkte, die dieser Aufbau nicht zeigt: `traceroute` vom Mac blieb bei
+**allen** Hops stumm, weil Client und Server im selben `/24` liegen und es
+damit keinen Zwischenrouter gibt, dessen Antwort die PMTU-Regeln belegen
+könnte; ersatzweise ist oben der `echo-reply`-Durchlass belegt. Und
+`net/ipv4/ip_forward=1` bleibt nach dem Entfernen der letzten Weiterleitung
+absichtlich stehen (andere Dienste brauchen es; ohne DNAT leitet es nichts
+weiter, `DEFAULT_FORWARD_POLICY` bleibt `DROP`).
+
 ## 7. Was die Abnahme nicht abdeckt
 
 * **IPv6-Weiterleitung.** DNAT läuft hier über `iptables`; `ip6tables` hat eine

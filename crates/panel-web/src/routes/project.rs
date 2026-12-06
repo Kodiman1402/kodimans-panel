@@ -280,17 +280,36 @@ fn spec_for(site: &Site, project: &AppProject) -> Result<panel_core::SiteSpec, S
 /// and a half-written pair is worse than a status that stays on `active`.
 async fn remember(
     state: &AppState,
-    slug: &str,
+    site: &Site,
     project: &AppProject,
     error: Option<&str>,
+    username: &str,
     now: i64,
 ) {
-    if let Err(err) = state.db.set_site_project(slug, Some(project), now).await {
-        tracing::warn!(slug, error = %err, "cannot store the project");
+    // Erst den bisherigen Zustand festhalten: das Projekt ist Teil der
+    // Site-Konfiguration, und ein falscher Port oder Befehl ist genau der Fall,
+    // für den es den Verlauf gibt.
+    if let Err(err) = state
+        .db
+        .snapshot_site(site, "project_save", username, now)
+        .await
+    {
+        tracing::warn!(slug = %site.slug, error = %err, "cannot store the change log entry");
+    }
+    if let Err(err) = state
+        .db
+        .set_site_project(site.slug.as_str(), Some(project), now)
+        .await
+    {
+        tracing::warn!(slug = %site.slug, error = %err, "cannot store the project");
     }
     let status = if error.is_some() { "error" } else { "active" };
-    if let Err(err) = state.db.set_site_status(slug, status, error, now).await {
-        tracing::warn!(slug, error = %err, "cannot store the site status");
+    if let Err(err) = state
+        .db
+        .set_site_status(site.slug.as_str(), status, error, now)
+        .await
+    {
+        tracing::warn!(slug = %site.slug, error = %err, "cannot store the site status");
     }
 }
 
@@ -390,7 +409,15 @@ pub async fn save(
         Err(message) => {
             // The unit runs, the vhost cannot be built: keep the project, mark
             // the site as broken and show why.
-            remember(&state, parsed.as_str(), &project, Some(&message), now).await;
+            remember(
+                &state,
+                &site,
+                &project,
+                Some(&message),
+                &session.user.username,
+                now,
+            )
+            .await;
             return render(
                 &state,
                 &session,
@@ -404,7 +431,7 @@ pub async fn save(
 
     match state::call(&state, &Request::SiteApply { spec }).await {
         Ok(IpcResponse::SiteApplied(_)) => {
-            remember(&state, parsed.as_str(), &project, None, now).await;
+            remember(&state, &site, &project, None, &session.user.username, now).await;
             redirect(&format!("/sites/{parsed}/project?ok=saved"))
         }
         Ok(other) => {
@@ -412,7 +439,15 @@ pub async fn save(
             internal_error(&anyhow::anyhow!("unerwartete Antwort vom Daemon"))
         }
         Err(DaemonError::Remote(error)) => {
-            remember(&state, parsed.as_str(), &project, Some(&error.message), now).await;
+            remember(
+                &state,
+                &site,
+                &project,
+                Some(&error.message),
+                &session.user.username,
+                now,
+            )
+            .await;
             render(
                 &state,
                 &session,
@@ -458,6 +493,13 @@ pub async fn remove(
     {
         Ok(IpcResponse::Project(_)) => {
             let now = unix_now();
+            if let Err(err) = state
+                .db
+                .snapshot_site(&site, "project_remove", &session.user.username, now)
+                .await
+            {
+                tracing::warn!(slug = %parsed, error = %err, "cannot store the change log entry");
+            }
             if let Err(err) = state.db.set_site_project(parsed.as_str(), None, now).await {
                 tracing::warn!(slug = %parsed, error = %err, "cannot clear the project");
             }

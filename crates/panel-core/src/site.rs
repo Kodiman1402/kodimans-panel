@@ -10,6 +10,71 @@ use crate::slug::Slug;
 /// Hard cap on domains (primary + aliases) per site.
 pub const MAX_DOMAINS_PER_SITE: usize = 16;
 
+/// Smallest monthly traffic quota the panel accepts: one mebibyte.
+///
+/// Below that a quota is not a limit but a broken form value (`0` would mean
+/// "no traffic at all"), and the monthly counter is a sum of response bodies —
+/// a site that is allowed to answer once already exceeds it. The panel refuses
+/// the value instead of storing a site that can never be served.
+pub const MIN_QUOTA_BYTES: u64 = 1024 * 1024;
+
+/// The database engine a site belongs to.
+///
+/// MariaDB is the default because it is the engine the panel has managed since
+/// wave 4. The choice is a statement *about* the site, not a permission: it
+/// decides in which engine "create database" builds the site's database, and
+/// nothing else. It travels in the spec so every save carries it to the daemon,
+/// but it is never rendered into the vhost — nginx does not know databases.
+///
+/// Switching the engine does not move data. A site that switches keeps its old
+/// database until somebody drops it; the way over is a dump and a restore (both
+/// engines have one: `DatabaseDump`/`DatabaseRestore` and
+/// `PostgresDump`/`PostgresRestore`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DatabaseEngine {
+    /// The site's database is a `site_databases` row, created through `mysql`.
+    #[default]
+    #[serde(rename = "mariadb")]
+    MariaDb,
+    /// The site's database is a `pg_databases` row, created through `psql`.
+    #[serde(rename = "postgres")]
+    Postgres,
+}
+
+impl DatabaseEngine {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DatabaseEngine::MariaDb => "mariadb",
+            DatabaseEngine::Postgres => "postgres",
+        }
+    }
+}
+
+impl fmt::Display for DatabaseEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for DatabaseEngine {
+    type Err = ValidationError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "mariadb" | "mysql" => Ok(DatabaseEngine::MariaDb),
+            "postgres" | "postgresql" | "pg" => Ok(DatabaseEngine::Postgres),
+            other => Err(ValidationError::EngineInvalid(other.to_string())),
+        }
+    }
+}
+
+/// Largest monthly quota: one pebibyte.
+///
+/// Keeps a typo (`999999999999999999`) from becoming a number nobody can tell
+/// apart from "unlimited" — the form asks in gibibytes, and no host answers
+/// more than this in a month.
+pub const MAX_QUOTA_BYTES: u64 = 1024 * 1024 * 1024 * 1024 * 1024;
+
 /// How the site is served.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1024,6 +1089,24 @@ pub struct SiteSpec {
     /// Upload limit, proxy timeout, asset cache and WebSocket forwarding.
     #[serde(default)]
     pub vhost: VhostOptions,
+    /// Monthly traffic allowance of the site in bytes; `None` is unlimited.
+    ///
+    /// Carried in the spec because `paneld` needs it for two things it does on
+    /// its own: the alert scan (`quota:<slug>` at 80 % and 100 %) and — in a
+    /// later wave — throttling. The web layer owns the value in `sites`, the
+    /// daemon keeps a copy in `<stats>/<slug>.quota`; that file is what makes
+    /// the alert independent of the database the daemon never opens.
+    ///
+    /// It is *not* rendered into the vhost: a limit that only warns must not
+    /// change what the site serves.
+    #[serde(default)]
+    pub quota_bytes: Option<u64>,
+    /// The engine "create database" uses for this site (migration 0016).
+    ///
+    /// Part of the spec so every save carries the choice to the daemon; the
+    /// vhost renderer ignores it. See [`DatabaseEngine`].
+    #[serde(default)]
+    pub database_engine: DatabaseEngine,
 }
 
 impl SiteSpec {
@@ -1054,6 +1137,8 @@ impl SiteSpec {
             php: None,
             vhost: VhostOptions::default(),
             routes: Vec::new(),
+            quota_bytes: None,
+            database_engine: DatabaseEngine::default(),
         };
         spec.validate()?;
         Ok(spec)
@@ -1062,6 +1147,12 @@ impl SiteSpec {
     /// Attach a TLS state (builder style, re-validates nothing else).
     pub fn with_tls(mut self, tls: TlsState) -> Self {
         self.tls = tls;
+        self
+    }
+
+    /// Choose the database engine of the site (builder style).
+    pub fn with_database_engine(mut self, engine: DatabaseEngine) -> Self {
+        self.database_engine = engine;
         self
     }
 
@@ -1133,6 +1224,24 @@ impl SiteSpec {
         }
 
         self.vhost.validate()?;
+
+        // A quota of zero is not "no traffic" but a value nobody can type into
+        // the form on purpose; the smallest accepted quota is one MiB (see
+        // [`MIN_QUOTA_BYTES`]).
+        if let Some(bytes) = self.quota_bytes {
+            if bytes < MIN_QUOTA_BYTES {
+                return Err(ValidationError::Quota(format!(
+                    "the monthly traffic quota has to be at least {} bytes",
+                    MIN_QUOTA_BYTES
+                )));
+            }
+            if bytes > MAX_QUOTA_BYTES {
+                return Err(ValidationError::Quota(format!(
+                    "the monthly traffic quota may be at most {} bytes",
+                    MAX_QUOTA_BYTES
+                )));
+            }
+        }
 
         Ok(())
     }
@@ -1908,5 +2017,93 @@ mod protection_tests {
         let back: VhostOptions =
             serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
         assert_eq!(back, with);
+    }
+
+    #[test]
+    fn a_quota_is_optional_and_bounded() {
+        let build = || {
+            SiteSpec::new(
+                "Demo",
+                "example.com",
+                std::iter::empty::<String>(),
+                SiteKind::Static,
+                RewritePreset::None,
+            )
+            .unwrap()
+        };
+
+        let mut site = build();
+        assert_eq!(site.quota_bytes, None, "unlimited unless set");
+
+        site.quota_bytes = Some(MIN_QUOTA_BYTES);
+        site.validate().unwrap();
+        site.quota_bytes = Some(MAX_QUOTA_BYTES);
+        site.validate().unwrap();
+
+        // One byte below the minimum and above the maximum is refused, so the
+        // daemon never stores a limit that reads like "no traffic".
+        site.quota_bytes = Some(MIN_QUOTA_BYTES - 1);
+        assert!(matches!(site.validate(), Err(ValidationError::Quota(_))));
+        site.quota_bytes = Some(0);
+        assert!(matches!(site.validate(), Err(ValidationError::Quota(_))));
+        site.quota_bytes = Some(MAX_QUOTA_BYTES + 1);
+        assert!(matches!(site.validate(), Err(ValidationError::Quota(_))));
+
+        // The field is additive on the wire: an older client without it and an
+        // explicit `null` both mean "unlimited".
+        let json = serde_json::to_string(&build()).unwrap();
+        let without = json.replace(",\"quota_bytes\":null", "");
+        assert!(!without.contains("quota_bytes"), "{without}");
+        let parsed: SiteSpec = serde_json::from_str(&without).unwrap();
+        assert_eq!(parsed.quota_bytes, None);
+    }
+
+    #[test]
+    fn the_database_engine_defaults_to_mariadb_and_parses_both_ways() {
+        let build = || {
+            SiteSpec::new(
+                "Demo",
+                "example.com",
+                std::iter::empty::<String>(),
+                SiteKind::Static,
+                RewritePreset::None,
+            )
+            .unwrap()
+        };
+
+        // A site created before migration 0016 belongs to MariaDB; a spec from an
+        // older client without the key means the same thing.
+        let site = build();
+        assert_eq!(site.database_engine, DatabaseEngine::MariaDb);
+        let json = serde_json::to_string(&site).unwrap();
+        let without = json.replace(",\"database_engine\":\"mariadb\"", "");
+        assert!(!without.contains("database_engine"), "{without}");
+        let parsed: SiteSpec = serde_json::from_str(&without).unwrap();
+        assert_eq!(parsed.database_engine, DatabaseEngine::MariaDb);
+
+        // The choice survives the wire and the builder sets it.
+        let site = build().with_database_engine(DatabaseEngine::Postgres);
+        let back: SiteSpec = serde_json::from_str(&serde_json::to_string(&site).unwrap()).unwrap();
+        assert_eq!(back.database_engine, DatabaseEngine::Postgres);
+
+        // The form sends the short code; aliases are for a human typing a value.
+        assert_eq!(
+            DatabaseEngine::from_str("postgres").unwrap(),
+            DatabaseEngine::Postgres
+        );
+        assert_eq!(
+            DatabaseEngine::from_str(" mysql ").unwrap(),
+            DatabaseEngine::MariaDb
+        );
+        assert_eq!(
+            DatabaseEngine::from_str("").unwrap(),
+            DatabaseEngine::MariaDb
+        );
+        assert!(matches!(
+            DatabaseEngine::from_str("oracle"),
+            Err(ValidationError::EngineInvalid(_))
+        ));
+        assert_eq!(DatabaseEngine::Postgres.as_str(), "postgres");
+        assert_eq!(DatabaseEngine::MariaDb.to_string(), "mariadb");
     }
 }

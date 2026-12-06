@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use panel_core::Slug;
 use panel_ipc::{BackupListReport, CertificateListReport, FirewallReport, Response, UptimeState};
 use panel_system::notify::{Level, Notice, Plan};
+use panel_system::sitestats::Day;
 use panel_system::ProfileKind;
 
 use crate::uptime;
@@ -194,9 +195,11 @@ fn notices(state: &DaemonState) -> Vec<Notice> {
     if let Response::Backups(report) = crate::backups::list() {
         notices.extend(backup_notice(&report, unix_now()));
     }
-    if let Response::Certificates(report) =
-        crate::certificates::list(&state.layout, crate::acme_now(state).as_deref())
-    {
+    if let Response::Certificates(report) = crate::certificates::list(
+        &state.layout,
+        crate::acme_now(state).as_deref(),
+        state.config.ct_monitor,
+    ) {
         notices.extend(certificate_notices(&report));
     }
     if let Response::Firewall(report) = crate::firewall::status(
@@ -207,6 +210,12 @@ fn notices(state: &DaemonState) -> Vec<Notice> {
     ) {
         notices.extend(firewall_notice(&report));
     }
+    notices.extend(cron_notices(&state.layout, unix_now()));
+    notices.extend(quota_notices(
+        &state.layout,
+        Day::from_epoch_day(unix_now() / 86_400),
+    ));
+    notices.extend(probe_notices(&state.layout, unix_now()));
 
     if state.config.profile == ProfileKind::Production && !state.layout.nginx_conf().exists() {
         notices.push(Notice::new(
@@ -478,6 +487,203 @@ fn sites_with_manifest(layout: &panel_system::Layout) -> Vec<Slug> {
     slugs
 }
 
+/// How many non-zero exits in a row make a broken job.
+///
+/// One failure is often a deploy in the middle (`composer install` moved the
+/// tree away for a second) or a database that was being dumped; two in a row
+/// is a job that needs a human.
+const CRON_FAILURES: u32 = 2;
+
+/// Sites whose cron file the panel wrote, sorted by slug.
+///
+/// Read from `<cron_dir>` instead of the panel database on purpose: a job added
+/// on the shell has a file too, and the scan has no cookie to read.
+fn sites_with_cron(layout: &panel_system::Layout) -> Vec<Slug> {
+    let Ok(entries) = std::fs::read_dir(&layout.cron_dir) else {
+        return Vec::new();
+    };
+
+    let mut slugs: Vec<Slug> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            // `kodimans-system` is the host-wide file, not a site.
+            if name == panel_system::systemcron::FILE_NAME {
+                return None;
+            }
+            Slug::parse(name.strip_prefix("kodimans-")?).ok()
+        })
+        .collect();
+    slugs.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    slugs
+}
+
+/// Jobs that failed twice in a row.
+///
+/// `cron-failed:<slug>:<name>`, one topic per job: a recovery clears exactly
+/// that job's message while every other condition keeps its own state. A job
+/// with no run in the log is silent — "never ran" is a schedule that has not
+/// come due, not a failure.
+fn cron_notices(layout: &panel_system::Layout, now: i64) -> Vec<Notice> {
+    let mut notices = Vec::new();
+
+    for slug in sites_with_cron(layout) {
+        let Ok(jobs) = panel_system::cron::load(layout, &slug) else {
+            // An unreadable file is the save page's problem; an alarm here
+            // would only repeat itself every ten minutes.
+            continue;
+        };
+
+        for state in panel_system::cron::states(layout, &slug, &jobs, now) {
+            if state.failures < CRON_FAILURES {
+                continue;
+            }
+            let last = state
+                .last
+                .as_ref()
+                .map(|run| {
+                    if run.at.is_empty() {
+                        format!("Exit {}", run.code)
+                    } else {
+                        format!("Exit {} um {}", run.code, run.at)
+                    }
+                })
+                .unwrap_or_default();
+
+            notices.push(Notice::new(
+                Level::Warning,
+                format!("cron-failed:{}:{}", slug.as_str(), state.name),
+                format!(
+                    "Der Cron-Job `{}` von `{}` ist {} mal in Folge gescheitert (zuletzt {}). \
+                     Die Ausgabe steht in `{}`.",
+                    state.name,
+                    slug,
+                    state.failures,
+                    last,
+                    layout.cron_log(&slug).display()
+                ),
+            ));
+        }
+    }
+
+    notices
+}
+
+/// Share of the monthly allowance at which the operator hears about it.
+///
+/// Eighty percent leaves a working day to react before the month is used up;
+/// a hundred percent is a different level, not a different topic — the alarm
+/// clears itself when the new month starts at zero.
+const QUOTA_WARNING_SHARE: u32 = 80;
+
+/// Sites the daemon has a monthly allowance on file for, sorted by slug.
+///
+/// The `<slug>.quota` file, not the database: `paneld` never opens `panel.db`,
+/// and the file exists only while an allowance is set. A site without one is
+/// not an error, it is a site without a limit.
+fn sites_with_quota(layout: &panel_system::Layout) -> Vec<Slug> {
+    let Ok(entries) = std::fs::read_dir(&layout.stats) else {
+        return Vec::new();
+    };
+
+    let mut slugs: Vec<Slug> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let stem = name.to_str()?.strip_suffix(".quota")?;
+            Slug::parse(stem).ok()
+        })
+        .collect();
+    slugs.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    slugs
+}
+
+/// Months that used more than [`QUOTA_WARNING_SHARE`] percent of their allowance.
+///
+/// The sum is the one the statistics page shows: the stored days of the
+/// calendar month, not the newest window. A site whose history cannot be read
+/// stays silent — a damaged file is the history page's problem, and an alarm
+/// every ten minutes would only add noise.
+fn quota_notices(layout: &panel_system::Layout, today: Day) -> Vec<Notice> {
+    let mut notices = Vec::new();
+
+    for slug in sites_with_quota(layout) {
+        let Some(quota) = panel_system::stathistory::read_quota(&layout.quota_file(&slug)) else {
+            continue;
+        };
+        let Ok(records) = panel_system::stathistory::History::new(layout.stats_log(&slug)).read()
+        else {
+            continue;
+        };
+
+        let month = panel_system::stathistory::month(&records, today);
+        let share = month.share(quota);
+        if share < QUOTA_WARNING_SHARE {
+            continue;
+        }
+
+        // Above the allowance is an outage waiting to be explained, not a hint.
+        let level = if share >= 100 {
+            Level::Critical
+        } else {
+            Level::Warning
+        };
+        notices.push(Notice::new(
+            level,
+            format!("quota:{}", slug.as_str()),
+            format!(
+                "`{slug}` hat im {name} {used} von {quota} übertragen ({share} %). \
+                 Die Auslieferung läuft weiter; die Meldung erledigt sich am Monatsanfang. \
+                 Details unter `/sites/{slug}/stats/history`.",
+                name = month_name(month.month),
+                used = traffic(month.bytes),
+                quota = traffic(quota),
+            ),
+        ));
+    }
+
+    notices
+}
+
+/// `12` → `Dezember`; an impossible number is passed through as its own label.
+fn month_name(month: u8) -> String {
+    const NAMES: [&str; 12] = [
+        "Januar",
+        "Februar",
+        "März",
+        "April",
+        "Mai",
+        "Juni",
+        "Juli",
+        "August",
+        "September",
+        "Oktober",
+        "November",
+        "Dezember",
+    ];
+    match usize::from(month)
+        .checked_sub(1)
+        .and_then(|index| NAMES.get(index))
+    {
+        Some(name) => (*name).to_string(),
+        None => month.to_string(),
+    }
+}
+
+/// Bytes in the unit the number reads best in: GiB from a gibibyte up, MiB below.
+///
+/// A quota is typed in gibibytes, but the smallest accepted one is a mebibyte;
+/// printing that as `0.0 GiB` would read like "nothing".
+fn traffic(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    }
+}
+
 /// `integrity:<slug>` when a manifest exists and the release deviates.
 ///
 /// Pure over the report, so the thresholds are testable without a site.
@@ -496,6 +702,51 @@ fn integrity_notice(slug: &Slug, report: &panel_system::integrity::Report) -> Op
             report.release, report.added_count, report.modified_count, report.missing_count
         ),
     ))
+}
+
+/// The weekly restore probe: a failure and a probe that never ran.
+///
+/// One topic (`backup-probe`), because both conditions say the same thing: the
+/// backups are currently not evidence. A directory that holds no backup at all
+/// is left to `backup-missing` — two messages for the same empty directory would
+/// only teach people to ignore both.
+fn probe_notices(layout: &panel_system::Layout, now: i64) -> Option<Notice> {
+    use panel_system::backupprobe;
+
+    let report = backupprobe::read_state(&layout.root)?;
+    if report
+        .parts
+        .iter()
+        .all(|part| part.status == backupprobe::ProbeStatus::Missing)
+    {
+        return None;
+    }
+
+    if report.failed() {
+        let problems = report.problems.join("; ");
+        return Some(Notice::new(
+            Level::Critical,
+            "backup-probe",
+            format!(
+                "Die Restore-Probe ist fehlgeschlagen: {problems}. Das Backup lässt sich so nicht \
+                 zurückspielen — `journalctl -u paneld` nennt den Lauf, `/backups` die Teile."
+            ),
+        ));
+    }
+
+    if report.stale(now) {
+        let days = now.saturating_sub(report.at) / 86_400;
+        return Some(Notice::new(
+            Level::Warning,
+            "backup-probe",
+            format!(
+                "Die letzte Restore-Probe ist {days} Tage alt (sie läuft wöchentlich). Läuft der \
+                 Daemon, und liegt ein Backup im Verzeichnis?"
+            ),
+        ));
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -616,6 +867,7 @@ mod tests {
                 certificate("later", Some(60)),
                 certificate("unreadable", None),
             ],
+            ..CertificateListReport::default()
         };
 
         let notices = certificate_notices(&report);
@@ -646,6 +898,7 @@ mod tests {
         manual.dns01 = true;
         let report = CertificateListReport {
             certs: vec![manual],
+            ..CertificateListReport::default()
         };
 
         let notices = certificate_notices(&report);
@@ -855,5 +1108,238 @@ mod tests {
             .map(|slug| slug.to_string())
             .collect();
         assert_eq!(slugs, vec!["mit"]);
+    }
+
+    #[test]
+    fn two_failed_cron_runs_raise_one_warning_per_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = panel_system::Layout::new(dir.path().to_path_buf(), ProfileKind::Dev);
+        let slug = Slug::parse("demo").unwrap();
+
+        std::fs::create_dir_all(&layout.cron_dir).unwrap();
+        std::fs::write(
+            layout.cron_file(&slug),
+            "# job: nightly\n0 3 * * * www-data /usr/bin/true\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&layout.cron_logs).unwrap();
+        std::fs::write(
+            layout.cron_log(&slug),
+            "kodimans-exit=1 2026-12-01T03:00:00Z nightly\n\
+             kodimans-exit=2 2026-12-02T03:00:00Z nightly\n",
+        )
+        .unwrap();
+
+        let notices = cron_notices(&layout, NOW);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].topic, "cron-failed:demo:nightly");
+        assert_eq!(notices[0].level, Level::Warning);
+        assert!(
+            notices[0].text.contains("2 mal in Folge"),
+            "{}",
+            notices[0].text
+        );
+        assert!(notices[0].text.contains("Exit 2"), "{}", notices[0].text);
+        assert!(
+            notices[0].text.contains("demo.cron.log"),
+            "{}",
+            notices[0].text
+        );
+
+        // One failure is not news, and a success resets the counter.
+        std::fs::write(
+            layout.cron_log(&slug),
+            "kodimans-exit=1 2026-12-01T03:00:00Z nightly\n\
+             kodimans-exit=0 2026-12-02T03:00:00Z nightly\n",
+        )
+        .unwrap();
+        assert!(cron_notices(&layout, NOW).is_empty());
+
+        // The host-wide file is not a site.
+        std::fs::write(
+            layout.cron_dir.join(panel_system::systemcron::FILE_NAME),
+            "# Managed by Kodimans Server Panel\n",
+        )
+        .unwrap();
+        assert!(cron_notices(&layout, NOW).is_empty());
+    }
+
+    /// A site with a stored day in December and a quota file.
+    fn quota_site(layout: &panel_system::Layout, slug: &str, bytes: u64, request_bytes: u64) {
+        let slug = Slug::parse(slug).unwrap();
+        panel_system::stathistory::write_quota(&layout.quota_file(&slug), Some(bytes)).unwrap();
+
+        let history = panel_system::stathistory::History::new(layout.stats_log(&slug));
+        history
+            .merge(
+                &[panel_system::stathistory::DayRecord {
+                    day: Day::parse_iso("2026-12-01").unwrap(),
+                    requests: 10,
+                    bytes: request_bytes,
+                    client_errors: 0,
+                    server_errors: 0,
+                    visitors: 3,
+                    crawler_hits: 1,
+                }],
+                panel_system::stathistory::RETENTION_DAYS,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn eighty_percent_of_the_allowance_is_a_warning_and_a_hundred_a_critical() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = panel_system::Layout::new(dir.path().to_path_buf(), ProfileKind::Dev);
+        layout.ensure_dirs().unwrap();
+        let today = Day::parse_iso("2026-12-15").unwrap();
+
+        // 79 % is quiet: the point of the threshold is that 8 of 10 is enough.
+        quota_site(&layout, "shop", 1000, 790);
+        assert!(quota_notices(&layout, today).is_empty());
+
+        quota_site(&layout, "shop", 1000, 800);
+        let notices = quota_notices(&layout, today);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].topic, "quota:shop");
+        assert_eq!(notices[0].level, Level::Warning);
+        assert!(
+            notices[0].text.contains("im Dezember"),
+            "{}",
+            notices[0].text
+        );
+        assert!(notices[0].text.contains("(80 %)"), "{}", notices[0].text);
+        assert!(
+            notices[0].text.contains("/sites/shop/stats/history"),
+            "{}",
+            notices[0].text
+        );
+
+        // Above the allowance the level changes, the topic does not: one
+        // message per site, so the recovery clears exactly one.
+        quota_site(&layout, "shop", 1000, 1400);
+        let notices = quota_notices(&layout, today);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].topic, "quota:shop");
+        assert_eq!(notices[0].level, Level::Critical);
+        assert!(notices[0].text.contains("(140 %)"), "{}", notices[0].text);
+        assert!(
+            notices[0].text.contains("im Dezember"),
+            "{}",
+            notices[0].text
+        );
+
+        // A different month starts at zero: the same amounts stored in
+        // November are not this month's traffic.
+        let november = Day::parse_iso("2026-11-30").unwrap();
+        assert!(quota_notices(&layout, november).is_empty());
+    }
+
+    #[test]
+    fn a_site_without_an_allowance_or_without_history_is_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = panel_system::Layout::new(dir.path().to_path_buf(), ProfileKind::Dev);
+        layout.ensure_dirs().unwrap();
+        let today = Day::parse_iso("2026-12-15").unwrap();
+
+        // The history exists, but no allowance file: unlimited, not full.
+        quota_site(&layout, "frei", 1000, 5_000);
+        panel_system::stathistory::write_quota(
+            &layout.quota_file(&Slug::parse("frei").unwrap()),
+            None,
+        )
+        .unwrap();
+        assert!(quota_notices(&layout, today).is_empty());
+
+        // An allowance without a stored day has nothing to sum.
+        panel_system::stathistory::write_quota(
+            &layout.quota_file(&Slug::parse("leer").unwrap()),
+            Some(1000),
+        )
+        .unwrap();
+        assert!(quota_notices(&layout, today).is_empty());
+    }
+
+    #[test]
+    fn traffic_and_month_names_read_like_a_message() {
+        assert_eq!(traffic(512 * 1024 * 1024), "512.0 MiB");
+        assert_eq!(traffic(5 * GIB), "5.0 GiB");
+        assert_eq!(month_name(12), "Dezember");
+        assert_eq!(month_name(1), "Januar");
+        assert_eq!(month_name(13), "13", "an impossible month is not guessed");
+    }
+
+    /// A stored probe report; `parts` decides whether there was anything to read.
+    fn probe_state(layout: &panel_system::Layout, report: panel_system::backupprobe::Report) {
+        panel_system::backupprobe::write_state(&layout.root, &report).unwrap();
+    }
+
+    fn probed(ok: bool, at: i64) -> panel_system::backupprobe::Report {
+        panel_system::backupprobe::Report {
+            at,
+            ok,
+            parts: vec![panel_system::ProbePart {
+                kind: panel_system::BackupKind::Database,
+                file: Some("panel-2026-12-05.db".to_string()),
+                status: if ok {
+                    panel_system::ProbeStatus::Ok
+                } else {
+                    panel_system::ProbeStatus::Failed
+                },
+                detail: "geprüft".to_string(),
+            }],
+            problems: if ok {
+                Vec::new()
+            } else {
+                vec!["Datenbank: abgeschnitten".to_string()]
+            },
+            ..panel_system::backupprobe::Report::default()
+        }
+    }
+
+    #[test]
+    fn a_failed_restore_probe_is_critical_and_a_stale_one_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = panel_system::Layout::new(dir.path().to_path_buf(), ProfileKind::Dev);
+
+        // Never ran: the button and the weekly run are the answer, not a message.
+        assert!(probe_notices(&layout, NOW).is_none());
+
+        probe_state(&layout, probed(false, NOW - 60));
+        let notice = probe_notices(&layout, NOW).expect("a failed probe is a message");
+        assert_eq!(notice.topic, "backup-probe");
+        assert_eq!(notice.level, Level::Critical);
+        assert!(notice.text.contains("abgeschnitten"), "{}", notice.text);
+
+        probe_state(&layout, probed(true, NOW - 9 * 86_400));
+        let notice = probe_notices(&layout, NOW).expect("nine days is stale");
+        assert_eq!(notice.topic, "backup-probe");
+        assert_eq!(notice.level, Level::Warning);
+        assert!(notice.text.contains("9 Tage"), "{}", notice.text);
+
+        // A week-old probe is still evidence; only eight days are not.
+        probe_state(&layout, probed(true, NOW - 7 * 86_400));
+        assert!(probe_notices(&layout, NOW).is_none());
+    }
+
+    #[test]
+    fn an_empty_backup_directory_stays_with_the_backup_alarm() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = panel_system::Layout::new(dir.path().to_path_buf(), ProfileKind::Dev);
+
+        let mut report = probed(false, NOW - 60);
+        report.parts = panel_system::backupprobe::KINDS
+            .iter()
+            .map(|kind| panel_system::ProbePart {
+                kind: *kind,
+                file: None,
+                status: panel_system::ProbeStatus::Missing,
+                detail: "keine Sicherung".to_string(),
+            })
+            .collect();
+        probe_state(&layout, report);
+
+        // `backup-missing` already says this; a second message would only
+        // teach people to ignore both.
+        assert!(probe_notices(&layout, NOW).is_none());
     }
 }

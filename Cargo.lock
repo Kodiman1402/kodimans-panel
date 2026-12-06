@@ -1503,7 +1503,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "panel-cli"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1522,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "panel-core"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -1531,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "panel-ipc"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "base64 0.22.1",
  "panel-core",
@@ -1545,15 +1545,21 @@ dependencies = [
 
 [[package]]
 name = "panel-system"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "bcrypt",
+ "bytes",
  "flate2",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "instant-acme",
  "libc",
  "panel-core",
  "ring",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1569,7 +1575,7 @@ dependencies = [
 
 [[package]]
 name = "panel-web"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1593,7 +1599,7 @@ dependencies = [
 
 [[package]]
 name = "paneld"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "anyhow",
  "clap",

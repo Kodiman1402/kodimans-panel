@@ -4,25 +4,26 @@
 //! through [`esc`] — the panel must never emit unescaped foreign strings.
 
 use panel_ipc::{
-    BackupEntry, BackupKind, BackupListReport, CertState, CertificateListReport, CertificateReport,
-    CronListReport, CronRunReport, DatabaseQueryReport, DatabaseStatusReport, DiagnoseReport,
-    DiskReport, DockerContainerReport, DockerDiskReport, DockerJobReport, DockerReport,
-    DockerStackReport, DockerTemplateReport, FileEntryReport, FileListingReport, FilePreviewReport,
-    FirewallReport, HostLogReport, HostLogSource, IntegrityReport, JailReport, JailStatusReport,
-    LogKind, MetricsReport, NetProbeReport, NetReport, NotifyReport, PhpExtensionsReport,
-    PhpReport, PhpSettingsReport, PostgresActivityReport, PostgresReport, PostgresTablesReport,
-    ProcessEntry, ProcessReport, ProjectReport, ProtectReport, RemoteBackupFileReport,
-    RemoteBackupReport, ScannedSite, SecurityCheck, SecurityLevel, SecurityReport, ServiceAction,
-    ServiceListReport, ServiceUnitReport, SftpAccountReport, SftpReport, SiteLogsReport,
-    SiteStatsHistoryReport, SiteStatsReport, SshReport, SystemCronReport, SystemStatsReport,
-    UpdatePackageReport, UpdateReport, UptimeReport, UptimeState, WordPressReport,
-    MAX_UPLOAD_BYTES, SITE_HISTORY_WINDOWS, SITE_STATS_WINDOWS,
+    BackupEntry, BackupKind, BackupListReport, BackupProbeReport, BackupProbeStatus, CertState,
+    CertificateListReport, CertificateReport, CronListReport, CronRunReport, CtReport, CtState,
+    DatabaseQueryReport, DatabaseStatusReport, DiagnoseReport, DiskReport, DockerContainerReport,
+    DockerDiskReport, DockerJobReport, DockerReport, DockerStackReport, DockerTemplateReport,
+    DomainCheckReport, FileEntryReport, FileListingReport, FilePreviewReport, FirewallReport,
+    HostLogReport, HostLogSource, IntegrityReport, JailReport, JailStatusReport, LogKind,
+    MetricsReport, NetProbeReport, NetReport, NotifyReport, PhpExtensionsReport, PhpReport,
+    PhpSettingsReport, PostgresActivityReport, PostgresReport, PostgresTablesReport, ProcessEntry,
+    ProcessReport, ProjectReport, ProtectReport, RemoteBackupFileReport, RemoteBackupReport,
+    ScannedSite, SecurityCheck, SecurityLevel, SecurityReport, ServiceAction, ServiceListReport,
+    ServiceUnitReport, SftpAccountReport, SftpReport, SiteLogsReport, SiteStatsHistoryReport,
+    SiteStatsReport, SshReport, SystemCronReport, SystemStatsReport, UpdatePackageReport,
+    UpdateReport, UptimeReport, UptimeState, WordPressReport, MAX_UPLOAD_BYTES,
+    SITE_HISTORY_WINDOWS, SITE_STATS_WINDOWS,
 };
 use panel_system::local_stamp;
 
 use crate::db::{
-    ApiToken, AuditRow, DeployRow, PgDatabase, SessionRow, Site, SiteDatabase, User, UserRow,
-    AUDIT_EXPORT_MAX,
+    ApiToken, AuditRow, DeployRow, PgDatabase, SessionRow, Site, SiteDatabase, SiteHistoryEntry,
+    User, UserRow, AUDIT_EXPORT_MAX,
 };
 use crate::siteform::SiteDraft;
 
@@ -1157,6 +1158,15 @@ fn tls_label(code: &str) -> &str {
     }
 }
 
+/// Name der Datenbank-Engine für die Anzeige.
+fn engine_label(code: &str) -> &str {
+    match code {
+        "mariadb" => "MariaDB",
+        "postgres" => "PostgreSQL",
+        other => other,
+    }
+}
+
 fn preset_label(code: &str) -> &str {
     match code {
         "none" => "Keins",
@@ -1492,6 +1502,11 @@ pub fn site_form(
     } else {
         draft.tls.trim()
     };
+    let engine = if draft.database_engine.trim().is_empty() {
+        "mariadb"
+    } else {
+        draft.database_engine.trim()
+    };
     let php = if draft.php.trim().is_empty() {
         "none".to_string()
     } else {
@@ -1509,6 +1524,12 @@ pub fn site_form(
     let tls_options: String = ["plain", "self_signed", "acme", "imported"]
         .iter()
         .map(|code| option(code, tls_label(code), tls))
+        .collect();
+    // Only the two engines the panel can create a database in: a third one
+    // would be a dropdown that promises a button that does not exist.
+    let engine_options: String = ["mariadb", "postgres"]
+        .iter()
+        .map(|code| option(code, engine_label(code), engine))
         .collect();
 
     // The versions below are the ones Debian 24.04 and the current PPA ship.
@@ -1604,6 +1625,15 @@ Schlägt ein Schritt fehl, bleibt die vorherige Konfiguration aktiv.</p>
   <label>TLS
     <select name="tls">{tls_options}</select>
   </label>
+  <label>Datenbank-Engine
+    <select name="database_engine">{engine_options}</select>
+    <span class="hint">Entscheidet, in welcher Engine „Datenbank anlegen“ auf
+      <a href="/databases">Datenbanken</a> die Datenbank dieser Site baut: MariaDB
+      (eigener Benutzer, Name <code>site_&lt;stamm&gt;</code>) oder PostgreSQL (eigene
+      Rolle, gleiche Namen). Ein Wechsel verschiebt <strong>keine</strong> Daten — die
+      alte Datenbank bleibt stehen, bis sie nach einem Dump gelöscht wird; der Weg
+      hinüber ist ein Dump und ein Restore. Am Vhost ändert die Wahl nichts.</span>
+  </label>
   <label>PHP (nur statische Sites)
     <select name="php">{php_options}</select>
   </label>
@@ -1640,6 +1670,14 @@ Schlägt ein Schritt fehl, bleibt die vorherige Konfiguration aktiv.</p>
       <span class="hint">Gilt je Verbindung, nicht je Site: eine große Datei oder ein Video lädt
         höchstens mit dieser Rate (<code>limit_rate</code>). Das Rate-Limit darunter begrenzt
         dagegen die Anfragen. Leer heißt unbegrenzt.</span>
+    </label>
+    <label>Traffic-Kontingent pro Monat (GiB)
+      <input type="text" name="quota_gib" value="{quota}" inputmode="decimal"
+             placeholder="leer = unbegrenzt">
+      <span class="hint">Summe der Antwortkörper im laufenden Kalendermonat, gezählt vom
+        Daemon aus dem Access-Log. Bei 80 % und 100 % meldet sich die Benachrichtigung
+        (<code>quota:</code>-Thema); die Auslieferung läuft weiter. Komma oder Punkt,
+        leer heißt unbegrenzt.</span>
     </label>
     <label>Rate-Limit: Anfragen pro Sekunde
       <input type="number" name="rate_rps" value="{rate_rps}" min="{rate_min}" max="{rate_max}"
@@ -1727,6 +1765,7 @@ Schlägt ein Schritt fehl, bleibt die vorherige Konfiguration aktiv.</p>
         routes_max = panel_core::ProxyRoute::MAX_ROUTES,
         preset_options = preset_options,
         tls_options = tls_options,
+        engine_options = engine_options,
         php_options = php_options,
         ws_checked = if draft.websocket { " checked" } else { "" },
         cache_checked = if draft.assets_cache { " checked" } else { "" },
@@ -1779,6 +1818,7 @@ Schlägt ein Schritt fehl, bleibt die vorherige Konfiguration aktiv.</p>
         rate_burst = esc(&draft.rate_burst),
         rate_conns = esc(&draft.rate_conns),
         bandwidth = esc(&draft.bandwidth_kbps),
+        quota = esc(&draft.quota_gib),
         bandwidth_min = panel_core::VhostOptions::MIN_BANDWIDTH_KBPS,
         bandwidth_max = panel_core::VhostOptions::MAX_BANDWIDTH_KBPS,
         rate_min = panel_core::RateLimit::MIN_RPS,
@@ -1799,12 +1839,16 @@ Schlägt ein Schritt fehl, bleibt die vorherige Konfiguration aktiv.</p>
             Some(slug) => format!(
                 " · <a class=\"plain\" href=\"/sites/{}/files\">Dateien</a> \
                   · <a class=\"plain\" href=\"/sites/{}/logs\">Logs ansehen</a> \
+                  · <a class=\"plain\" href=\"/sites/{}/check\">Domain prüfen</a> \
+                  · <a class=\"plain\" href=\"/sites/{}/changes\">Änderungen</a> \
                   · <a class=\"plain\" href=\"/sites/{}/certificate\">Zertifikat ansehen</a> \
                   · <a class=\"plain\" href=\"/sites/{}/cron\">Cron-Jobs</a> \
                   · <a class=\"plain\" href=\"/sites/{}/php\">PHP</a> \
                   · <a class=\"plain\" href=\"/sites/{}/project\">Projekt</a> \
                   · <a class=\"plain\" href=\"/sites/{}/wordpress\">WordPress</a> \
                   · <a class=\"plain\" href=\"/sites/{}/sftp\">SFTP</a>",
+                esc(slug),
+                esc(slug),
                 esc(slug),
                 esc(slug),
                 esc(slug),
@@ -2070,6 +2114,20 @@ pub fn site_stats(page: &Page<'_>, site: &Site, report: &SiteStatsReport) -> Str
         String::new()
     };
 
+    // The live window cannot answer "how much of the month is used" — that
+    // number only exists in the stored history. A set allowance is worth the
+    // one line that says where it lives.
+    let quota = match site.quota_bytes {
+        Some(bytes) => format!(
+            "<p class=\"hint\">Monatliches Traffic-Kontingent: {}. Der Verbrauch im laufenden \
+             Monat steht im <a class=\"plain\" href=\"/sites/{slug}/stats/history\">Verlauf</a> — \
+             dieses Fenster reicht nicht bis zum Monatsanfang.</p>",
+            human_bytes(bytes),
+            slug = slug
+        ),
+        None => String::new(),
+    };
+
     let body = format!(
         r#"<h2>Statistik — {name}</h2>
 <p class="muted"><code>{slug}</code> · <a class="plain" href="/sites/{slug}">bearbeiten</a>
@@ -2079,6 +2137,7 @@ pub fn site_stats(page: &Page<'_>, site: &Site, report: &SiteStatsReport) -> Str
  · <a class="plain" href="/sites/{slug}/stats?days={window}&amp;format=csv">CSV</a></p>
 {switch}
 {note}
+{quota}
 {kpis}
 {days_table}
 {status_table}
@@ -2100,6 +2159,7 @@ Anzahl je Tag, nie eine Adresse — ein Tag ohne Zählung bleibt leer.</p>
         window = report.window_days,
         switch = stats_switch(&site.slug, report.window_days),
         note = note,
+        quota = quota,
         kpis = kpis,
         days_table = stats_days_table(report),
         status_table = stats_status_table(report),
@@ -2184,6 +2244,7 @@ pub fn site_stats_history(page: &Page<'_>, site: &Site, report: &SiteStatsHistor
 <div class="card"><h2>Übertragen</h2><p class="value">{bytes}</p>
 <p class="muted">Antwortkörper im Fenster</p></div>
 {busiest}
+{quota}
 </section>"#,
         requests = requests,
         active = active_days,
@@ -2196,6 +2257,7 @@ pub fn site_stats_history(page: &Page<'_>, site: &Site, report: &SiteStatsHistor
         crawlers = crawlers,
         bytes = human_bytes(bytes),
         busiest = history_busiest_card(report),
+        quota = history_quota_card(site, report),
     );
 
     let note = if report.missing {
@@ -2232,6 +2294,7 @@ pub fn site_stats_history(page: &Page<'_>, site: &Site, report: &SiteStatsHistor
 {switch}
 {note}
 {kpis}
+{quota_note}
 {table}
 <p class="muted">Datei <code>{path}</code> · Aufbewahrung {retention} Tage</p>
 <p class="hint">Der Verlauf entsteht aus demselben Access-Log wie die Live-Statistik, wird aber
@@ -2246,12 +2309,82 @@ verschiedener Besucher je Tag, nie eine Adresse und nie ein Hash.</p>
         switch = history_switch(&site.slug, report.window_days),
         note = note,
         kpis = kpis,
+        quota_note = history_quota_drift(site, report),
         table = history_days_table(report),
         path = esc(&report.path),
         retention = report.retention_days,
     );
 
     shell(page, &body)
+}
+
+/// The monthly allowance as a KPI card, or nothing when none is set.
+///
+/// The month is summed by the daemon (`report.month_bytes`), the limit comes
+/// from the daemon's own copy or — when that copy is missing — from the
+/// database row. More than 100 % stays visible: a site that overshot by 40 %
+/// is a different conversation than one at 101 %.
+fn history_quota_card(site: &Site, report: &SiteStatsHistoryReport) -> String {
+    let Some(quota) = report.quota_bytes.or(site.quota_bytes) else {
+        return String::new();
+    };
+
+    let share = report
+        .month_bytes
+        .saturating_mul(100)
+        .checked_div(quota)
+        .unwrap_or(0);
+    let class = if share >= 100 {
+        "bad"
+    } else if share >= 80 {
+        "warn"
+    } else {
+        ""
+    };
+    let month = if report.month.is_empty() {
+        "—".to_string()
+    } else {
+        report.month.clone()
+    };
+    let days = match report.month_days {
+        1 => "1 gespeicherter Tag".to_string(),
+        days => format!("{days} gespeicherte Tage"),
+    };
+
+    format!(
+        r#"<div class="card"><h2>Kontingent {month}</h2><p class="value {class}">{share} %</p>
+<p class="muted">{used} von {quota} · {days}</p></div>"#,
+        month = esc(&month),
+        share = share,
+        used = human_bytes(report.month_bytes),
+        quota = human_bytes(quota),
+    )
+}
+
+/// A hint when the stored limit and the daemon's copy do not match.
+///
+/// Two copies exist on purpose (the daemon never opens `panel.db`), and they
+/// only drift when the last save never reached the daemon. Showing the
+/// difference is the point; silently preferring one of them would hide a site
+/// whose alarm is watching another number than the form shows.
+fn history_quota_drift(site: &Site, report: &SiteStatsHistoryReport) -> String {
+    match (site.quota_bytes, report.quota_bytes) {
+        (Some(stored), Some(daemon)) if stored == daemon => String::new(),
+        (None, None) => String::new(),
+        (stored, daemon) => {
+            let show = |value: Option<u64>| match value {
+                Some(bytes) => human_bytes(bytes),
+                None => "unbegrenzt".to_string(),
+            };
+            format!(
+                "<p class=\"hint\">Im Formular steht {stored}, der Daemon kennt {daemon}. \
+                 Ein Speichern der Site bringt beide auf denselben Stand; bis dahin \
+                 rechnet die Benachrichtigung mit der Zahl des Daemons.</p>",
+                stored = show(stored),
+                daemon = show(daemon),
+            )
+        }
+    }
 }
 
 /// The day with the most requests, as a seventh KPI card.
@@ -2645,7 +2778,13 @@ pub struct CronDraft {
 }
 
 /// One row of the job table; the remove control is a POST, never a link.
-fn cron_row(job: &panel_ipc::CronJobReport, slug: &str, csrf: &str, can_write: bool) -> String {
+fn cron_row(
+    job: &panel_ipc::CronJobReport,
+    state: Option<&panel_ipc::CronJobStateReport>,
+    slug: &str,
+    csrf: &str,
+    can_write: bool,
+) -> String {
     let action = if can_write {
         format!(
             r#"<form method="post" action="/sites/{slug}/cron/remove">
@@ -2663,12 +2802,50 @@ fn cron_row(job: &panel_ipc::CronJobReport, slug: &str, csrf: &str, can_write: b
 
     format!(
         "<tr><td><code>{name}</code></td><td><code>{schedule}</code></td>\
-         <td><code>{command}</code></td><td class=\"row-actions\">{action}</td></tr>",
+         <td>{verdict}</td><td><code>{command}</code></td><td class=\"row-actions\">{action}</td></tr>",
         name = esc(&job.name),
         schedule = esc(&job.schedule),
+        verdict = cron_verdict(state),
         command = esc(&job.command),
         action = action,
     )
+}
+
+/// What the last run of one job did, as one short phrase.
+///
+/// The colour is always accompanied by the word: "ok", "Exit 1", "läuft",
+/// "abgebrochen". `None` means the daemon sent no state for this job (an old
+/// daemon, a page rendered from a partial answer) — the row then stays silent
+/// instead of guessing.
+fn cron_verdict(state: Option<&panel_ipc::CronJobStateReport>) -> String {
+    let Some(state) = state else {
+        return "<span class=\"muted\">—</span>".to_string();
+    };
+
+    if let Some(secs) = state.running_for_secs {
+        return format!(
+            "<span class=\"tone-warn\">läuft</span> seit {}",
+            human_uptime(secs.max(0) as u64)
+        );
+    }
+    if state.aborted {
+        return "<span class=\"tone-bad\">abgebrochen</span> ohne Endmeldung".to_string();
+    }
+    let Some(run) = &state.last else {
+        return "<span class=\"muted\">noch kein Lauf</span>".to_string();
+    };
+
+    let (class, label) = if run.code == 0 {
+        ("tone-ok", "ok".to_string())
+    } else {
+        ("tone-bad", format!("Exit {}", run.code))
+    };
+    let age = state
+        .last_age_secs
+        .map(|secs| format!(" · vor {}", human_uptime(secs.max(0) as u64)))
+        .unwrap_or_default();
+
+    format!("<span class=\"{class}\">{label}</span>{age}")
 }
 
 /// The last recorded runs, newest at the bottom.
@@ -2690,8 +2867,13 @@ fn cron_runs_table(runs: &[CronRunReport]) -> String {
         } else {
             ("bad", format!("Exit {}", run.code))
         };
+        let duration = run
+            .duration_secs
+            .map(|secs| human_uptime(secs.max(0) as u64))
+            .unwrap_or_else(|| "—".to_string());
         rows.push_str(&format!(
-            "<tr><td>{at}</td><td><code>{name}</code></td><td class=\"{class}\">{label}</td></tr>\n",
+            "<tr><td>{at}</td><td><code>{name}</code></td><td class=\"{class}\">{label}</td>\
+             <td>{duration}</td></tr>\n",
             at = if run.at.is_empty() {
                 "<span class=\"muted\">—</span>".to_string()
             } else {
@@ -2700,11 +2882,12 @@ fn cron_runs_table(runs: &[CronRunReport]) -> String {
             name = esc(&run.name),
             class = class,
             label = esc(&label),
+            duration = duration,
         ));
     }
 
     format!(
-        "<table>\n<thead><tr><th>Zeit (UTC)</th><th>Job</th><th>Ergebnis</th></tr></thead>\n\
+        "<table>\n<thead><tr><th>Zeit (UTC)</th><th>Job</th><th>Ergebnis</th><th>Dauer</th></tr></thead>\n\
          <tbody>{rows}</tbody>\n</table>"
     )
 }
@@ -2742,14 +2925,15 @@ pub fn site_cron(
 
     let mut rows = String::new();
     for job in &report.jobs {
-        rows.push_str(&cron_row(job, &site.slug, &csrf, can_write));
+        let state = report.states.iter().find(|state| state.name == job.name);
+        rows.push_str(&cron_row(job, state, &site.slug, &csrf, can_write));
     }
     let table = if report.jobs.is_empty() {
         "<p class=\"hint\">Diese Site hat noch keine Cron-Jobs.</p>".to_string()
     } else {
         format!(
-            "<table>\n<thead><tr><th>Name</th><th>Zeitplan</th><th>Befehl</th><th></th></tr></thead>\n\
-             <tbody>{rows}</tbody>\n</table>"
+            "<table>\n<thead><tr><th>Name</th><th>Zeitplan</th><th>Letzter Lauf</th>\
+             <th>Befehl</th><th></th></tr></thead>\n<tbody>{rows}</tbody>\n</table>"
         )
     };
 
@@ -2791,7 +2975,7 @@ abgelehnt — die Datei ist eine <code>cron.d</code>-Datei, kein Crontab-Eintrag
     };
 
     let body = format!(
-        r#"<h2>Cron — {name}</h2>
+        r#"{hint}<h2>Cron — {name}</h2>
 <p class="muted"><code>{slug}</code> ·
  <a class="plain" href="/sites/{slug}">bearbeiten</a> ·
  <a class="plain" href="/sites/{slug}/deploy">deployen</a> ·
@@ -2801,11 +2985,17 @@ abgelehnt — die Datei ist eine <code>cron.d</code>-Datei, kein Crontab-Eintrag
 {alert}
 <p class="muted">Datei <code>{path}</code> · Benutzer <code>{user}</code> · Log <code>{log}</code></p>
 {table}
+<p class="hint"><b>Letzter Lauf</b> kommt aus dem Log, nicht aus der Datei: Vor jedem Lauf
+schreibt der Wrapper <code>kodimans-start=…</code>, danach <code>kodimans-exit=…</code>.
+„läuft“ heißt, dass die Sperre des Jobs noch gehalten wird; ein Lauf, der länger dauert als
+sein Zeitplan, wird deshalb nicht doppelt gestartet. „abgebrochen“ heißt: ein Start ohne Ende
+und ohne Sperre — der Prozess wurde beendet.</p>
 <h3 style="font-size:1rem">Letzte Läufe</h3>
 {runs}
 {form}
 <p><a class="plain" href="/sites">Zurück zur Liste</a></p>
 "#,
+        hint = cron_failure_hint(report),
         name = esc(&site.name),
         flash = flash_block(extra.flash),
         alert = alert,
@@ -2818,6 +3008,39 @@ abgelehnt — die Datei ist eine <code>cron.d</code>-Datei, kein Crontab-Eintrag
     );
 
     shell(page, &body)
+}
+
+/// The same threshold the daemon's notification uses: one failure can be a
+/// deploy in the middle, two in a row is a broken job.
+const CRON_ALERT_FAILURES: u32 = 2;
+
+/// One line above the table for every job that failed twice in a row.
+///
+/// The page says it without a notification channel configured, and the daemon
+/// says it without anyone opening the page; both read the same log lines.
+fn cron_failure_hint(report: &CronListReport) -> String {
+    let failed: Vec<String> = report
+        .states
+        .iter()
+        .filter(|state| state.failures >= CRON_ALERT_FAILURES)
+        .map(|state| {
+            format!(
+                "<code>{}</code> ({} mal in Folge)",
+                esc(&state.name),
+                state.failures
+            )
+        })
+        .collect();
+
+    if failed.is_empty() {
+        return String::new();
+    }
+
+    format!(
+        "<div class=\"alert\"><p>Diese Jobs scheitern in Folge: {}. Die Ausgabe steht im Log \
+         oben; zwei Fehlschläge in Folge lösen zusätzlich eine Benachrichtigung aus.</p></div>\n",
+        failed.join(", ")
+    )
 }
 
 /// Draft of the system-cron form, so a rejected save keeps its values.
@@ -5667,7 +5890,8 @@ pub fn certificates(page: &Page<'_>, report: &CertificateListReport, sites: &[Si
         rows.push_str(&format!(
             "<tr><td>{name}{slug}</td>{state}<td>{not_after}</td><td>{days}</td>\
              <td>{names}</td><td>{renewal}</td>\
-             <td><a class=\"plain\" href=\"/sites/{link}/certificate\">Details</a></td></tr>",
+             <td><a class=\"plain\" href=\"/sites/{link}/certificate\">Details</a>\
+ · <a class=\"plain\" href=\"/sites/{link}/check\">DNS</a></td></tr>",
             name = name,
             slug = slug,
             state = cert_state_cell(cert.state),
@@ -5713,7 +5937,538 @@ Speichern der Site.</p>"#,
         )
     };
 
+    let body = format!("{body}\n{ct}", ct = ct_card(report.ct.as_ref()));
+
     shell(page, &body)
+}
+
+/// The Certificate-Transparency card: what `crt.sh` knows about these names.
+///
+/// Deliberately quiet. The panel asked a third party a question it cannot
+/// answer itself, so the card names what came back and stops there: no colour
+/// for "clean", no alarm for "foreign" — the tables above carry the colour. A
+/// host without a network keeps its last answer and shows how old it is;
+/// "never checked" and "checked, nothing there" are two different sentences.
+fn ct_card(report: Option<&CtReport>) -> String {
+    let Some(ct) = report else {
+        return String::new();
+    };
+
+    let intro = "Certificate Transparency ist das öffentliche Protokoll jeder ausgestellten \
+                 Zertifizierungsstelle. Ein Name darin, den niemand hier bestellt hat, ist der \
+                 früheste Hinweis auf eine falsch delegierte Domain.";
+
+    let body = match ct.at {
+        None => {
+            let hint = match &ct.error {
+                Some(err) => format!(
+                    "Die letzte Prüfung ist gescheitert: {}. Der Daemon versucht es beim nächsten \
+                     Lauf erneut.",
+                    esc(err)
+                ),
+                None => "Noch nicht geprüft. <code>paneld</code> fragt <code>crt.sh</code> \
+                        einmal pro Tag und legt das Ergebnis neben der Datenbank ab; der erste \
+                        Lauf startet zehn Minuten nach dem Start des Daemons."
+                    .to_string(),
+            };
+            format!("<p class=\"muted\">{hint}</p>")
+        }
+        Some(at) => {
+            let checked = format!(
+                "<p class=\"muted\">Zuletzt geprüft: {stamp} · nächste Prüfung nach etwa \
+                 {hours} h.</p>",
+                stamp = esc(&utc_stamp(at)),
+                hours = (ct.interval_secs / 3600).max(1)
+            );
+            let stale = if ct.stale {
+                format!(
+                    "<p class=\"hint\">Die letzte Prüfung ist älter als {days} Tage. Ein Host \
+                     ohne ausgehende Verbindung zeigt hier seinen letzten Stand.</p>",
+                    days = (ct.stale_secs / 86_400).max(1)
+                )
+            } else {
+                String::new()
+            };
+            let failed = match &ct.error {
+                Some(err) => format!(
+                    "<p class=\"hint\">Keine Domain konnte abgefragt werden: {}.</p>",
+                    esc(err)
+                ),
+                None => String::new(),
+            };
+            format!("{checked}{stale}{failed}{}", ct_table(ct))
+        }
+    };
+
+    format!("<h2>Certificate Transparency</h2>\n<p class=\"hint\">{intro}</p>\n{body}")
+}
+
+/// One row per queried domain.
+fn ct_table(ct: &CtReport) -> String {
+    if ct.domains.is_empty() {
+        return "<p class=\"muted\">Kein Zertifikat mit Namen — es gibt nichts zu fragen.</p>"
+            .to_string();
+    }
+
+    let rows: String = ct
+        .domains
+        .iter()
+        .map(|check| {
+            format!(
+                "<tr><td><code>{domain}</code>{slugs}</td><td>{state}</td>\
+                 <td>{entries}</td><td>{issuers}</td><td>{detail}</td></tr>",
+                domain = esc(&check.domain),
+                slugs = ct_slugs(&check.slugs),
+                state = ct_state_cell(check.state),
+                entries = check.entries,
+                issuers = ct_issuers(&check.issuers),
+                detail = esc(&check.detail),
+            )
+        })
+        .collect();
+
+    format!(
+        "<table>\n<thead><tr><th>Domain</th><th>Status</th><th>Einträge</th>\
+         <th>Aussteller</th><th>Befund</th></tr></thead>\n<tbody>{rows}</tbody>\n</table>"
+    )
+}
+
+/// One badge per state, worded for the card.
+fn ct_state_cell(state: CtState) -> String {
+    match state {
+        CtState::Ok => "<span class=\"tone-ok\">nur eigene Namen</span>".to_string(),
+        CtState::Foreign => "<span class=\"tone-warn\">fremde Namen</span>".to_string(),
+        CtState::Error => "<span class=\"muted\">nicht abgefragt</span>".to_string(),
+    }
+}
+
+fn ct_slugs(slugs: &[String]) -> String {
+    if slugs.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<div class=\"hint\">{}</div>",
+        slugs
+            .iter()
+            .map(|slug| format!("<code>{}</code>", esc(slug)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn ct_issuers(issuers: &[String]) -> String {
+    if issuers.is_empty() {
+        return "<span class=\"muted\">—</span>".to_string();
+    }
+    issuers
+        .iter()
+        .map(|issuer| esc(issuer))
+        .collect::<Vec<_>>()
+        .join("<br>")
+}
+
+/// The change log of one site.
+///
+/// `entries` arrives newest first. The page builds a chain from it — present
+/// state, then entry 1, 2, … — so the difference between two neighbours is
+/// exactly one change: what the entry's own save did.
+pub fn site_change_history(
+    page: &Page<'_>,
+    site: &Site,
+    entries: &[SiteHistoryEntry],
+    writable: bool,
+    csrf: &str,
+    flash: Option<&Flash<'_>>,
+) -> String {
+    let slug = esc(&site.slug);
+    let mut states = Vec::with_capacity(entries.len() + 1);
+    states.push(site.clone());
+    states.extend(entries.iter().map(|entry| entry.to_site(site)));
+
+    let mut cards = String::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let changes = site_changes(&states[index + 1], &states[index]);
+        let list = if changes.is_empty() {
+            "<p class=\"muted\">Ohne sichtbare Änderung — der Zustand blieb gleich \
+             (etwa nach einem abgelehnten Speichern).</p>"
+                .to_string()
+        } else {
+            let items: String = changes
+                .iter()
+                .map(|line| format!("<li>{}</li>", esc(line)))
+                .collect();
+            format!("<ul>{items}</ul>")
+        };
+        let restore = if writable {
+            format!(
+                r#"<form method="post" action="/sites/{slug}/changes/restore">
+  <input type="hidden" name="csrf" value="{csrf}">
+  <input type="hidden" name="id" value="{id}">
+  <button type="submit">Diesen Stand wiederherstellen</button>
+</form>"#,
+                slug = slug,
+                csrf = esc(csrf),
+                id = entry.id,
+            )
+        } else {
+            String::new()
+        };
+        cards.push_str(&format!(
+            r#"<section class="card">
+<h3>{reason}</h3>
+<p class="muted">{when} · von {user}</p>
+{list}
+{restore}
+</section>
+"#,
+            reason = esc(change_label(&entry.reason)),
+            when = esc(&utc_stamp(entry.created_at)),
+            user = esc(&entry.username),
+            list = list,
+            restore = restore,
+        ));
+    }
+    if cards.is_empty() {
+        cards.push_str(
+            "<p class=\"hint\">Noch keine Änderung gespeichert. Der erste Eintrag \
+             entsteht mit dem nächsten Speichern.</p>",
+        );
+    }
+
+    let body = format!(
+        r#"<h2>Änderungen — {name}</h2>
+<p class="muted"><code>{slug}</code> ·
+ <a class="plain" href="/sites/{slug}">bearbeiten</a> ·
+ <a class="plain" href="/sites/{slug}/certificate">Zertifikat</a> ·
+ <a class="plain" href="/sites/{slug}/stats">Statistik</a></p>
+{flash}
+<p class="hint">Jeder Eintrag zeigt den Zustand <strong>vor</strong> dem Speichern und
+ darunter, was das Speichern geändert hat. „Diesen Stand wiederherstellen“ schreibt die
+ damaligen Werte zurück und lässt den Daemon den Vhost neu rendern — dieselbe Strecke
+ wie ein Speichern im Formular, nur ohne Tippen.</p>
+<p class="hint">Nicht im Verlauf: PHP-Poolwerte, Cron-Jobs und Release-Dateien. Dafür
+ gibt es <code>/sites/{slug}/php</code>, <code>/sites/{slug}/cron</code> und
+ <code>/sites/{slug}/deploy</code>; die Dateien selbst sichert das Backup.
+ Aufbewahrt werden die letzten {keep} Änderungen je Site.</p>
+{cards}
+<p><a class="plain" href="/sites">Zurück zur Liste</a></p>
+"#,
+        name = esc(&site.name),
+        slug = slug,
+        flash = flash_block(flash),
+        keep = crate::db::Db::SITE_HISTORY_KEEP,
+        cards = cards,
+    );
+
+    shell(page, &body)
+}
+
+/// Was ein Snapshot ausgelöst hat, in Worten.
+///
+/// An unknown token is shown as it is stored: a newer panel version may write a
+/// reason this one does not know, and inventing a label would hide that.
+fn change_label(reason: &str) -> &str {
+    match reason {
+        "site_update" => "Formular gespeichert",
+        "site_revert" => "Stand zurückgeholt",
+        "project_save" => "Projekt gespeichert",
+        "project_remove" => "Projekt entfernt",
+        "certificate" => "Zertifikat hinzugefügt",
+        other => other,
+    }
+}
+
+/// Was sich zwischen zwei Zuständen geändert hat, in Menschensprache.
+///
+/// Field by field instead of a text diff: the page has to say *what* changed
+/// („WebSocket: an → aus“, „Domains: + neu.example“), and a diff over a JSON
+/// blob would show commas nobody can use.
+fn site_changes(from: &Site, to: &Site) -> Vec<String> {
+    let mut out = Vec::new();
+
+    if from.name != to.name {
+        out.push(format!("Name: {} → {}", from.name, to.name));
+    }
+    if history_kind_label(from) != history_kind_label(to) {
+        out.push(format!(
+            "Typ: {} → {}",
+            history_kind_label(from),
+            history_kind_label(to)
+        ));
+    }
+
+    let added: Vec<&String> = to
+        .domains
+        .iter()
+        .filter(|new| !from.domains.iter().any(|old| old == *new))
+        .collect();
+    let removed: Vec<&String> = from
+        .domains
+        .iter()
+        .filter(|old| !to.domains.iter().any(|new| new == *old))
+        .collect();
+    if !added.is_empty() || !removed.is_empty() {
+        let mut parts = Vec::new();
+        if !added.is_empty() {
+            parts.push(format!("+ {}", join(&added)));
+        }
+        if !removed.is_empty() {
+            parts.push(format!("− {}", join(&removed)));
+        }
+        out.push(format!("Domains: {}", parts.join(", ")));
+    }
+
+    if from.preset != to.preset {
+        out.push(format!("Vorlage: {} → {}", from.preset, to.preset));
+    }
+    if from.tls != to.tls {
+        out.push(format!(
+            "TLS: {} → {}",
+            tls_label(&from.tls),
+            tls_label(&to.tls)
+        ));
+    }
+    if from.database_engine != to.database_engine {
+        out.push(format!(
+            "Datenbank-Engine: {} → {}",
+            engine_label(&from.database_engine),
+            engine_label(&to.database_engine)
+        ));
+    }
+    if from.php != to.php {
+        out.push(format!(
+            "PHP: {} → {}",
+            history_php_label(from.php.as_deref()),
+            history_php_label(to.php.as_deref())
+        ));
+    }
+    if from.quota_bytes != to.quota_bytes {
+        out.push(format!(
+            "Traffic-Kontingent: {} → {}",
+            history_quota_label(from.quota_bytes),
+            history_quota_label(to.quota_bytes)
+        ));
+    }
+
+    let (a, b) = (&from.vhost, &to.vhost);
+    if a.redirect != b.redirect {
+        out.push(format!(
+            "Weiterleitung: {} → {}",
+            redirect_label(&a.redirect),
+            redirect_label(&b.redirect)
+        ));
+    }
+    if a.hotlink != b.hotlink {
+        out.push(format!("Hotlink-Schutz: {}", flip(a.hotlink, b.hotlink)));
+    }
+    if a.websocket != b.websocket {
+        out.push(format!("WebSocket: {}", flip(a.websocket, b.websocket)));
+    }
+    if a.assets_cache != b.assets_cache {
+        out.push(format!(
+            "Asset-Cache: {}",
+            flip(a.assets_cache, b.assets_cache)
+        ));
+    }
+    if a.max_body_mb != b.max_body_mb {
+        out.push(format!(
+            "Upload-Limit: {} → {}",
+            body_limit(a.max_body_mb),
+            body_limit(b.max_body_mb)
+        ));
+    }
+    if a.timeout_secs != b.timeout_secs {
+        out.push(format!(
+            "Proxy-Timeout: {} → {}",
+            timeout(a.timeout_secs),
+            timeout(b.timeout_secs)
+        ));
+    }
+    if a.bandwidth_kbps != b.bandwidth_kbps {
+        out.push(format!(
+            "Bandbreite: {} → {}",
+            bandwidth(a.bandwidth_kbps),
+            bandwidth(b.bandwidth_kbps)
+        ));
+    }
+    if a.rate_limit != b.rate_limit {
+        out.push(format!(
+            "Rate-Limit: {} → {}",
+            rate_label(a.rate_limit.as_ref()),
+            rate_label(b.rate_limit.as_ref())
+        ));
+    }
+    if a.protection != b.protection {
+        out.push(format!(
+            "Schutzregeln: {} → {}",
+            protection_label(a.protection.as_ref()),
+            protection_label(b.protection.as_ref())
+        ));
+    }
+    if a.csp != b.csp {
+        out.push(format!(
+            "CSP: {} → {}",
+            csp_label(a.csp.as_ref()),
+            csp_label(b.csp.as_ref())
+        ));
+    }
+
+    if from.routes != to.routes {
+        out.push(format!(
+            "Proxy-Regeln: {} → {}",
+            routes_label(&from.routes),
+            routes_label(&to.routes)
+        ));
+    }
+    if from.project != to.project {
+        out.push(format!(
+            "Projekt: {} → {}",
+            project_label(from.project.as_ref()),
+            project_label(to.project.as_ref())
+        ));
+    }
+
+    out
+}
+
+fn join(values: &[&String]) -> String {
+    values
+        .iter()
+        .map(|value| value.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn flip(before: bool, after: bool) -> String {
+    format!("{} → {}", on_off(before), on_off(after))
+}
+
+fn on_off(value: bool) -> &'static str {
+    if value {
+        "an"
+    } else {
+        "aus"
+    }
+}
+
+fn history_kind_label(site: &Site) -> String {
+    match (site.kind.as_str(), site.upstream.as_deref()) {
+        ("static", _) => "statisch".to_string(),
+        ("reverse_proxy", Some(upstream)) => format!("Proxy {upstream}"),
+        ("reverse_proxy", None) => "Proxy".to_string(),
+        (other, _) => other.to_string(),
+    }
+}
+
+fn history_php_label(version: Option<&str>) -> &str {
+    version.unwrap_or("keine")
+}
+
+/// `None` reads as "unbegrenzt" in the change log, not as an empty cell.
+fn history_quota_label(quota: Option<u64>) -> String {
+    match quota {
+        Some(bytes) => format!("{} pro Monat", human_bytes(bytes)),
+        None => "unbegrenzt".to_string(),
+    }
+}
+
+fn redirect_label(redirect: &Option<panel_core::Redirect>) -> String {
+    match redirect {
+        Some(redirect) => format!(
+            "{} ({})",
+            redirect.target,
+            if redirect.permanent { "301" } else { "302" }
+        ),
+        None => "keine".to_string(),
+    }
+}
+
+fn body_limit(mb: Option<u32>) -> String {
+    match mb {
+        Some(mb) => format!("{mb} MiB"),
+        None => "Standard (1 MiB)".to_string(),
+    }
+}
+
+fn timeout(secs: Option<u16>) -> String {
+    match secs {
+        Some(secs) => format!("{secs} s"),
+        None => "Standard (60 s)".to_string(),
+    }
+}
+
+fn bandwidth(kbps: Option<u32>) -> String {
+    match kbps {
+        Some(kbps) => format!("{kbps} KiB/s"),
+        None => "ohne".to_string(),
+    }
+}
+
+fn rate_label(limit: Option<&panel_core::RateLimit>) -> String {
+    match limit {
+        Some(limit) => {
+            let conns = match limit.conns {
+                Some(conns) => format!(", {conns} Verbindungen"),
+                None => String::new(),
+            };
+            format!("{} Requests/s, Burst {}{conns}", limit.rps, limit.burst)
+        }
+        None => "aus".to_string(),
+    }
+}
+
+fn protection_label(protection: Option<&panel_core::Protection>) -> String {
+    match protection {
+        Some(protection) if protection.is_active() => {
+            let mut parts = Vec::new();
+            if protection.methods {
+                parts.push("Methoden");
+            }
+            if protection.guard_paths {
+                parts.push("Config-Sperre");
+            }
+            if protection.block_scanners {
+                parts.push("Scanner");
+            }
+            parts.join(", ")
+        }
+        _ => "aus".to_string(),
+    }
+}
+
+fn csp_label(csp: Option<&panel_core::Csp>) -> String {
+    match csp {
+        Some(csp) if csp.sources.is_empty() => "an, nur eigene Quellen".to_string(),
+        Some(csp) => format!("an, {} zusätzliche Quellen", csp.sources.len()),
+        None => "aus".to_string(),
+    }
+}
+
+fn routes_label(routes: &[panel_core::ProxyRoute]) -> String {
+    if routes.is_empty() {
+        return "keine".to_string();
+    }
+    let paths: Vec<&str> = routes.iter().map(|route| route.path.as_str()).collect();
+    format!("{} ({})", routes.len(), paths.join(", "))
+}
+
+fn project_label(project: Option<&panel_core::AppProject>) -> String {
+    match project {
+        Some(project) => {
+            let version = if project.version.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", project.version)
+            };
+            format!(
+                "{}{version}, Port {}, `{}`",
+                project.runtime.label(),
+                project.port,
+                project.command
+            )
+        }
+        None => "keins".to_string(),
+    }
 }
 
 /// Detail page of one certificate.
@@ -5825,8 +6580,10 @@ einfach erneut drücken — dasselbe Zertifikat, dieselben Records.</p>"#,
                 r#"<h2>Zertifikat über DNS ausstellen</h2>
 <p class="muted">Wildcard-Domains kann keine Zertifizierungsstelle über HTTP prüfen. paneld
 erzeugt einen Auftrag und zeigt die TXT-Records, die in die DNS-Zone gehören; nach dem
-Eintragen schließt derselbe Knopf den Auftrag ab. Das Ergebnis wird <strong>nicht</strong>
-automatisch erneuert — dieser Vorgang ist bei Ablauf erneut nötig.</p>
+Eintragen schließt derselbe Knopf den Auftrag ab. Steht in <code>panel.toml</code> unter
+<code>[dns]</code> ein Anbieter, setzt das Panel die Records selbst und schließt den
+Auftrag in einem Zug ab — dann ist bei Ablauf keine Handarbeit mehr nötig. Ohne Anbieter
+wird das Ergebnis <strong>nicht</strong> automatisch erneuert.</p>
 <form method="post" action="/sites/{slug}/certificate/dns-start">
 <input type="hidden" name="csrf" value="{csrf}">
 <button type="submit">Auftrag starten und Records anzeigen</button>
@@ -5937,6 +6694,21 @@ fn backup_kind_label(kind: BackupKind) -> &'static str {
     }
 }
 
+/// The same parts as words a reader recognizes, for the probe table.
+///
+/// The file list names the paths (`/etc/paneld, /etc/kodimans`) because it
+/// answers "what is in this file?"; the probe answers "what was checked?", and
+/// there the German label is the one the problem lines use.
+fn probe_kind_label(kind: BackupKind) -> &'static str {
+    match kind {
+        BackupKind::Database => "Datenbank",
+        BackupKind::PaneldEtc => "Einstellungen und Zertifikate",
+        BackupKind::NginxSites => "nginx-Sites",
+        BackupKind::Www => "Web-Verzeichnisse",
+        BackupKind::Other => "unbekannt",
+    }
+}
+
 /// `512 B`, `1.4 MiB`, `2.0 GiB`: one decimal above KiB keeps the column narrow
 /// without a formatting crate.
 fn human_bytes(bytes: u64) -> String {
@@ -5982,6 +6754,7 @@ fn backup_age(modified: i64, now: i64) -> String {
 pub fn backups(
     page: &Page<'_>,
     report: &BackupListReport,
+    probe: &BackupProbeReport,
     sites: &[Site],
     can_write: bool,
     flash: Option<&Flash<'_>>,
@@ -6129,6 +6902,7 @@ später ohnehin weggeräumt. Der Vorgang steht als <code>backup_remove</code> im
 <a class="plain" href="/backups/remote">Remote-Kopien</a></p>
 {flash}
 {stale}
+{probe}
 {list}
 {start}
 {restore_hint}
@@ -6149,6 +6923,7 @@ gleichbedeutend mit UTC.</p>
         total = human_bytes(total),
         flash = flash_block(flash),
         stale = stale,
+        probe = backup_probe(probe, can_write, page.csrf.unwrap_or_default(), now),
         list = list,
         start = start,
         restore_hint = restore_hint,
@@ -6156,6 +6931,122 @@ gleichbedeutend mit UTC.</p>
     );
 
     shell(page, &body)
+}
+
+/// The restore probe: verdict, parts, and the button that starts one.
+///
+/// Three states the page has to keep apart — never ran, running, and a report —
+/// because "no report" and "failed run" would otherwise look the same. The
+/// numbers are the ones the daemon wrote; the page adds no interpretation
+/// except the age.
+fn backup_probe(probe: &BackupProbeReport, can_write: bool, csrf: &str, now: i64) -> String {
+    let mut body = String::new();
+
+    if probe.running {
+        body.push_str(
+            "<p class=\"warn\">Eine Probe läuft gerade. Sie liest die Archive vollständig durch; \
+             das Ergebnis erscheint nach dem Lauf auf dieser Seite.</p>",
+        );
+    } else {
+        match probe.at {
+            None => body.push_str(
+                "<p class=\"muted\">Noch keine Restore-Probe gelaufen. Der Daemon prüft \
+                 wöchentlich, ob sich das jüngste Backup zurückspielen lässt — ein Backup, das \
+                 sich nicht zurückspielen lässt, ist keines.</p>",
+            ),
+            Some(at) => {
+                let age = esc(&backup_age(at, now));
+                let stale = now.saturating_sub(at) > probe.stale_secs;
+                let (class, verdict) = if !probe.ok {
+                    ("tone-bad", "fehlgeschlagen")
+                } else if stale {
+                    ("tone-warn", "veraltet")
+                } else {
+                    ("tone-ok", "bestanden")
+                };
+                body.push_str(&format!(
+                    "<p class=\"value {class}\">{verdict}</p>\n\
+                     <p class=\"muted\">Letzter Lauf {age} · {sites} Site(s) im Archiv, \
+                     {releases} mit Manifest · {files} Dateien, {bytes} geprüft</p>",
+                    sites = probe.sites,
+                    releases = probe.releases,
+                    files = probe.files,
+                    bytes = human_bytes(probe.bytes),
+                ));
+                if probe.skipped > 0 {
+                    body.push_str(&format!(
+                        "<p class=\"hint\">{} Site(s) ohne Manifest — für sie gibt es keine \
+                         Prüfsummen, sie zählen nicht als geprüft.</p>",
+                        probe.skipped
+                    ));
+                }
+                if stale {
+                    body.push_str(
+                        "<p class=\"hint\">Die Probe läuft wöchentlich; ein Stand über acht Tagen \
+                         sagt nichts mehr über das heutige Backup.</p>",
+                    );
+                }
+            }
+        }
+    }
+
+    if !probe.problems.is_empty() {
+        body.push_str("<h3>Befunde</h3><ul class=\"warnings\">");
+        for problem in &probe.problems {
+            body.push_str(&format!("<li>{}</li>", esc(problem)));
+        }
+        body.push_str("</ul>");
+    }
+
+    if !probe.parts.is_empty() {
+        body.push_str(
+            "<table><thead><tr><th>Teil</th><th>Ergebnis</th><th>Gelesen</th></tr></thead><tbody>",
+        );
+        for part in &probe.parts {
+            let (class, verdict) = match part.status {
+                BackupProbeStatus::Ok => ("ok", "ok"),
+                BackupProbeStatus::Failed => ("bad", "fehlgeschlagen"),
+                BackupProbeStatus::Missing => ("warn", "fehlt"),
+            };
+            let file = match &part.file {
+                Some(file) => format!("<code>{}</code>", esc(file)),
+                None => "<span class=\"muted\">—</span>".to_string(),
+            };
+            body.push_str(&format!(
+                "<tr><td>{kind}</td><td class=\"{class}\">{verdict}</td>\
+                 <td>{file}<div class=\"hint\">{detail}</div></td></tr>",
+                kind = probe_kind_label(part.kind),
+                detail = esc(&part.detail),
+            ));
+        }
+        body.push_str("</tbody></table>");
+    }
+
+    // The button belongs to the card; a viewer sees the verdict without it.
+    if can_write {
+        let disabled = if probe.running { " disabled" } else { "" };
+        body.push_str(&format!(
+            r#"<form method="post" action="/backups/probe">
+<input type="hidden" name="csrf" value="{csrf}">
+<button type="submit"{disabled}>Restore-Probe jetzt starten</button>
+</form>"#,
+            csrf = esc(csrf),
+            disabled = disabled,
+        ));
+    }
+
+    format!(
+        r#"<section class="card"><h2>Restore-Probe</h2>
+{body}
+<p class="hint">Die Probe entpackt nichts: sie liest jedes Archiv bis zum Ende durch, prüft den
+SQLite-Kopf der Datenbank-Kopie und vergleicht die Dateien des <strong>aktiven</strong> Releases
+jeder Site mit dem Manifest, das der Deploy geschrieben hat. Damit belegt sie, dass die Bytes
+vollständig und unverändert sind — nicht, dass nginx die Konfiguration akzeptiert oder ein Paket
+installiert ist. Das Ergebnis steht in <code>&lt;root&gt;/backup-probe.json</code> (<code>0600</code>);
+ein fehlgeschlagener Lauf oder ein Stand über acht Tagen meldet sich als
+<code>backup-probe</code>.</p></section>"#,
+        body = body,
+    )
 }
 
 /// Confirmation page before one backup file is deleted.
@@ -6271,6 +7162,9 @@ pub struct AccountTwoFactor {
     pub enabled: bool,
     pub pending: bool,
     pub recovery_left: i64,
+    /// `require_2fa_for_admins` and this account is an admin: until the factor
+    /// is confirmed, every other page sends the session back here.
+    pub required: bool,
 }
 
 /// `/account/2fa`: set up, confirm or disable the second factor.
@@ -6278,6 +7172,8 @@ pub struct TwoFactorView<'a> {
     pub enabled: bool,
     pub pending: bool,
     pub recovery_left: i64,
+    /// Turning it off is refused while the installation requires it.
+    pub required: bool,
     /// Secret and `otpauth://` URI while a setup waits for its first code.
     pub secret: Option<&'a str>,
     pub uri: Option<&'a str>,
@@ -6324,16 +7220,19 @@ Secret wird erst ersetzt, wenn ein neues erzeugt wird.</p></section>
             uri = esc(uri),
         )
     } else if view.enabled {
-        format!(
-            r#"<h2>Zwei-Faktor-Authentifizierung</h2>
-{flash}{alert}
-<section class="card"><h2>Aktiv</h2>
-<p>Die Anmeldung verlangt nach dem Passwort einen Code aus der Authenticator-App.</p>
-<p class="muted">Noch {recovery_left} von 8 Wiederherstellungscodes übrig. Sie ersetzen
-den Code, wenn das Telefon fehlt; jeder Code gilt genau einmal.</p></section>
-
-<section class="card"><h2>Deaktivieren</h2>
-<p class="muted">Zum Abschalten sind Passwort <em>und</em> ein gültiger Code nötig.
+        // While the installation requires the factor, the card cannot offer a
+        // button that removes it: one POST from the session it protects would
+        // void the operator's own setting. The way out is the config file,
+        // which is also the documented recovery when a device is lost.
+        let disable = if view.required {
+            "<p class=\"hint\">Deaktivieren ist gesperrt: <code>require_2fa_for_admins</code> \
+             in <code>panel.toml</code> macht den zweiten Faktor für Admin-Konten zur Pflicht. \
+             Wer ihn abbestellen will, ändert die Datei und startet <code>panel-web</code> neu — \
+             derselbe Weg führt zurück, wenn das Gerät verloren geht.</p>"
+                .to_string()
+        } else {
+            format!(
+                r#"<p class="muted">Zum Abschalten sind Passwort <em>und</em> ein gültiger Code nötig.
 Eine gestohlene Sitzung allein kann 2FA also nicht entfernen.</p>
 <form class="stacked" method="post" action="/account/2fa/disable">
   <input type="hidden" name="csrf" value="{csrf}">
@@ -6344,12 +7243,25 @@ Eine gestohlene Sitzung allein kann 2FA also nicht entfernen.</p>
     <input type="text" name="code" autocomplete="one-time-code" spellcheck="false" required>
   </label>
   <button type="submit">Zwei-Faktor-Authentifizierung deaktivieren</button>
-</form></section>
+</form>"#,
+                csrf = esc(csrf),
+            )
+        };
+        format!(
+            r#"<h2>Zwei-Faktor-Authentifizierung</h2>
+{flash}{alert}
+<section class="card"><h2>Aktiv</h2>
+<p>Die Anmeldung verlangt nach dem Passwort einen Code aus der Authenticator-App.</p>
+<p class="muted">Noch {recovery_left} von 8 Wiederherstellungscodes übrig. Sie ersetzen
+den Code, wenn das Telefon fehlt; jeder Code gilt genau einmal.</p></section>
+
+<section class="card"><h2>Deaktivieren</h2>
+{disable}</section>
 "#,
             flash = flash,
             alert = alert,
-            csrf = esc(csrf),
             recovery_left = view.recovery_left,
+            disable = disable,
         )
     } else {
         let pending = if view.pending {
@@ -6357,9 +7269,18 @@ Eine gestohlene Sitzung allein kann 2FA also nicht entfernen.</p>
         } else {
             ""
         };
+        // The requirement is the reason this page is the only reachable one.
+        let requirement = if view.required {
+            "<p class=\"hint\">Diese Installation verlangt für Admin-Konten einen zweiten \
+             Faktor (<code>require_2fa_for_admins</code>). Bis zur Bestätigung führt jede \
+             andere Seite zurück auf <code>/account</code>.</p>"
+        } else {
+            ""
+        };
         format!(
             r#"<h2>Zwei-Faktor-Authentifizierung</h2>
 {flash}{alert}
+{requirement}
 <section class="card"><h2>Aus</h2>
 <p>Ein zweiter Faktor schützt die Anmeldung, wenn das Passwort bekannt wird: Nach
 dem Passwort fragt das Panel nach einem sechsstelligen Code aus einer
@@ -6376,6 +7297,7 @@ Wiederherstellungscodes bekommst du im selben Schritt.</p></section>
             alert = alert,
             csrf = esc(csrf),
             pending = pending,
+            requirement = requirement,
         )
     };
 
@@ -6507,10 +7429,22 @@ pub fn account(page: &Page<'_>, csrf: &str, view: &AccountView<'_>) -> String {
         link = factor_link,
     );
 
+    // The banner is the only explanation for why nothing else opens, so it
+    // stands before every card.
+    let requirement = if two_factor.required && !two_factor.enabled {
+        "<div class=\"alert\"><p><strong>Der zweite Faktor ist Pflicht.</strong> Diese \
+         Installation verlangt für Admin-Konten einen bestätigten zweiten Faktor \
+         (<code>require_2fa_for_admins</code> in <code>panel.toml</code>). Bis dahin führt \
+         jede andere Seite zurück hierher. <a class=\"plain\" href=\"/account/2fa\">Jetzt \
+         einrichten →</a></p></div>"
+    } else {
+        ""
+    };
     let body = format!(
         r#"<h2>Konto</h2>
 <p class="muted">Angemeldet als <strong>{username}</strong> — Rolle: {role}.</p>
 {flash}
+{requirement}
 
 <section class="card"><h2>Passwort ändern</h2>
 {alert}
@@ -6544,6 +7478,7 @@ sich nicht zur Anmeldung verwenden. Sitzungen laufen nach 12 Stunden ab.</p></se
         username = esc(&user.username),
         role = esc(role_label(&user.role)),
         flash = flash_block(flash),
+        requirement = requirement,
         alert = alert,
         csrf = esc(csrf),
         rows = rows,
@@ -7349,10 +8284,33 @@ pub fn databases(
             format!(
                 "<option value=\"{slug}\">{label}</option>",
                 slug = esc(&site.slug),
-                label = esc(&format!("{} ({})", site.name, site.slug)),
+                label = esc(&format!(
+                    "{} ({}) · {}",
+                    site.name,
+                    site.slug,
+                    engine_label(&site.database_engine)
+                )),
             )
         })
         .collect();
+
+    // Welche Sites an PostgreSQL gebunden sind, steht hier, weil „Anlegen“ für
+    // sie woanders landet — eine Zeile, die das verschweigt, wäre eine Falle.
+    let pg_sites: Vec<String> = sites
+        .iter()
+        .filter(|site| site.database_engine == "postgres")
+        .map(|site| format!("{} ({})", site.name, site.slug))
+        .collect();
+    let pg_note = if pg_sites.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<p class=\"hint\">An PostgreSQL gebunden: {}. „Anlegen“ legt dort \
+             <code>site_&lt;stamm&gt;</code> samt Rolle an und führt zur \
+             <a href=\"/databases/postgres\">PostgreSQL-Seite</a>, wo das Passwort steht.</p>",
+            esc(&pg_sites.join(", "))
+        )
+    };
 
     let mut rows = String::new();
     for database in databases {
@@ -7392,9 +8350,11 @@ pub fn databases(
 
     let body = format!(
         r#"<h2>Datenbanken</h2>
-<p class="muted">Eine MariaDB-Datenbank und ein eigener Benutzer pro Site. Name und
+<p class="muted">Eine Datenbank und ein eigener Benutzer pro Site. Name und
 Benutzer werden aus dem Slug abgeleitet, das Passwort erzeugt der Daemon und
-zeigt es hier — es steht nirgends sonst.</p>
+zeigt es hier — es steht nirgends sonst. Welche Engine eine Site benutzt,
+entscheidet das Feld „Datenbank-Engine“ im Site-Formular: MariaDB legt hier an,
+PostgreSQL auf der eigenen Seite.</p>
 <p class="muted"><a class="plain" href="/databases/slow">Langsame Abfragen des Servers</a>
  <span class="hint">Slow-Query-Log ein- und ausschalten, Zeitgrenze setzen, letzte Einträge lesen.</span></p>
 {flash}{alert}{availability}
@@ -7406,7 +8366,8 @@ zeigt es hier — es steht nirgends sonst.</p>
 </form>
 <p class="hint">Ein zweiter Aufruf repariert dieselbe Datenbank (idempotent) und
 setzt ein neues Passwort. Verbindung: <code>mysql -u &lt;Benutzer&gt; -p &lt;Datenbank&gt;</code>
-auf <code>localhost</code>.</p></section>
+auf <code>localhost</code>.</p>
+{pg_note}</section>
 
 <section class="card"><h2>Angelegte Datenbanken</h2>
 {table}</section>
@@ -7418,6 +8379,7 @@ auf <code>localhost</code>.</p></section>
         csrf = esc(csrf),
         options = options,
         disabled = disabled,
+        pg_note = pg_note,
         table = table,
         postgres = postgres_card(postgres),
     );
@@ -7536,9 +8498,18 @@ pub fn postgres(
 
     let mut rows = String::new();
     for database in databases {
+        let owner = match (&database.site_slug, &database.site_name) {
+            (Some(slug), Some(name)) => format!(
+                "<a class=\"plain\" href=\"/sites/{slug}\">{name}</a>",
+                slug = esc(slug),
+                name = esc(name)
+            ),
+            _ => "<span class=\"muted\">—</span>".to_string(),
+        };
         rows.push_str(&format!(
             r#"<tr>
 <td><a class="plain" href="/databases/postgres/detail?database={name}"><code>{name}</code></a><div class="hint">Tabellen und Größen</div></td>
+<td>{owner}</td>
 <td><code>{role}</code></td>
 <td><code>{password}</code></td>
 <td>{created}</td>
@@ -7552,6 +8523,7 @@ pub fn postgres(
 <a class="danger" href="/databases/postgres/delete?database={name}">Löschen</a>
 </td></tr>"#,
             name = esc(&database.name),
+            owner = owner,
             role = esc(&database.db_role),
             password = esc(&database.password),
             created = stamp_or_dash(Some(database.created_at)),
@@ -7562,7 +8534,7 @@ pub fn postgres(
         "<p class=\"muted\">Noch keine PostgreSQL-Datenbank angelegt.</p>".to_string()
     } else {
         format!(
-            "<table><thead><tr><th>Datenbank</th><th>Rolle</th><th>Passwort</th>\
+            "<table><thead><tr><th>Datenbank</th><th>Site</th><th>Rolle</th><th>Passwort</th>\
              <th>Angelegt</th><th></th></tr></thead><tbody>{rows}</tbody></table>"
         )
     };
@@ -7574,6 +8546,10 @@ eigenes Passwort, eigener Eintrag. Name und Rolle werden aus dem Namen abgeleite
 (<code>site_&lt;name&gt;</code> und <code>s_&lt;name&gt;</code>), damit das Panel seine
 Datenbanken von <code>postgres</code> und allem anderen unterscheiden kann.
 Verbindung: <code>psql -h localhost -U &lt;Rolle&gt; -d &lt;Datenbank&gt;</code>.</p>
+<p class="muted">Eine Site mit der Engine <code>postgres</code> bekommt ihre Datenbank über
+„Anlegen“ auf <a class="plain" href="/databases">Datenbanken</a>; sie steht dann hier mit
+ihrem Namen in der Spalte „Site“. Ohne Site bleibt eine Datenbank panel-eigen und lässt
+sich wie jede andere verwalten.</p>
 <p class="muted"><a class="plain" href="/databases">← Zurück zu den Datenbanken</a>
  <span class="hint">Cluster-Version <code>{version}</code></span></p>
 {flash}{alert}{availability}
@@ -7585,8 +8561,9 @@ Verbindung: <code>psql -h localhost -U &lt;Rolle&gt; -d &lt;Datenbank&gt;</code>
   <button type="submit"{disabled}>Anlegen</button>
 </form>
 <p class="hint">Aus <code>shop</code> werden <code>site_shop</code> und die Rolle
-<code>s_shop</code>. Ein zweiter Aufruf repariert dieselbe Datenbank und setzt ein neues
-Passwort.</p></section>
+<code>s_shop</code>. Ein zweiter Aufruf repariert dasselbe Paar (idempotent) und
+setzt ein neues Passwort — Rolle und Datenbank entstehen nur, wenn sie fehlen;
+ein neuer Name legt eine zweite Datenbank an.</p></section>
 
 <section class="card"><h2>Angelegte Datenbanken</h2>
 {table}</section>
@@ -7649,15 +8626,36 @@ fn postgres_activity(activity: Option<&PostgresActivityReport>) -> String {
 }
 
 /// `/databases/postgres/detail`: Tabellen und Größen einer Panel-Datenbank.
+/// Detailseite einer Panel-Datenbank: Tabellen, Dump-Download und der Weg
+/// zurück aus einem Dump.
+///
+/// Das Formular ist das Gegenstück zum Download: `pg_dump` schreibt eine Datei,
+/// und diese Datei ist der einzige Weg, einen Stand wiederherzustellen. Der
+/// Daemon sichert vorher selbst — der Hinweis im Formular sagt das, weil ein
+/// Restore der Moment ist, in dem man es wissen will.
 pub fn postgres_detail(
     page: &Page<'_>,
+    csrf: &str,
     database: &PgDatabase,
     tables: Option<&PostgresTablesReport>,
+    flash: Option<&Flash<'_>>,
     error: Option<&str>,
 ) -> String {
     let alert = match error {
         Some(message) => format!("<div class=\"alert\"><p>{}</p></div>", esc(message)),
         None => String::new(),
+    };
+    let flash = flash_block(flash);
+    // Eine site-gebundene Datenbank sagt auf der Detailseite, wem sie gehört:
+    // der Name allein verrät es nicht, und „welche Anwendung schreibt hier?“
+    // ist die Frage, mit der man diese Seite öffnet.
+    let owner = match (&database.site_slug, &database.site_name) {
+        (Some(slug), Some(name)) => format!(
+            " Gehört zur Site <a class=\"plain\" href=\"/sites/{slug}\">{name}</a>.",
+            slug = esc(slug),
+            name = esc(name)
+        ),
+        _ => " Panel-eigen, ohne Site.".to_string(),
     };
     let body = match tables {
         Some(report) if report.tables.is_empty() => {
@@ -7689,16 +8687,35 @@ pub fn postgres_detail(
     };
 
     let body = format!(
-        r#"<h2>PostgreSQL · <code>{name}</code></h2>
-<p class="muted">Rolle <code>{role}</code>. Angelegt {created}.</p>
-<p class="muted"><a class="plain" href="/databases/postgres">← Zurück zur Übersicht</a></p>
-{alert}
-<section class="card"><h2>Tabellen</h2>{body}</section>"#,
+        r#"{alert}{flash}
+<h2>PostgreSQL · <code>{name}</code></h2>
+<p class="muted">Rolle <code>{role}</code>. Angelegt {created}.{owner}</p>
+<p class="muted"><a class="plain" href="/databases/postgres">← Zurück zur Übersicht</a>
+· <a class="plain" href="/databases/postgres/dump?database={name}">Dump herunterladen</a></p>
+<section class="card"><h2>Tabellen</h2>{body}</section>
+<section class="card"><h2>Dump einspielen</h2>
+<p>Eine Datei aus <code>pg_dump</code> (Textformat) ersetzt den Inhalt dieser Datenbank.
+<code>pg_dump --no-owner --no-acl</code> ist der Weg, der zu einer frischen Datenbank passt —
+die Rollen von damals gibt es hier vielleicht nicht mehr.</p>
+<p class="hint">Vor dem Einspielen sichert der Daemon den aktuellen Stand als Dump. Scheitert
+schon diese Sicherung, wird nichts eingespielt. Ein abgebrochener Import hinterlässt den
+halb eingespielten Stand — die Sicherung ist dann der Weg zurück.</p>
+<form method="post" action="/databases/postgres/restore?database={name}" enctype="multipart/form-data">
+  <input type="hidden" name="csrf" value="{csrf}">
+  <label>Ablage <input type="file" name="file" required></label>
+  <button type="submit">Einspielen</button>
+</form>
+<p class="muted">Bis 64 MiB. Größere Dumps gehören auf die Shell:
+<code>runuser -u postgres -- psql -d {name} -f datei.sql</code>.</p>
+</section>"#,
+        alert = alert,
+        flash = flash,
         name = esc(&database.name),
         role = esc(&database.db_role),
         created = stamp_or_dash(Some(database.created_at)),
-        alert = alert,
+        owner = owner,
         body = body,
+        csrf = esc(csrf),
     );
 
     shell(page, &body)
@@ -10713,9 +11730,25 @@ pub fn remote_backups(
             Some(note) => format!("<div class=\"alert\"><p>{}</p></div>", esc(note)),
             None => String::new(),
         };
+        // Whether the copies on the target are readable by whoever owns the
+        // bucket is worth a sentence on the page that shows them — in both
+        // directions.
+        let encryption = match &report.encrypted {
+            Some(recipient) => format!(
+                "<p class=\"muted\">Jede hochgeladene Kopie wird mit <code>age</code> für \
+                 <code style=\"word-break:break-all\">{}</code> verschlüsselt und liegt als \
+                 <code>….age</code> auf dem Ziel. Der private Schlüssel bleibt beim Betreiber; \
+                 herunterladen entschlüsselt nur mit <code>backup.age_identity</code>.</p>",
+                esc(recipient)
+            ),
+            None => "<p class=\"muted\">Die Kopien liegen unverschlüsselt auf dem Ziel. \
+                     <code>[backup] age_recipient</code> in <code>panel.toml</code> verschlüsselt \
+                     sie mit <code>age</code> vor dem Upload.</p>"
+                .to_string(),
+        };
         format!(
             "<p class=\"muted\">Ziel <code>{target}</code> · Aufbewahrung {} Kopien · \
-             {status} · {} auf dem Ziel, {} lokal noch nicht kopiert</p>{note}",
+             {status} · {} auf dem Ziel, {} lokal noch nicht kopiert</p>{note}{encryption}",
             report.keep,
             report.files.len(),
             report.missing.len(),
@@ -10769,7 +11802,8 @@ pub fn remote_backups(
 löscht danach alles jenseits der Aufbewahrung — aber nur Dateien, die das Panel selbst
 geschrieben hat (<code>panel-…</code>, <code>www-…</code>, …). Ein
 <code>Herunterladen</code> legt die Kopie in das lokale Verzeichnis; von dort greift der
-normale Wiederherstellen-Weg.</p>
+normale Wiederherstellen-Weg. Verschlüsselte Kopien tragen auf dem Ziel den Zusatz
+<code>.age</code>.</p>
 </section>"#
         )
     } else {
@@ -12049,12 +13083,174 @@ pub fn docker_failed(page: &Page<'_>, message: &str) -> String {
     shell(page, &body)
 }
 
+/// The DNS traffic light of one site.
+///
+/// One card per domain: the light with a word beside it (colour alone is not a
+/// signal), the records it was built from, and the notes that explain a yellow
+/// one. `report` is `None` while nothing was asked or the daemon refused the
+/// request — then `error` says why.
+pub fn site_domain_check(
+    page: &Page<'_>,
+    site: &Site,
+    report: Option<&DomainCheckReport>,
+    error: Option<&str>,
+) -> String {
+    let slug = esc(&site.slug);
+    let alert = match error {
+        Some(message) => format!("<div class=\"alert\"><p>{}</p></div>", esc(message)),
+        None => String::new(),
+    };
+
+    let body = if site.domains.is_empty() {
+        "<p class=\"muted\">Diese Site hat keine Domain — es gibt keinen Namen, dessen \
+         DNS-Einträge sich prüfen ließen. Domains werden beim Bearbeiten der Site gesetzt.</p>"
+            .to_string()
+    } else {
+        match report {
+            None => "<p class=\"muted\">Keine Antwort vom Daemon.</p>".to_string(),
+            Some(report) => {
+                let unavailable = if report.available {
+                    String::new()
+                } else {
+                    format!(
+                        "<div class=\"alert\"><p>{}</p></div>",
+                        esc(report
+                            .note
+                            .as_deref()
+                            .unwrap_or("Es konnte nichts geprüft werden."))
+                    )
+                };
+                let cards: String = report
+                    .domains
+                    .iter()
+                    .map(|domain| domain_card(domain, &report.caa_identity))
+                    .collect();
+                format!("{unavailable}{cards}")
+            }
+        }
+    };
+
+    let body = format!(
+        r#"<h2>Domain-Prüfung</h2>
+<p class="muted">Was die DNS-Einträge von <strong>{name}</strong> sagen, bevor nginx oder
+eine Zertifikatsbestellung sich darauf verlässt.</p>
+<p class="row-actions"><a class="plain" href="/sites/{slug}/check">Neu prüfen</a>
+· <a class="plain" href="/sites/{slug}/certificate">Zertifikat</a>
+· <a class="plain" href="/sites/{slug}">Site bearbeiten</a></p>
+{alert}
+{body}
+<p class="hint">Die Prüfung fragt den Resolver dieses Hosts: <code>A</code>, <code>AAAA</code>,
+<code>CAA</code> und <code>MX</code>, höchstens vier Abfragen je Domain. <strong>Grün</strong>
+heißt: die Domain löst auf und kein CAA-Record verbietet die Ausstellung. <strong>Gelb</strong>
+heißt: etwas ließ sich nicht fragen — das ist kein Fehler der Domain. <strong>Rot</strong> heißt:
+eine Bestellung würde scheitern. Dieselbe Prüfung läuft im Daemon vor jeder Bestellung und vor
+jeder automatischen Erneuerung; ein rotes Ergebnis verhindert sie. Ein Adressvergleich ist nur
+ein Hinweis: hinter NAT oder einem CDN zeigt eine Domain planmäßig auf andere Adressen.</p>"#,
+        name = esc(&site.name),
+        slug = slug,
+        alert = alert,
+        body = body,
+    );
+
+    shell(page, &body)
+}
+
+/// `a, b` — or an em dash when the list is empty.
+fn list_or_dash(values: &[String]) -> String {
+    if values.is_empty() {
+        return "<span class=\"hint\">—</span>".to_string();
+    }
+    values
+        .iter()
+        .map(|value| esc(value))
+        .collect::<Vec<_>>()
+        .join("<br>")
+}
+
+/// One domain card: light, records, notes.
+fn domain_card(domain: &panel_ipc::DomainStatusReport, caa_identity: &str) -> String {
+    let tone = match domain.light.as_str() {
+        "ok" => "tone-ok",
+        "warn" => "tone-warn",
+        _ => "tone-bad",
+    };
+    let word = match domain.light.as_str() {
+        "ok" => "grün",
+        "warn" => "gelb",
+        _ => "rot",
+    };
+
+    let reason = match &domain.reason {
+        Some(reason) => format!("<p class=\"tone-bad\">{}</p>", esc(reason)),
+        None => String::new(),
+    };
+
+    let caa = if domain.caa.is_empty() {
+        format!(
+            "<span class=\"hint\">keine CAA-Records — jede CA darf ausstellen \
+             (geprüft: <code>{}</code>)</span>",
+            esc(caa_identity)
+        )
+    } else {
+        let lines: String = domain
+            .caa
+            .iter()
+            .map(|record| format!("<code>{}</code><br>", esc(record)))
+            .collect();
+        match &domain.caa_zone {
+            Some(zone) => format!(
+                "{lines}<span class=\"hint\">aus der Zone <code>{}</code> · geprüft für \
+                 <code>{}</code></span>",
+                esc(zone),
+                esc(caa_identity)
+            ),
+            None => lines,
+        }
+    };
+
+    let notes = if domain.notes.is_empty() {
+        String::new()
+    } else {
+        let items: String = domain
+            .notes
+            .iter()
+            .map(|note| format!("<li>{}</li>", esc(note)))
+            .collect();
+        format!("<ul class=\"notes\">{items}</ul>")
+    };
+
+    format!(
+        r#"<section class="card">
+<h3 style="font-size:1rem"><span class="dot {tone}"></span>{domain} — {word}</h3>
+{reason}
+<table>
+<tbody>
+<tr><th>A</th><td>{a}</td></tr>
+<tr><th>AAAA</th><td>{aaaa}</td></tr>
+<tr><th>CAA</th><td>{caa}</td></tr>
+<tr><th>MX</th><td>{mx}</td></tr>
+</tbody>
+</table>
+{notes}
+</section>"#,
+        tone = tone,
+        domain = esc(&domain.domain),
+        word = word,
+        reason = reason,
+        a = list_or_dash(&domain.a),
+        aaaa = list_or_dash(&domain.aaaa),
+        caa = caa,
+        mx = list_or_dash(&domain.mx),
+        notes = notes,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use panel_ipc::{
-        DockerImageReport, DockerNetworkReport, DockerTemplateReport, DockerVolumeReport,
-        PathCheck, SiteUptime, SystemCronJobReport, TemplateSource, UnitHealth,
+        CronJobStateReport, DockerImageReport, DockerNetworkReport, DockerTemplateReport,
+        DockerVolumeReport, PathCheck, SiteUptime, SystemCronJobReport, TemplateSource, UnitHealth,
     };
 
     fn page() -> Page<'static> {
@@ -12542,6 +13738,8 @@ mod tests {
             vhost: Default::default(),
             routes: Vec::new(),
             project: None,
+            quota_bytes: None,
+            database_engine: "mariadb".into(),
         }
     }
 
@@ -12756,6 +13954,23 @@ mod tests {
         assert!(!html.contains("action=\"/sites\""));
     }
 
+    /// The change list names the engine, so a switch is visible as what it is.
+    #[test]
+    fn the_change_list_names_the_database_engine() {
+        let before = site();
+        let mut after = site();
+        after.database_engine = "postgres".into();
+
+        let changes = site_changes(&before, &after);
+        assert!(
+            changes.contains(&"Datenbank-Engine: MariaDB → PostgreSQL".to_string()),
+            "{changes:?}"
+        );
+        assert!(site_changes(&after, &before)
+            .contains(&"Datenbank-Engine: PostgreSQL → MariaDB".to_string()));
+        assert!(site_changes(&before, &before).is_empty());
+    }
+
     #[test]
     fn site_form_keeps_and_escapes_the_draft() {
         let draft = SiteDraft {
@@ -12766,12 +13981,14 @@ mod tests {
             upstream: "127.0.0.1:3000".into(),
             preset: "spa".into(),
             tls: "self_signed".into(),
+            database_engine: "mariadb".into(),
             php: "8.3".into(),
             websocket: true,
             assets_cache: false,
             max_body_mb: String::new(),
             timeout_secs: String::new(),
             bandwidth_kbps: "512".into(),
+            quota_gib: "20".into(),
             redirect_to: String::new(),
             redirect_permanent: true,
             hotlink: false,
@@ -14182,6 +15399,72 @@ mod tests {
     }
 
     #[test]
+    fn a_cron_job_speaks_in_words_next_to_the_colour() {
+        let base = CronJobStateReport {
+            name: "nightly".into(),
+            last: Some(CronRunReport {
+                name: "nightly".into(),
+                code: 0,
+                at: "2026-12-01T03:00:00Z".into(),
+                started: Some("2026-12-01T02:59:48Z".into()),
+                duration_secs: Some(12),
+            }),
+            failures: 0,
+            running_for_secs: None,
+            last_age_secs: Some(14_400),
+            aborted: false,
+        };
+
+        let ok = cron_verdict(Some(&base));
+        assert!(ok.contains("tone-ok"), "{ok}");
+        assert!(ok.contains("ok"), "{ok}");
+        assert!(ok.contains("vor 4 Stunden"), "{ok}");
+
+        let running = CronJobStateReport {
+            running_for_secs: Some(240),
+            last_age_secs: None,
+            ..base.clone()
+        };
+        let running = cron_verdict(Some(&running));
+        assert!(running.contains("tone-warn"), "{running}");
+        assert!(running.contains("läuft"), "{running}");
+        assert!(running.contains("4 Minuten"), "{running}");
+
+        let aborted = CronJobStateReport {
+            last: None,
+            aborted: true,
+            last_age_secs: None,
+            ..base.clone()
+        };
+        let aborted = cron_verdict(Some(&aborted));
+        assert!(aborted.contains("tone-bad"), "{aborted}");
+        assert!(aborted.contains("abgebrochen"), "{aborted}");
+
+        let failed = CronJobStateReport {
+            failures: 2,
+            last: Some(CronRunReport {
+                name: "nightly".into(),
+                code: 2,
+                at: "2026-12-01T03:00:00Z".into(),
+                started: None,
+                duration_secs: None,
+            }),
+            ..base.clone()
+        };
+        let failed = cron_verdict(Some(&failed));
+        assert!(failed.contains("Exit 2"), "{failed}");
+
+        let never = CronJobStateReport {
+            last: None,
+            last_age_secs: None,
+            ..base.clone()
+        };
+        assert!(cron_verdict(Some(&never)).contains("noch kein Lauf"));
+        // No state at all: silence, not a guess.
+        assert!(cron_verdict(None).contains("—"));
+    }
+
+    #[test]
     fn the_system_cron_page_shows_the_resolved_command_and_the_form() {
         let report = system_report(
             vec![system_job()],
@@ -14189,6 +15472,8 @@ mod tests {
                 name: "db-nightly".into(),
                 code: 2,
                 at: "2026-12-01T03:00:00Z".into(),
+                started: None,
+                duration_secs: None,
             }],
         );
 
@@ -14722,6 +16007,8 @@ mod tests {
             missing: vec!["www-2026-11-30.tgz".into()],
             uploaded: None,
             downloaded: None,
+            downloaded_encrypted: false,
+            encrypted: None,
         };
 
         let html = remote_backups(&page(), &report, true, None, Some("<i>kaputt</i>"));
@@ -14733,6 +16020,9 @@ mod tests {
         assert!(!html.contains("<script>x</script>"), "{html}");
         assert!(html.contains("&lt;script&gt;x"), "{html}");
         assert!(!html.contains("<i>kaputt</i>"), "{html}");
+        // Without a recipient the page says the copies are readable.
+        assert!(html.contains("unverschlüsselt"), "{html}");
+        assert!(html.contains("[backup] age_recipient"), "{html}");
 
         // A viewer gets no forms.
         let html = remote_backups(&page(), &report, false, None, None);
@@ -14754,6 +16044,38 @@ mod tests {
             !html.contains("action=\"/backups/remote/action\""),
             "{html}"
         );
+    }
+
+    /// With a recipient the page names it, and the hint says what a download
+    /// does and does not do.
+    #[test]
+    fn the_remote_page_names_the_encryption() {
+        let report = RemoteBackupReport {
+            configured: true,
+            available: true,
+            target: Some("s3:bucket/kodimans".into()),
+            keep: 7,
+            note: None,
+            files: vec![RemoteBackupFileReport {
+                name: "www-2026-12-05.tgz.age".into(),
+                bytes: 4096,
+                modified: None,
+            }],
+            missing: Vec::new(),
+            uploaded: None,
+            downloaded: None,
+            downloaded_encrypted: false,
+            encrypted: Some(
+                "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p".into(),
+            ),
+        };
+
+        let html = remote_backups(&page(), &report, true, None, None);
+        assert!(html.contains("age1ql3z7hjy54pw3"), "{html}");
+        assert!(html.contains("verschlüsselt"), "{html}");
+        assert!(html.contains("backup.age_identity"), "{html}");
+        assert!(html.contains("www-2026-12-05.tgz.age"), "{html}");
+        assert!(!html.contains("unverschlüsselt"), "{html}");
     }
 
     /// The SFTP page lists accounts and keys, and hides the forms from viewers.
@@ -15321,6 +16643,95 @@ mod tests {
         let missing = security_card(None);
         assert!(missing.contains("Kein Bericht"), "{missing}");
         assert!(!missing.contains("alle "), "{missing}");
+    }
+
+    fn history_report(month_bytes: u64, quota: Option<u64>) -> SiteStatsHistoryReport {
+        SiteStatsHistoryReport {
+            slug: "demo".into(),
+            path: "/var/lib/paneld/stats/demo.log".into(),
+            window_days: 30,
+            retention_days: 90,
+            interval_secs: 600,
+            days: Vec::new(),
+            stored_days: 5,
+            missing: false,
+            month_bytes,
+            month: "2026-12".into(),
+            month_days: 5,
+            quota_bytes: quota,
+        }
+    }
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn the_history_page_turns_the_month_into_a_quota_card() {
+        let mut site = site();
+        site.quota_bytes = Some(10 * GIB);
+
+        // Half of the allowance: the number stands alone, without a colour.
+        let half = history_report(5 * GIB, Some(10 * GIB));
+        let html = site_stats_history(&page(), &site, &half);
+        assert!(html.contains("Kontingent 2026-12"), "{html}");
+        assert!(html.contains(">50 %<"), "{html}");
+        assert!(html.contains("5.0 GiB von 10.0 GiB"), "{html}");
+        assert!(html.contains("5 gespeicherte Tage"), "{html}");
+        assert!(!html.contains("class=\"value warn\""), "{html}");
+        assert!(!html.contains("Im Formular steht"), "kein Drift: {html}");
+
+        // Above 80 % the value turns amber, above 100 % red — the share is
+        // never capped, so an overshoot stays visible.
+        let warn = history_report(9 * GIB, Some(10 * GIB));
+        let html = site_stats_history(&page(), &site, &warn);
+        assert!(html.contains("class=\"value warn\""), "{html}");
+        assert!(html.contains(">90 %<"), "{html}");
+
+        let over = history_report(12 * GIB, Some(10 * GIB));
+        let html = site_stats_history(&page(), &site, &over);
+        assert!(html.contains("class=\"value bad\""), "{html}");
+        assert!(html.contains(">120 %<"), "{html}");
+
+        // Without an allowance on either side there is no card at all.
+        let free = history_report(5 * GIB, None);
+        site.quota_bytes = None;
+        let html = site_stats_history(&page(), &site, &free);
+        assert!(!html.contains("Kontingent"), "{html}");
+    }
+
+    #[test]
+    fn a_drifted_allowance_is_shown_instead_of_hidden() {
+        let mut site = site();
+        site.quota_bytes = Some(10 * GIB);
+
+        // The form knows 10 GiB, the daemon still has the old 50 GiB: the page
+        // says so, and it keeps the month (which the daemon summed) visible.
+        let html = site_stats_history(&page(), &site, &history_report(5 * GIB, Some(50 * GIB)));
+        assert!(html.contains("Im Formular steht 10.0 GiB"), "{html}");
+        assert!(html.contains("der Daemon kennt 50.0 GiB"), "{html}");
+        assert!(html.contains(">10 %<"), "{html}");
+
+        // A daemon that has no file at all (a save that never applied) is the
+        // same kind of difference, not "unlimited".
+        let html = site_stats_history(&page(), &site, &history_report(0, None));
+        assert!(html.contains("der Daemon kennt unbegrenzt"), "{html}");
+
+        // The live page points at the history when an allowance is set, since
+        // only the stored days reach back to the first of the month.
+        let stats = SiteStatsReport {
+            slug: "demo".into(),
+            path: "/var/log/nginx/demo.access.log".into(),
+            ..SiteStatsReport::default()
+        };
+        let html = site_stats(&page(), &site, &stats);
+        assert!(
+            html.contains("Monatliches Traffic-Kontingent: 10.0 GiB"),
+            "{html}"
+        );
+        assert!(html.contains("/sites/demo/stats/history"), "{html}");
+
+        site.quota_bytes = None;
+        let html = site_stats(&page(), &site, &stats);
+        assert!(!html.contains("Traffic-Kontingent"), "{html}");
     }
 
     #[test]

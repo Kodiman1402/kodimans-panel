@@ -83,5 +83,11 @@ pub enum ValidationError {
     VhostOptions(String),
 
     #[error("{0}")]
+    Quota(String),
+
+    #[error("`{0}` is not a database engine; expected `mariadb` or `postgres`")]
+    EngineInvalid(String),
+
+    #[error("{0}")]
     Project(String),
 }

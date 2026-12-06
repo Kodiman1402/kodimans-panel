@@ -318,13 +318,27 @@ printf '  /healthz ok: %s\n' "$healthz_json"
   || fail "panelctl release list differs after the upgrade"
 [ "$(sha256sum "$vhost" | awk '{print $1}')" = "$vhost_before" ] \
   || fail "the vhost was rewritten by the upgrade"
-[ "$(sha256sum "$config" | awk '{print $1}')" = "$config_before" ] \
-  || fail "the upgrade rewrote $config - a conffile must stay untouched"
+# dpkg's conffile rule, not a rewrite: a *pristine* conffile is replaced by the
+# new package's file, a *customized* one is kept. 0.3.8 adds comments only (the
+# knobs for 2FA, dns-01, the CT monitor and `age` backups), so both outcomes are
+# correct - but nothing between them is. Demanding "never touched" failed on the
+# first upgrade that ships a changed conffile, on a machine whose copy was never
+# edited: exactly the case dpkg documents.
+config_after=$(sha256sum "$config" | awk '{print $1}')
+shipped_config=$(dpkg-deb --fsys-tarfile "$upgrade" \
+  | tar -xO ./etc/kodimans/panel.toml | sha256sum | awk '{print $1}')
+if [ "$config_after" = "$config_before" ]; then
+  config_note="kept (customized)"
+elif [ "$config_after" = "$shipped_config" ]; then
+  config_note="already the package's own copy (pristine, or kept across a downgrade)"
+else
+  fail "the upgrade left $config neither as it was nor as the package ships it"
+fi
 db_after=$(stat -c %s "$db")
 [ "$db_after" -ge "$db_before" ] || fail "panel.db shrank from $db_before to $db_after bytes"
 [ "$(stat -c '%U' "$db")" = panelweb ] || fail "$db is not owned by panelweb after the upgrade"
-printf '  vhost, releases, current, conffile and panel.db (%s -> %s bytes) unchanged\n' \
-  "$db_before" "$db_after"
+printf '  vhost, releases, current and panel.db (%s -> %s bytes) unchanged; conffile %s\n' \
+  "$db_before" "$db_after" "$config_note"
 expect_body zip-release-one
 nginx -t >/dev/null 2>&1 || fail "nginx -t fails after the upgrade"
 printf '  the site still serves its old release\n'

@@ -73,6 +73,18 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 # CAP_NET_ADMIN lets ufw write the packet filter (`allow`, `delete`, `enable`);
 # without it iptables answers "Permission denied (you must be root)".
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL CAP_NET_ADMIN
+# The PostgreSQL pages run every statement as `runuser -u postgres -- psql`:
+# the cluster only answers the system user `postgres` (peer auth on the socket).
+# Listing CAP_SETUID in the bounding set above is not enough — systemd withholds
+# it from the *permitted* set of a unit that combines `User=`, `NoNewPrivileges=`
+# and `PrivateDevices=` (a root service that promises no new privileges must not
+# impersonate other users). 0.3.7 shipped without this line: `systemctl show`
+# still listed cap_setuid in the bounding set, `runuser` could not setuid, and
+# every click on /databases/postgres answered 422 with "runuser: cannot set user
+# id: Operation not permitted" — found live on the test VM, never by the tests.
+# AmbientCapabilities is the only way to ask for the capability explicitly; the
+# smoke test reads the effective set back from /proc/<paneld>/status.
+AmbientCapabilities=CAP_SETUID CAP_SETGID
 # /etc/ufw is where ufw persists user.rules/user6.rules/ufw.conf, /run/ufw.lock is
 # its own lock file; both are missing on a fresh host, hence the leading `-`.
 # /etc/cron.d and /var/log/kodimans carry the per-site cron jobs and their

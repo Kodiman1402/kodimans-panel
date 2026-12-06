@@ -30,6 +30,7 @@ mod database;
 mod deploy;
 mod docker;
 mod dockerd;
+mod domain;
 mod fail2ban;
 mod files;
 mod fileupload;
@@ -317,10 +318,12 @@ fn main() -> Result<()> {
 
     runtime.block_on(async move {
         spawn_renewal(Arc::clone(&state));
+        certificates::spawn(Arc::clone(&state));
         alerts::spawn(Arc::clone(&state));
         monitor::spawn(Arc::clone(&state));
         uptime::spawn(Arc::clone(&state));
         stathistory::spawn(Arc::clone(&state));
+        backups::spawn(Arc::clone(&state));
 
         let server = Server::new(socket, token, handler).with_group(group);
         if let Err(err) = server.run().await {
@@ -395,6 +398,10 @@ fn config_to_json(config: &Config) -> serde_json::Value {
         "remote_backup_target": config.remote_backup_target,
         "remote_backup_keep": config.remote_backup_keep,
         "remote_backup_rclone_bin": config.remote_backup_rclone_bin,
+        // The recipient is a public key: it says whether uploads are encrypted
+        // without handing out anything secret. The identity path stays out.
+        "backup_age_recipient": config.backup_age_recipient,
+        "backup_age_bin": config.backup_age_bin,
         "docker_bin": config.docker_bin,
         "docker_allowed_prefixes": config.docker_allowed_prefixes,
         "monitor_cpu_percent": config.monitor_cpu_percent,
@@ -431,6 +438,8 @@ fn handle(state: &DaemonState, request: Request) -> Response {
             response
         }
         Request::DeployAbort { upload } => state.uploads.abort(&upload),
+        Request::UploadBegin => state.uploads.begin_detached(),
+        Request::UploadChunk { upload, data } => state.uploads.chunk(&upload, &data),
         Request::GitPull {
             slug,
             url,
@@ -481,7 +490,11 @@ fn handle(state: &DaemonState, request: Request) -> Response {
         Request::CertificateStatus { slug } => {
             certificates::status(&state.layout, acme_now(state).as_deref(), &slug)
         }
-        Request::CertificateList => certificates::list(&state.layout, acme_now(state).as_deref()),
+        Request::CertificateList => certificates::list(
+            &state.layout,
+            acme_now(state).as_deref(),
+            state.config.ct_monitor,
+        ),
         Request::CertificateImport {
             slug,
             fullchain,
@@ -500,6 +513,8 @@ fn handle(state: &DaemonState, request: Request) -> Response {
         Request::BackupList => backups::list(),
         Request::BackupRun => backups::run(),
         Request::BackupRemove { file } => backups::remove(&file),
+        Request::BackupProbe => backups::probe(&state.layout),
+        Request::BackupProbeRun => backups::probe_start(&state.layout),
         Request::SiteRestore { slug, file } => {
             let response = match Slug::parse(&slug) {
                 Ok(slug) => backups::restore_site(
@@ -630,6 +645,11 @@ fn handle(state: &DaemonState, request: Request) -> Response {
         Request::JailStatus => fail2ban::status(state.jails.as_ref(), &state.config.fail2ban_etc),
         Request::PostgresStatus => postgres::status(state.postgres.as_ref()),
         Request::PostgresCreate { name } => postgres::create(state.postgres.as_ref(), &name),
+        Request::PostgresCreateForSite { site } => postgres::create_for_site(
+            state.postgres.as_ref(),
+            &|slug| site_exists(state, slug),
+            &site,
+        ),
         Request::PostgresRotate { database, role } => {
             postgres::rotate(state.postgres.as_ref(), &database, &role)
         }
@@ -641,6 +661,12 @@ fn handle(state: &DaemonState, request: Request) -> Response {
         }
         Request::PostgresActivity => postgres::activity(state.postgres.as_ref()),
         Request::PostgresDump { database } => postgres::dump(state.postgres.as_ref(), &database),
+        Request::PostgresRestore { database, upload } => postgres::restore(
+            state.postgres.as_ref(),
+            &state.layout.dumps,
+            &database,
+            state.uploads.take(&upload),
+        ),
         Request::JailBan { jail, ip } => {
             fail2ban::ban(state.jails.as_ref(), &state.config.fail2ban_etc, &jail, &ip)
         }
@@ -800,6 +826,7 @@ fn handle(state: &DaemonState, request: Request) -> Response {
         Request::NetDiagnose { kind, target } => {
             net::probe(&panel_system::netdiag::CommandHost::new(), &kind, &target)
         }
+        Request::DomainCheck { domains } => domain::check_system(&domains),
         // A fresh `Protector` per request: it borrows nothing but the config,
         // and the two files it owns are the shared state.
         Request::ProtectStatus { slug } => protect::status(&protector(state), &slug),
@@ -1012,6 +1039,25 @@ fn acme_now(state: &DaemonState) -> Option<Arc<AcmeIssuer>> {
         .clone()
 }
 
+/// The DNS provider from `panel.toml`, `None` when `[dns]` is absent.
+///
+/// Built on demand: it is one value from the configuration plus an HTTP
+/// client, and it is used at most once per order. A broken section is a
+/// warning, not a failed daemon start — without it the panel falls back to
+/// the manual two-step order, which still works.
+fn dns_now(state: &DaemonState) -> Option<Box<dyn panel_system::dns::DnsProvider>> {
+    match panel_system::dns::from_config(state.config.dns.as_ref()) {
+        Ok(provider) => provider,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "der DNS-Anbieter aus panel.toml lässt sich nicht aufbauen"
+            );
+            None
+        }
+    }
+}
+
 /// Answer for [`Request::AcmeAccountUpdate`]: one `POST` to the CA.
 ///
 /// Deliberately not part of `config_write`: a save has to work while the CA is
@@ -1080,6 +1126,24 @@ fn acme_dns_start(state: &DaemonState, raw_slug: &str, raw_domains: &[String]) -
         .acme_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    // Mit einem Anbieter setzt das Panel die Records selbst und schließt die
+    // Order im selben Lauf ab; der zweite Schritt mit einem Menschen entfällt.
+    if let Some(provider) = dns_now(state) {
+        let cert_dir = state.layout.cert_dir(&slug);
+        return match acme.issue_dns(&domains, &cert_dir, provider.as_ref()) {
+            Ok(paths) => {
+                tracing::info!(
+                    slug = %slug,
+                    provider = provider.kind(),
+                    fullchain = %paths.fullchain.display(),
+                    "dns-01 order finished over the provider API"
+                );
+                certificates::status(&state.layout, Some(&acme), slug.as_str())
+            }
+            Err(err) => Response::Error(RpcError::new("acme", err.to_string())),
+        };
+    }
 
     match acme.start_dns_order(&domains, &state.layout.cert_dir(&slug)) {
         Ok(records) => {
@@ -1427,6 +1491,16 @@ fn apply_site(state: &DaemonState, spec: SiteSpec) -> Response {
                     ));
                 }
 
+                // Before the vhost is touched and the CA is asked: does the name
+                // resolve, and does a CAA record allow this CA? A blocked answer
+                // would otherwise cost a failed validation and a rate-limit hit.
+                if let Some(reason) = domain::preflight_system(&domains) {
+                    return Response::Error(RpcError::new(
+                        "dns",
+                        format!("Die DNS-Prüfung verhindert die Bestellung: {reason}"),
+                    ));
+                }
+
                 let previous = std::fs::read_to_string(state.layout.site_config(&spec.slug)).ok();
 
                 // The CA validates over plain HTTP. Expose nothing but the
@@ -1457,13 +1531,32 @@ fn apply_site(state: &DaemonState, spec: SiteSpec) -> Response {
     }
 
     match state.installer.apply(&spec) {
-        Ok(report) => Response::SiteApplied(SiteAppliedReport {
-            slug: spec.slug.to_string(),
-            config_path: report.config_path.display().to_string(),
-            docroot: report.docroot.display().to_string(),
-            reloaded: report.reloaded,
-            nginx_output: report.nginx_output,
-        }),
+        Ok(report) => {
+            // The allowance is not part of the vhost, so it is stored here and
+            // not in the renderer: the daemon's copy (`<stats>/<slug>.quota`)
+            // is what the alert scan reads, and it has to follow a save that
+            // nginx never noticed. A failure is a warning, not a rejection —
+            // the site itself is applied and the page shows the drift.
+            if let Err(err) = panel_system::stathistory::write_quota(
+                &state.layout.quota_file(&spec.slug),
+                spec.quota_bytes,
+            ) {
+                tracing::warn!(
+                    slug = %spec.slug,
+                    path = %state.layout.quota_file(&spec.slug).display(),
+                    error = %err,
+                    "cannot store the traffic allowance"
+                );
+            }
+
+            Response::SiteApplied(SiteAppliedReport {
+                slug: spec.slug.to_string(),
+                config_path: report.config_path.display().to_string(),
+                docroot: report.docroot.display().to_string(),
+                reloaded: report.reloaded,
+                nginx_output: report.nginx_output,
+            })
+        }
         Err(err) => Response::Error(RpcError::new(error_code(&err), err.to_string())),
     }
 }
@@ -1528,11 +1621,13 @@ fn renew_expiring(state: &DaemonState) -> usize {
 
     let mut renewed = 0;
     let now = std::time::Instant::now();
+    let provider = dns_now(state);
+    let provider_name = provider.as_ref().map(|provider| provider.kind());
     for Renewal {
         slug,
         domains,
         needs_human,
-    } in acme.pending_renewals(&state.layout.ssl)
+    } in acme.pending_renewals(&state.layout.ssl, provider_name)
     {
         if needs_human {
             alerts::record_event(
@@ -1570,9 +1665,37 @@ fn renew_expiring(state: &DaemonState) -> usize {
         let cert_dir = state.layout.cert_dir(&slug);
         let webroot = state.layout.site_root(&slug);
 
-        // The running vhost already answers `/.well-known/acme-challenge/`,
-        // so renewal does not interrupt the site.
-        match acme.issue(&domains, &cert_dir, &webroot) {
+        // The same question the form path asks, but without a browser: a CAA
+        // record that forbids the CA fails the order on every tick and counts
+        // against the rate limit. Skipping leaves the certificate expired — and
+        // visible on `/certificates` — instead of burning attempts.
+        if let Some(reason) = domain::preflight_system(&domains) {
+            alerts::record_event(
+                state,
+                Notice::new(
+                    NotifyLevel::Warning,
+                    format!("acme:{slug}"),
+                    format!(
+                        "Die Erneuerung für `{slug}` ist durch die DNS-Prüfung blockiert: \
+                         {reason}"
+                    ),
+                ),
+            );
+            tracing::warn!(slug = %slug, reason = %reason, "ACME renewal blocked by DNS");
+            continue;
+        }
+
+        // http-01: the running vhost already answers
+        // `/.well-known/acme-challenge/`, so renewal does not interrupt the
+        // site. dns-01: only when a provider is configured — the record is
+        // then set and removed by the panel.
+        let outcome = match (acme.challenge_of(&cert_dir), provider.as_deref()) {
+            (Some(acme::ChallengeKind::Dns01), Some(provider)) => {
+                acme.issue_dns(&domains, &cert_dir, provider)
+            }
+            _ => acme.issue(&domains, &cert_dir, &webroot),
+        };
+        match outcome {
             Ok(_) => {
                 state
                     .renewal
@@ -1666,6 +1789,14 @@ fn remove_site(state: &DaemonState, raw_slug: &str) -> Response {
         Ok(true) => tracing::info!(slug = %slug, "project unit removed with the site"),
         Ok(false) => {}
         Err(err) => tracing::warn!(slug = %slug, error = %err, "cannot remove the project unit"),
+    }
+
+    // The allowance goes with the site. The stored history stays where it is:
+    // it is a record of traffic that happened, and a slug that comes back
+    // later should not start with a made-up zero.
+    if let Err(err) = panel_system::stathistory::write_quota(&state.layout.quota_file(&slug), None)
+    {
+        tracing::warn!(slug = %slug, error = %err, "cannot clear the traffic allowance");
     }
 
     match state.installer.remove(&slug) {

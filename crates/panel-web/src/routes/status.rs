@@ -10,7 +10,7 @@ use panel_ipc::{Request, Response as IpcResponse};
 use serde::Deserialize;
 
 use crate::db::unix_now;
-use crate::http::{html, internal_error, redirect};
+use crate::http::{api_error, html, internal_error, json, redirect};
 use crate::routes::sites::FlashQuery;
 use crate::routes::{audit, guard_admin, security_admins};
 use crate::state::{self, DaemonError, SharedState};
@@ -231,20 +231,14 @@ pub async fn healthz(State(state): State<SharedState>) -> Response {
 }
 
 pub async fn api_diagnose(State(state): State<SharedState>, headers: HeaderMap) -> Response {
-    if state::session(&state, &headers).await.is_none() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "nicht angemeldet" })),
-        )
-            .into_response();
+    // One credential rule for every machine endpoint: a session or a bearer
+    // token with `read`. `401` without a credential, `403` with the wrong one.
+    if let Err(refusal) = super::api::allow_read(&state, &headers).await {
+        return refusal.response();
     }
 
     match state::diagnose(&state).await {
-        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
-        Err(err) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "error": err.message() })),
-        )
-            .into_response(),
+        Ok(report) => json(StatusCode::OK, &report),
+        Err(err) => api_error(StatusCode::SERVICE_UNAVAILABLE, &err.message()),
     }
 }

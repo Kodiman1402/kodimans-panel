@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::backup;
+use crate::backupage::{self, AgeConfig, CommandTool, Tool};
 use crate::config::Config;
 use crate::error::{Result, SystemError};
 
@@ -29,6 +30,13 @@ pub const DEFAULT_KEEP: u32 = 7;
 pub const MAX_TARGET_LEN: usize = 512;
 /// Longest file name the panel accepts.
 pub const MAX_NAME_LEN: usize = 128;
+
+/// Subdirectory of the backup directory where a ciphertext waits for `rclone`.
+///
+/// A subdirectory and not `/tmp`: `www-*.tgz` can be gigabytes and `/tmp` is a
+/// tmpfs on most hosts, while `backup::list` only lists regular files — so the
+/// staging area never appears on `/backups`.
+const STAGING_DIR: &str = ".upload";
 
 /// Where the copies go and how many stay.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +119,12 @@ pub struct RemoteReport {
     pub uploaded: Option<String>,
     /// The file the last call downloaded into the local directory.
     pub downloaded: Option<String>,
+    /// `true` when that download is still encrypted: the local directory then
+    /// holds `<name>.age`, which no restore path reads.
+    pub downloaded_encrypted: bool,
+    /// The `age` recipient every upload is encrypted for; `None` uploads
+    /// plaintext. Public by nature — the private key is not here.
+    pub encrypted: Option<String>,
 }
 
 impl RemoteReport {
@@ -120,6 +134,19 @@ impl RemoteReport {
             note: Some(note.into()),
             ..Self::default()
         }
+    }
+
+    /// Add `note` to what the page shows, without dropping an existing one:
+    /// `rclone` and `age` can both be broken, and "one of them" would send the
+    /// operator to the wrong binary.
+    fn add_note(&mut self, note: Option<String>) {
+        let Some(note) = note else {
+            return;
+        };
+        self.note = Some(match self.note.take() {
+            Some(existing) => format!("{existing} {note}"),
+            None => note,
+        });
     }
 }
 
@@ -248,7 +275,11 @@ pub fn valid_name(name: &str) -> bool {
 /// Looks like a copy the panel produced (`panel-…`, `www-…`, …).
 fn is_backup_name(name: &str) -> bool {
     const PREFIXES: [&str; 4] = ["panel-", "paneld-etc-", "nginx-sites-", "www-"];
-    valid_name(name) && PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+    // An encrypted copy keeps the name it had and gains `.age`; the retention
+    // has to recognise both, or a second upload would leave the first one on
+    // the target forever.
+    let plain = backupage::plain_name(name).unwrap_or(name);
+    valid_name(name) && PREFIXES.iter().any(|prefix| plain.starts_with(prefix))
 }
 
 /// Remote copies of one host's backup directory.
@@ -257,6 +288,9 @@ pub struct Remote {
     config: Option<RemoteConfig>,
     local: PathBuf,
     runner: Box<dyn Runner>,
+    /// `None` when no `age` recipient is configured: uploads stay plaintext.
+    age: Option<AgeConfig>,
+    age_tool: Box<dyn Tool>,
 }
 
 impl Remote {
@@ -269,16 +303,36 @@ impl Remote {
                 .map(|remote| remote.bin.clone())
                 .unwrap_or_else(|| PathBuf::from("rclone")),
         ));
+        let age = AgeConfig::from_config(config);
+        let age_tool: Box<dyn Tool> = Box::new(CommandTool::new(
+            age.as_ref()
+                .map(|age| age.bin.clone())
+                .unwrap_or_else(|| PathBuf::from("age")),
+        ));
         Self {
             config: remote,
             local: backup::dir(),
             runner,
+            age,
+            age_tool,
         }
     }
 
     /// Replace the runner (tests).
     pub fn with_runner(mut self, runner: Box<dyn Runner>) -> Self {
         self.runner = runner;
+        self
+    }
+
+    /// Replace the `age` settings (tests, and `None` for plaintext).
+    pub fn with_age(mut self, age: Option<AgeConfig>) -> Self {
+        self.age = age;
+        self
+    }
+
+    /// Replace the `age` binary wrapper (tests).
+    pub fn with_age_tool(mut self, tool: Box<dyn Tool>) -> Self {
+        self.age_tool = tool;
         self
     }
 
@@ -311,11 +365,26 @@ impl Remote {
             configured: true,
             keep: config.keep,
             target: Some(config.target.clone()),
+            encrypted: self.age.as_ref().map(|age| age.recipient.clone()),
             ..RemoteReport::default()
+        };
+
+        // A configured `age` that cannot run is the one state where an upload
+        // must not fall back to plaintext; it belongs next to the rclone state
+        // so the page shows both.
+        let age_note = match &self.age {
+            Some(_) => self.age_tool.version().err().map(|err| {
+                format!(
+                    "`age` ist nicht nutzbar: {err} — solange das so bleibt, wird nichts \
+                     hochgeladen."
+                )
+            }),
+            None => None,
         };
 
         if let Err(err) = self.runner.version() {
             report.note = Some(format!("`rclone` ist nicht nutzbar: {err}"));
+            report.add_note(age_note);
             return report;
         }
         report.available = true;
@@ -334,13 +403,19 @@ impl Remote {
                 ));
             }
         }
+        report.add_note(age_note);
 
         // What exists locally but not remotely is what an upload would copy.
+        // An encrypted copy carries the `.age` suffix of the same name.
         let remote_names: Vec<&str> = report.files.iter().map(|f| f.name.as_str()).collect();
         report.missing = backup::list(&self.local)
             .unwrap_or_default()
             .into_iter()
-            .filter(|file| !remote_names.contains(&file.name.as_str()))
+            .filter(|file| {
+                let encrypted = format!("{}{}", file.name, backupage::SUFFIX);
+                !remote_names.contains(&file.name.as_str())
+                    && !remote_names.contains(&encrypted.as_str())
+            })
             .map(|file| file.name)
             .collect();
 
@@ -362,16 +437,52 @@ impl Remote {
                 )
             })?;
 
-        self.runner.copy_to(
-            &self.local.join(&newest.name),
-            &config.remote_path(&newest.name),
-        )?;
+        let uploaded = match &self.age {
+            Some(age) => {
+                let staged = self.encrypt_for_upload(age, &newest.name)?;
+                let name = format!("{}{}", newest.name, backupage::SUFFIX);
+                let copied = self.runner.copy_to(&staged, &config.remote_path(&name));
+                // The ciphertext is a second copy of the same secrets: it goes
+                // whether the upload worked or not.
+                let _ = std::fs::remove_file(&staged);
+                copied?;
+                name
+            }
+            None => {
+                self.runner.copy_to(
+                    &self.local.join(&newest.name),
+                    &config.remote_path(&newest.name),
+                )?;
+                newest.name.clone()
+            }
+        };
 
         // Prune after the upload: had the copy failed, nothing would have been
         // deleted.
         let mut report = self.prune_inner(config)?;
-        report.uploaded = Some(newest.name);
+        report.uploaded = Some(uploaded);
         Ok(report)
+    }
+
+    /// Encrypt `name` into the staging directory and return the ciphertext path.
+    fn encrypt_for_upload(&self, age: &AgeConfig, name: &str) -> Result<PathBuf> {
+        backupage::valid_recipient(&age.recipient).map_err(SystemError::Invalid)?;
+
+        let staging = self.local.join(STAGING_DIR);
+        std::fs::create_dir_all(&staging).map_err(|err| SystemError::io(&staging, err))?;
+        let staged = staging.join(format!("{name}{}", backupage::SUFFIX));
+        // `age` refuses to overwrite; a leftover from an interrupted run must
+        // not look like a finished ciphertext either way.
+        let _ = std::fs::remove_file(&staged);
+
+        if let Err(err) = self
+            .age_tool
+            .encrypt(&age.recipient, &self.local.join(name), &staged)
+        {
+            let _ = std::fs::remove_file(&staged);
+            return Err(err);
+        }
+        Ok(staged)
     }
 
     /// Keep the newest `keep` copies on the remote side.
@@ -402,6 +513,10 @@ impl Remote {
     ///
     /// From there the regular `SiteRestore` path applies — the panel does not
     /// grow a second restore implementation for this.
+    ///
+    /// An encrypted copy (`….age`) is decrypted on the way in when
+    /// `backup.age_identity` names a key; without one it stays encrypted and
+    /// the report says so, instead of pretending the restore path could use it.
     pub fn download(&self, name: &str) -> Result<RemoteReport> {
         let config = self.required()?;
         check_name(name)?;
@@ -412,6 +527,26 @@ impl Remote {
 
         let mut report = self.report();
         report.downloaded = Some(name.to_string());
+
+        let identity = self.age.as_ref().and_then(|age| age.identity.as_ref());
+        match (backupage::plain_name(name), identity) {
+            (Some(plain), Some(identity)) => {
+                let decrypted = self.local.join(plain);
+                let _ = std::fs::remove_file(&decrypted);
+                self.age_tool.decrypt(identity, &target, &decrypted)?;
+                let _ = std::fs::remove_file(&target);
+                report.downloaded = Some(plain.to_string());
+            }
+            (Some(_), None) => {
+                report.downloaded_encrypted = true;
+                report.add_note(Some(format!(
+                    "`{name}` bleibt verschlüsselt: ohne `backup.age_identity` kann das Panel \
+                     sie nicht öffnen. Entschlüsseln mit `age -d -i <schlüssel> {name}`."
+                )));
+            }
+            _ => {}
+        }
+
         Ok(report)
     }
 
@@ -506,6 +641,72 @@ mod tests {
         }
     }
 
+    /// A stand-in for `age`: records the call and writes a marker file, so the
+    /// upload path can be checked without the binary installed.
+    struct StubAge {
+        calls: std::sync::Arc<Mutex<Vec<String>>>,
+        /// `version` and every call fail — the "age is missing" case.
+        broken: bool,
+        /// Only `version` succeeds, `encrypt` fails.
+        encrypt_fails: bool,
+    }
+
+    impl StubAge {
+        fn working() -> Self {
+            Self {
+                calls: std::sync::Arc::default(),
+                broken: false,
+                encrypt_fails: false,
+            }
+        }
+
+        fn handle(&self) -> std::sync::Arc<Mutex<Vec<String>>> {
+            std::sync::Arc::clone(&self.calls)
+        }
+    }
+
+    impl Tool for StubAge {
+        fn version(&self) -> Result<String> {
+            if self.broken {
+                return Err(SystemError::Other("age fehlt".into()));
+            }
+            Ok("1.1.1".into())
+        }
+
+        fn encrypt(&self, recipient: &str, source: &Path, target: &Path) -> Result<()> {
+            self.calls.lock().unwrap().push(format!(
+                "encrypt {recipient} {} {}",
+                source.display(),
+                target.display()
+            ));
+            if self.broken || self.encrypt_fails {
+                return Err(SystemError::Other("age: kein Schlüssel".into()));
+            }
+            std::fs::write(target, b"ciphertext").unwrap();
+            Ok(())
+        }
+
+        fn decrypt(&self, identity: &Path, source: &Path, target: &Path) -> Result<()> {
+            self.calls.lock().unwrap().push(format!(
+                "decrypt {} {} {}",
+                identity.display(),
+                source.display(),
+                target.display()
+            ));
+            std::fs::write(target, b"plaintext").unwrap();
+            Ok(())
+        }
+    }
+
+    /// The shape `panel.toml` produces when `[backup] age_recipient` is set.
+    fn age_config(identity: Option<&str>) -> AgeConfig {
+        AgeConfig {
+            bin: PathBuf::from("age"),
+            recipient: "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p".into(),
+            identity: identity.map(PathBuf::from),
+        }
+    }
+
     fn config(target: Option<&str>, keep: u32) -> Config {
         let mut config = Config::for_profile(crate::config::ProfileKind::LocalNginx).unwrap();
         config.remote_backup_target = target.map(str::to_string);
@@ -570,6 +771,11 @@ mod tests {
         }
         assert!(is_backup_name("panel-2026-12-01.db"));
         assert!(!is_backup_name("urlaub.jpg"));
+        // An encrypted copy carries the same name plus the suffix.
+        assert!(is_backup_name("panel-2026-12-01.db.age"));
+        assert!(is_backup_name("www-2026-12-01.tgz.age"));
+        assert!(!is_backup_name("urlaub.jpg.age"));
+        assert!(!is_backup_name(".age"));
 
         let config = RemoteConfig {
             bin: PathBuf::from("rclone"),
@@ -713,6 +919,211 @@ mod tests {
 
         let report = remote.download("panel-2026-12-01.db").unwrap();
         assert_eq!(report.downloaded.as_deref(), Some("panel-2026-12-01.db"));
+    }
+
+    #[test]
+    fn an_encrypted_upload_lands_with_the_age_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_with(dir.path(), &["www-2026-12-05.tgz"]);
+        let stub = Box::new(Stub::new(&[]));
+        let runner_calls = stub.handle();
+        let age = Box::new(StubAge::working());
+        let age_calls = age.handle();
+        let remote = Remote::new(&config(Some("s3:bucket/kopien"), 7))
+            .with_runner(stub)
+            .with_local(local.clone())
+            .with_age(Some(age_config(None)))
+            .with_age_tool(age);
+
+        let report = remote.upload_newest().unwrap();
+
+        // The ciphertext travelled, not the plaintext.
+        let calls = calls_of(&runner_calls);
+        assert!(
+            calls.contains(&format!(
+                "copyto {} s3:bucket/kopien/www-2026-12-05.tgz.age",
+                local.join(".upload/www-2026-12-05.tgz.age").display()
+            )),
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.ends_with("s3:bucket/kopien/www-2026-12-05.tgz")),
+            "the plaintext must not be uploaded: {calls:?}"
+        );
+        assert_eq!(report.uploaded.as_deref(), Some("www-2026-12-05.tgz.age"));
+        assert_eq!(
+            report.encrypted.as_deref(),
+            Some(age_config(None).recipient.as_str())
+        );
+
+        let age_calls = calls_of(&age_calls);
+        assert_eq!(age_calls.len(), 1, "{age_calls:?}");
+        assert!(age_calls[0].contains("www-2026-12-05.tgz"), "{age_calls:?}");
+        // The staging copy is a second copy of the secrets: it must not stay.
+        assert!(!local.join(".upload/www-2026-12-05.tgz.age").exists());
+        assert!(local.join("www-2026-12-05.tgz").is_file());
+    }
+
+    #[test]
+    fn without_a_recipient_nothing_is_encrypted() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_with(dir.path(), &["panel-2026-12-05.db"]);
+        let stub = Box::new(Stub::new(&[]));
+        let runner_calls = stub.handle();
+        let remote = Remote::new(&config(Some("s3:bucket/kopien"), 7))
+            .with_runner(stub)
+            .with_local(local);
+
+        let report = remote.upload_newest().unwrap();
+        assert_eq!(report.uploaded.as_deref(), Some("panel-2026-12-05.db"));
+        assert!(report.encrypted.is_none());
+        let calls = calls_of(&runner_calls);
+        assert!(!calls.iter().any(|call| call.contains(".age")), "{calls:?}");
+    }
+
+    /// If `age` fails, nothing leaves the host — a plaintext fallback would be
+    /// the one mistake nobody notices.
+    #[test]
+    fn a_failing_age_uploads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_with(dir.path(), &["www-2026-12-05.tgz"]);
+        let stub = Box::new(Stub::new(&[]));
+        let runner_calls = stub.handle();
+        let remote = Remote::new(&config(Some("s3:bucket/kopien"), 7))
+            .with_runner(stub)
+            .with_local(local.clone())
+            .with_age(Some(age_config(None)))
+            .with_age_tool(Box::new(StubAge {
+                encrypt_fails: true,
+                ..StubAge::working()
+            }));
+
+        let err = remote.upload_newest().unwrap_err();
+        assert!(err.to_string().contains("kein Schlüssel"), "got: {err}");
+        let calls = calls_of(&runner_calls);
+        assert!(calls.is_empty(), "no upload, not even a listing: {calls:?}");
+        // A half-written ciphertext must not stay behind either.
+        assert!(!local.join(".upload/www-2026-12-05.tgz.age").exists());
+    }
+
+    #[test]
+    fn pruning_counts_encrypted_copies_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = Box::new(Stub::new(&[
+            "www-2026-11-01.tgz.age;10;2026-11-01T03:00:00Z",
+            "www-2026-11-02.tgz.age;10;2026-11-02T03:00:00Z",
+            "www-2026-11-03.tgz.age;10;2026-11-03T03:00:00Z",
+            "urlaub.jpg;10;2026-11-03T03:00:00Z",
+        ]));
+        let calls = stub.handle();
+        let remote = Remote::new(&config(Some("s3:bucket/kopien"), 1))
+            .with_runner(stub)
+            .with_local(local_with(dir.path(), &[]));
+
+        remote.prune().unwrap();
+        let calls = calls_of(&calls);
+        assert!(
+            calls.contains(&"delete s3:bucket/kopien/www-2026-11-01.tgz.age".to_string()),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&"delete s3:bucket/kopien/www-2026-11-02.tgz.age".to_string()),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|call| call.contains("2026-11-03")),
+            "the newest copy stays: {calls:?}"
+        );
+        assert!(!calls.iter().any(|call| call.contains("urlaub.jpg")));
+    }
+
+    #[test]
+    fn an_encrypted_copy_is_not_reported_as_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_with(dir.path(), &["www-2026-12-05.tgz"]);
+        let remote = Remote::new(&config(Some("s3:bucket/kopien"), 7))
+            .with_runner(Box::new(Stub::new(&[
+                "www-2026-12-05.tgz.age;10;2026-12-05T03:00:00Z",
+            ])))
+            .with_local(local);
+
+        let report = remote.report();
+        assert!(report.missing.is_empty(), "{:?}", report.missing);
+        assert_eq!(report.files.len(), 1);
+    }
+
+    #[test]
+    fn downloading_an_encrypted_copy_decrypts_it_with_the_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_with(dir.path(), &[]);
+        let age = Box::new(StubAge::working());
+        let age_calls = age.handle();
+        let remote = Remote::new(&config(Some("s3:bucket/kopien"), 7))
+            .with_runner(Box::new(Stub::new(&[])))
+            .with_local(local.clone())
+            .with_age(Some(age_config(Some("/root/identity.txt"))))
+            .with_age_tool(age);
+
+        let report = remote.download("panel-2026-12-05.db.age").unwrap();
+
+        // What the restore path uses is the plain name.
+        assert_eq!(report.downloaded.as_deref(), Some("panel-2026-12-05.db"));
+        assert!(!report.downloaded_encrypted);
+        assert_eq!(
+            std::fs::read(local.join("panel-2026-12-05.db")).unwrap(),
+            b"plaintext"
+        );
+        // The ciphertext is gone once it has been opened.
+        assert!(!local.join("panel-2026-12-05.db.age").exists());
+        let age_calls = calls_of(&age_calls);
+        assert!(
+            age_calls[0].starts_with("decrypt /root/identity.txt"),
+            "{age_calls:?}"
+        );
+    }
+
+    #[test]
+    fn downloading_without_an_identity_keeps_the_ciphertext_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_with(dir.path(), &[]);
+        let remote = Remote::new(&config(Some("s3:bucket/kopien"), 7))
+            .with_runner(Box::new(Stub::new(&[])))
+            .with_local(local.clone())
+            .with_age(Some(age_config(None)))
+            .with_age_tool(Box::new(StubAge::working()));
+
+        let report = remote.download("panel-2026-12-05.db.age").unwrap();
+
+        assert_eq!(
+            report.downloaded.as_deref(),
+            Some("panel-2026-12-05.db.age")
+        );
+        assert!(report.downloaded_encrypted);
+        let note = report.note.expect("a note");
+        assert!(note.contains("age_identity"), "got: {note}");
+        assert!(!local.join("panel-2026-12-05.db").exists());
+    }
+
+    #[test]
+    fn a_missing_age_is_reported_next_to_rclone() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Remote::new(&config(Some("s3:bucket/kopien"), 7))
+            .with_runner(Box::new(Stub::new(&[])))
+            .with_local(local_with(dir.path(), &[]))
+            .with_age(Some(age_config(None)))
+            .with_age_tool(Box::new(StubAge {
+                broken: true,
+                ..StubAge::working()
+            }));
+
+        let report = remote.report();
+        let note = report.note.expect("a note");
+        assert!(note.contains("age"), "got: {note}");
+        assert!(report.encrypted.is_some());
+        // `rclone` itself is fine, so the page still shows the target.
+        assert!(report.available);
     }
 
     /// Read the calls of a stub that was moved into the installer.

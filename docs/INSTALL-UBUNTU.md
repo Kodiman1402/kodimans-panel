@@ -407,6 +407,22 @@ Wichtig:
   genau einmal. Abschalten verlangt Passwort **und** Code. Bei Aktivierung,
   Deaktivierung und Passwortwechsel werden alle anderen Sitzungen des Kontos
   beendet.
+  Mit `require_2fa_for_admins = true` in `/etc/kodimans/panel.toml` ist der
+  zweite Faktor für `admin`-Konten **Pflicht**: Bis zur Bestätigung führt jede
+  andere Seite zurück auf `/account` (API-Tokens antworten `403`), und
+  Deaktivieren ist gesperrt (`422`). Die Änderung greift nach
+  `systemctl restart panel-web`; derselbe Weg — Zeile entfernen, neu starten —
+  ist die Rückkehr, wenn das Gerät verloren geht. Vorher `timedatectl` prüfen:
+  eine falsch gehende Uhr erzeugt Codes, die das Panel nicht annimmt.
+* **Certificate Transparency** ist **eingeschaltet**: `paneld` fragt
+  einmal am Tag `crt.sh` für jede Domain der eigenen Zertifikate (höchstens 20
+  je Lauf) und legt den Bericht als `/var/lib/paneld/ct.json` (`0600`) ab; die
+  Karte „Certificate Transparency“ auf `/certificates` zeigt Datum, Treffer,
+  Aussteller und fremde Namen. Der Ausgang ist HTTPS auf 443 zu `crt.sh` — auf
+  einem Host ohne Internet bleibt der letzte Bericht mit Datum stehen (kein
+  Fehler, keine rote Karte). Mit `ct_monitor = false` in
+  `/etc/kodimans/panel.toml` plus `systemctl restart paneld` schaltet man die
+  Abfrage vollständig ab; es gibt dann weder Loop noch Karte.
 * `release_keep` bestimmt, wie viele Releases pro Site nach einem Deploy
   bleiben (Standard 5, inklusive des aktiven). `0` wird abgelehnt; ein höherer
   Wert kostet Speicher, ein niedrigerer weniger Rollback-Ziele.
@@ -1487,7 +1503,10 @@ Bewusst offen:
   aktiv (§6), und ein Upload auf ein Remote-Ziel ist eine Aktion auf
   `/backups/remote` (`rclone`, Zugangsdaten in `rclone.conf`, nicht in
   `panel.toml`) — der Timer lädt nicht von selbst hoch. Störungen melden
-  `notify_mail`, `notify_webhook` und Telegram (§4), standardmäßig aus.
+  `notify_mail`, `notify_webhook` und Telegram (§4), standardmäßig aus. Sollen
+  die Kopien auf dem Ziel nicht lesbar sein, verschlüsselt `[backup]
+  age_recipient` (Paket `age`) jede Datei **vor** dem Upload; ohne `age` wird
+  dann nichts hochgeladen statt im Klartext.
 * Private Git-Repositories laufen über ein Zugangstoken mit `https://` (Feld auf
   der Deploy-Seite, write-only) oder über `ssh://` mit einem Deploy-Key je Site
   (§6). Grenzen des SSH-Wegs: nur das URL-Schema `ssh://` (kein

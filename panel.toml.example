@@ -64,6 +64,15 @@ listen = "127.0.0.1:8444"
 # Use the staging endpoint while testing: its certificates are not trusted.
 # acme_directory = "https://acme-staging-v02.api.letsencrypt.org/directory"
 
+# DNS provider for dns-01 (wildcards). With this section the panel publishes the
+# `_acme-challenge` TXT records itself, finishes the order in one run and renews
+# in the background — no human, no second click. Needs a token with `Zone:Read`
+# and `DNS:Edit`, limited to the zones.
+# [dns]
+# provider = "cloudflare"
+# token = "…"
+# zone = "example.com"   # only when the zone cannot be derived from the name
+
 # --- Monitoring / Alarme ----------------------------------------------------
 # `paneld` misst jede Minute Last, CPU, Arbeitsspeicher und Speicherplatz und
 # hält die Messreihe 30 Tage in <root>/metrics.log (eine Textzeile pro Minute,
