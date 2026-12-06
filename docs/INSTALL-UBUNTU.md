@@ -41,8 +41,8 @@ curl -fsSL https://raw.githubusercontent.com/Kodiman1402/kodimans-panel/main/pac
   | sudo bash
 ```
 
-Dieselbe Datei liegt im Quellbaum — zum Lesen und für den Fall, dass etwas
-angepasst werden soll:
+Dieselbe Datei liegt im geklonten Quellbaum — zum Lesen, und für den Fall, dass
+etwas angepasst werden soll:
 
 ```bash
 sudo ./packaging/install.sh                 # fragt jeden Punkt ab
