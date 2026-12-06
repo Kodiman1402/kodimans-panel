@@ -44,6 +44,26 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
+  # The version bump is the one edit that can turn every building job red in the
+  # tag run while the lints stay green: `build-deb.sh` builds with
+  # `cargo build --release --locked`, and a Cargo.toml at the new version with a
+  # Cargo.lock still at the old one makes cargo refuse ("cannot update the lock
+  # file ... because `--locked` was passed"). Nothing else notices: fmt and the
+  # installer never build, and clippy, test and msrv build without --locked, so
+  # cargo silently rewrites the lock in the throw-away checkout. `cargo metadata
+  # --locked` resolves the whole graph and therefore fails with exactly that
+  # message — on the push that carries the bump, not on the tag.
+  lockfile:
+    name: lockfile matches Cargo.toml
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # `--no-deps` would skip the resolution and pass: it is the dependency
+      # graph that carries the six workspace versions.
+      - run: cargo metadata --locked --format-version 1 > /dev/null
+
   # A secret that reached a commit stays in every clone, so the history scan is
   # the one that counts. The tree scan covers what a checkout contains right
   # now. gitleaks is fetched by the script itself and verified against the
