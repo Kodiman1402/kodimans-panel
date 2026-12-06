@@ -810,9 +810,18 @@ eigene als Draft ohne Assets zurückblieb, und veröffentlicht war der mit
 ```bash
 gh api repos/<owner>/<repo>/releases --jq '.[] | select(.tag_name=="v0.1.14") | .id'
 gh api -X PATCH repos/<owner>/<repo>/releases/<id> --input release.json   # name, body, tag_name, make_latest
-gh release upload <id> dist/kodimans-panel_0.1.14_amd64.deb dist/SHA256SUMS
+gh release upload <tag> dist/kodimans-panel_0.1.14_amd64.deb dist/SHA256SUMS
 gh api -X PATCH repos/<owner>/<repo>/releases/<id> -f draft=false
 ```
+
+Beim Anhängen ist die **Id** die falsche Adresse: `gh release upload <id>`
+antwortet `release not found` (gh will dort einen Tag), und ein `POST` auf
+`/releases/<id>/assets` über `gh api` endet mit `404`, weil Uploads nur unter
+`uploads.github.com` liegen. `gh release upload <tag>` funktioniert dagegen
+**auch für einen Draft** — gh sucht ihn über die Liste, nicht über
+`GET /releases/tags/<tag>` (das für Drafts `404` liefert). Alles andere
+(PATCH, Freigeben) läuft weiter über die Id; am 6.12.2026 bei `0.4.3` genau so
+gegangen.
 
 `tag_name` gehört in jeden `PATCH`; ohne das Feld heißt der Eintrag danach
 `untagged-…`. Gibt es nach einem versehentlichen zweiten Eintrag zwei Releases

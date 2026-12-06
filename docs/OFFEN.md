@@ -1,6 +1,15 @@
 # Offene Punkte
 
-Stand **6.12.2026**: **0.4.2 ist veröffentlicht** — die Vorlagen liegen unter
+Stand **6.12.2026**: **0.4.3 ist veröffentlicht** — das Panel trägt sein
+Maskottchen im Kopf der Seitenleiste, direkt unter dem Namen und über dem
+Spendenlink (`https://ko-fi.com/kodimanhimself`); das Bild steckt als
+PNG-Konstante im Binary (`include_bytes!`, `GET /brand/icon.png`), damit keine
+Datei neben dem Programm fehlen kann und das Paket eine Datei je Unit bleibt
+(Tag-Lauf `47634813146`, 11 von 11 Jobs grün, `.deb` 11.699.852 Bytes
+`c4c09c67…`, `gh-pages` `beeb4c4` mit 26 Versionen, `verify-published.sh` grün,
+Release seit 09:56:03 UTC). Der Upgrade-Pfad lief im CI-Job `upgrade + purge`
+mit `0.4.3+lifecycle.1`; auf der Test-VM liegt weiter 0.4.2, ein Lauf dort steht
+noch aus. Davor **0.4.2**: die Vorlagen liegen unter
 `/usr/share/kodimans-panel/examples` (der alte Pfad ist ein relativer Symlink,
 den `postinst` beim Upgrade nachzieht), und `paneld` startet auch dort, wo
 `/etc/mysql`, `/etc/php` und `/var/log/mysql` fehlen (Tag-Lauf `47629692778`,
