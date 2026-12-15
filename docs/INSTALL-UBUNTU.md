@@ -34,8 +34,7 @@ curl -fsSL https://kodiman1402.github.io/kodimans-panel-apt/install.sh | sudo ba
 
 Die Datei liegt neben Schlüssel und Index im Repository: `build-repo.sh` kopiert
 sie bei jedem Lauf in die Wurzel, damit der Ein-Zeiler von derselben Herkunft
-kommt wie der Schlüssel, den er prüft. Seit 0.4.1 ist sie dort abrufbar
-(38.858 Bytes, `1307b646…` — bytegleich mit `packaging/install.sh` aus dem Tag).
+kommt wie der Schlüssel, den er prüft. Den aktuellen Quelltext findest du in [packaging/install.sh](../packaging/install.sh).
 
 Dieselbe Datei liegt im geklonten Quellbaum — zum Lesen, und für den Fall, dass
 etwas angepasst werden soll:
