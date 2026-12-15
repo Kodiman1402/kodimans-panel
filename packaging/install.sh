@@ -60,12 +60,6 @@ vhost=/etc/nginx/sites-available/kodimans-panel-ui
 vhost_link=/etc/nginx/sites-enabled/kodimans-panel-ui
 tls_dir=/etc/kodimans-panel/tls
 examples=/usr/share/kodimans-panel/examples
-# Bis 0.4.1 lagen die Vorlagen unter /usr/share/doc/kodimans-panel/examples.
-# Basisimages (ubuntu-base, Docker) blenden /usr/share/doc per
-# dpkg.cfg.d/excludes aus — dort fehlten sie, und der Erstlauf brach ab.
-# Seit 0.4.2 liegen sie unter /usr/share, der alte Pfad bleibt als Symlink.
-[ -d "$examples" ] || examples=/usr/share/doc/kodimans-panel/examples
-
 mode=""
 domain=""
 email=""
@@ -146,7 +140,7 @@ ask() { # ask VAR "Frage" [Vorgabe]
     else
       printf '%s: ' "$__prompt"
     fi
-    read -r __answer || __answer=""
+    read -r -u 3 __answer || refuse "Terminaleingabe abgebrochen"
     if [ -n "$__answer" ]; then
       __value=$__answer
     fi
@@ -162,7 +156,7 @@ ask_yes() { # ask_yes VAR "Frage" y|n
   esac
   if asks; then
     printf '%s [%s]: ' "$__prompt" "$__hint"
-    read -r __answer || __answer=""
+    read -r -u 3 __answer || refuse "Terminaleingabe abgebrochen"
     case ${__answer:-} in
       '') ;;
       j | J | ja | Ja | JA | y | Y | yes | Yes) __value=y ;;
@@ -183,7 +177,7 @@ choose() { # choose VAR "Frage" "a|b|c" Vorgabe
       __i=$((__i + 1))
     done
     printf '   Auswahl [%s]: ' "$__value"
-    read -r __answer || __answer=""
+    read -r -u 3 __answer || refuse "Terminaleingabe abgebrochen"
     if [ -n "$__answer" ]; then
       if [[ $__answer =~ ^[0-9]+$ ]] && [ "$__answer" -ge 1 ] && [ "$__answer" -le "${#__all[@]}" ]; then
         __value=${__all[$((__answer - 1))]}
@@ -221,7 +215,7 @@ ask_list() { # ask_list VAR "Frage" "a,b,c" [Vorgabe]
       __i=$((__i + 1))
     done
     printf '   Nummern oder Namen, kommagetrennt, "-" für keine [%s]: ' "${__default:--}"
-    read -r __answer || __answer=""
+    read -r -u 3 __answer || refuse "Terminaleingabe abgebrochen"
     if [ -z "$__answer" ]; then
       __answer=$__default
     fi
@@ -383,11 +377,11 @@ preflight() {
   # Fragen kommen vom Terminal, auch wenn das Skript aus einer Pipe kommt
   # (`curl … | sudo bash`): stdin ist dann die Pipe und könnte nichts
   # beantworten. Ohne Terminal bleibt nur --yes.
-  if [ ! -t 0 ] && [ "$assume_yes" -eq 0 ] && [ -r /dev/tty ]; then
+  if [ ! -t 3 ] && [ "$assume_yes" -eq 0 ] && [ -r /dev/tty ]; then
     note "Fragen kommen vom Terminal, die Pipe liefert nur das Skript"
-    exec < /dev/tty || true
+    exec 3</dev/tty || refuse "kein Terminal für die Fragen — mit --yes starten"
   fi
-  if [ -t 0 ]; then
+  if [ -t 3 ]; then
     interactive=1
   fi
   if [ "$interactive" -eq 0 ] && [ "$assume_yes" -eq 0 ]; then
@@ -399,6 +393,53 @@ preflight() {
   . /etc/os-release
   local id=${ID:-unbekannt} ver=${VERSION_ID:-0}
   note "$PRETTY_NAME"
+  case $id in
+    ubuntu)
+      dpkg --compare-versions "$ver" ge 24.04 \
+        || refuse "Ubuntu $ver ist zu alt: das Paket ist gegen Ubuntu 24.04 gebaut und
+   braucht glibc 2.39 (im .deb als GLIBC_2.39 sichtbar). Ältere Systeme scheitern
+   beim Start mit 'GLIBC_2.39 not found'. Aus dem Quelltext bauen:
+   docs/INSTALL-UBUNTU.md §2 'Selbst bauen'."
+      ;;
+    debian)
+      dpkg --compare-versions "$ver" ge 13 \
+        || refuse "Debian $ver ist zu alt (glibc < 2.39, das Paket braucht 2.39).
+   Aus dem Quelltext bauen: docs/INSTALL-UBUNTU.md §2 'Selbst bauen'."
+      ;;
+    *)
+      refuse "Distribution '$id' wird nicht unterstützt — das Paket ist für Ubuntu 24.04
+   gebaut. Vorgehen für andere Systeme: docs/INSTALL-UBUNTU.md §2 'Selbst bauen'."
+      ;;
+  esac
+
+  local arch
+  arch=$(dpkg --print-architecture 2>/dev/null || say unbekannt)
+  note "Architektur $arch"
+  case $arch in
+    amd64) ;;
+    arm64)
+      refuse "das veröffentlichte Repository führt nur amd64 — für arm64 auf dem Ziel
+   selbst bauen (packaging/build-deb.sh, docs/INSTALL-UBUNTU.md §2)."
+      ;;
+    *) refuse "Architektur '$arch' wird nicht unterstützt (nur amd64)" ;;
+  esac
+
+  local -a missing=()
+  local tool
+  for tool in curl gpg install; do
+    command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+  done
+  if [ ${#missing[@]} -gt 0 ]; then
+    note "fehlende Werkzeuge: ${missing[*]} (kommen mit ca-certificates/curl/gnupg/coreutils)"
+  fi
+
+  if pkg_installed kodimans-panel; then
+    note "kodimans-panel $(pkg_version kodimans-panel) ist bereits installiert — der Lauf aktualisiert und ergänzt"
+  else
+    note "kodimans-panel ist noch nicht installiert"
+  fi
+}
+
 collect() {
   step "Was soll installiert werden?"
 
@@ -564,53 +605,6 @@ summary() {
   fi
 }
 
-  case $id in
-    ubuntu)
-      dpkg --compare-versions "$ver" ge 24.04 \
-        || refuse "Ubuntu $ver ist zu alt: das Paket ist gegen Ubuntu 24.04 gebaut und
-   braucht glibc 2.39 (im .deb als GLIBC_2.39 sichtbar). Ältere Systeme scheitern
-   beim Start mit 'GLIBC_2.39 not found'. Aus dem Quelltext bauen:
-   docs/INSTALL-UBUNTU.md §2 'Selbst bauen'."
-      ;;
-    debian)
-      dpkg --compare-versions "$ver" ge 13 \
-        || refuse "Debian $ver ist zu alt (glibc < 2.39, das Paket braucht 2.39).
-   Aus dem Quelltext bauen: docs/INSTALL-UBUNTU.md §2 'Selbst bauen'."
-      ;;
-    *)
-      refuse "Distribution '$id' wird nicht unterstützt — das Paket ist für Ubuntu 24.04
-   gebaut. Vorgehen für andere Systeme: docs/INSTALL-UBUNTU.md §2 'Selbst bauen'."
-      ;;
-  esac
-
-  local arch
-  arch=$(dpkg --print-architecture 2>/dev/null || say unbekannt)
-  note "Architektur $arch"
-  case $arch in
-    amd64) ;;
-    arm64)
-      refuse "das veröffentlichte Repository führt nur amd64 — für arm64 auf dem Ziel
-   selbst bauen (packaging/build-deb.sh, docs/INSTALL-UBUNTU.md §2)."
-      ;;
-    *) refuse "Architektur '$arch' wird nicht unterstützt (nur amd64)" ;;
-  esac
-
-  local -a missing=()
-  local tool
-  for tool in curl gpg install; do
-    command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
-  done
-  if [ ${#missing[@]} -gt 0 ]; then
-    note "fehlende Werkzeuge: ${missing[*]} (kommen mit ca-certificates/curl/gnupg/coreutils)"
-  fi
-
-  if pkg_installed kodimans-panel; then
-    note "kodimans-panel $(pkg_version kodimans-panel) ist bereits installiert — der Lauf aktualisiert und ergänzt"
-  else
-    note "kodimans-panel ist noch nicht installiert"
-  fi
-}
-
 step_base() {
   step "Grundpakete"
   apt_update
@@ -753,11 +747,11 @@ step_extras() {
 # Schlüssels sind für panel-web ein Fehler, an dem es nicht mehr startet.
 toml_set() { # toml_set SCHLÜSSEL ZEILE
   local key=$1 line=$2 tmp
-  [ -f "$toml" ] || die "$toml fehlt — ist das Paket installiert?"
   if [ "$dry_run" -eq 1 ]; then
     note "$key: $line"
     return 0
   fi
+  [ -f "$toml" ] || die "$toml fehlt — ist das Paket installiert?"
   tmp=$(mktemp)
   grep -v -E "^[[:space:]]*#?[[:space:]]*${key}[[:space:]]*=" "$toml" >"$tmp" || true
   printf '%s\n' "$line" >>"$tmp"
@@ -1106,6 +1100,11 @@ main() {
   step_base
   step_repo
   step_package
+  # Erst jetzt sind die Vorlagen vorhanden. Minimalimages schließen /usr/share/doc
+  # häufig aus. Nur für alte Pakete bis 0.4.1 auf den früheren Pfad ausweichen.
+  if [ ! -d "$examples" ] && [ -d /usr/share/doc/kodimans-panel/examples ]; then
+    examples=/usr/share/doc/kodimans-panel/examples
+  fi
   step_extras
   step_config
   if [ "$mode" = http ]; then
@@ -1125,4 +1124,6 @@ main() {
   final_summary
 }
 
-main "$@"
+# Nur die Fragen lesen FD 3. Bash behält die Skript-Pipe, und Unterprozesse
+# können weder Skriptzeilen noch weitere Terminaleingaben von stdin lesen.
+main "$@" 3<&0 </dev/null

@@ -173,6 +173,18 @@ jobs:
           # first, and the plan above must not have touched it.
           test ! -e /usr/share/keyrings/kodimans-panel-archive.asc
           test ! -e /etc/apt/sources.list.d/kodimans-panel.list
+      - name: test piped installer with a terminal on a fresh host
+        run: |
+          set -euo pipefail
+          # Only the confirmation is interactive. A second line must never
+          # become a shell command when the installer returns.
+          printf 'j\necho UNEXPECTED_COMMAND\n' | timeout 30 script -qec \
+            'cat packaging/install.sh | bash -s -- --dry-run --mode http --extras docker --timers "" --timezone "" --no-ufw --no-acme' \
+            /dev/null > /tmp/install-tty
+          grep -F 'docker_allowed_prefixes' /tmp/install-tty
+          grep -F '/usr/share/kodimans-panel/examples/kodimans-panel-ui.conf' /tmp/install-tty
+          grep -F '== Fertig' /tmp/install-tty
+          if grep -q '^UNEXPECTED_COMMAND' /tmp/install-tty; then exit 1; fi
 
   package:
     name: deb package + smoke test (ubuntu 24.04)
