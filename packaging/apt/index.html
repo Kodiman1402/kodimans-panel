@@ -19,7 +19,7 @@
 </head>
 <body>
 <h1>Kodimans Server Panel — APT-Repository</h1>
-<p class="sub">Signiertes Repository für Ubuntu 24.04, <code>amd64</code>.
+<p class="sub">Signiertes Repository für Ubuntu 24.04, <code>amd64</code> und <code>arm64</code>.
 Hier liegen nur Pakete und Index, kein Quellcode.</p>
 
 <h2>Installation</h2>
@@ -54,7 +54,9 @@ Fingerprint heißt: nicht dieses Repository.</p>
   <li><a href="dists/stable/Release">Release</a>,
       <a href="dists/stable/Release.gpg">Release.gpg</a> — Klartext-Index und abgetrennte Signatur</li>
   <li><a href="dists/stable/main/binary-amd64/Packages">Packages</a> /
-      <a href="dists/stable/main/binary-amd64/Packages.gz">Packages.gz</a> — Paketliste</li>
+      <a href="dists/stable/main/binary-amd64/Packages.gz">Packages.gz</a> — amd64</li>
+  <li><a href="dists/stable/main/binary-arm64/Packages">Packages</a> /
+      <a href="dists/stable/main/binary-arm64/Packages.gz">Packages.gz</a> — arm64</li>
   <li><a href="kodimans-panel-archive.asc">kodimans-panel-archive.asc</a> — öffentlicher Schlüssel</li>
   <li><a href="install.sh">install.sh</a> — Ein-Befehl-Installation (Quelltext zum Lesen)</li>
   <li><a href="pool/main/k/kodimans-panel/">pool/main/k/kodimans-panel/</a> — die <code>.deb</code>-Dateien</li>

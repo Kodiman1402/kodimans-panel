@@ -187,12 +187,22 @@ jobs:
           if grep -q '^UNEXPECTED_COMMAND' /tmp/install-tty; then exit 1; fi
 
   package:
-    name: deb package + smoke test (ubuntu 24.04)
+    name: deb package + smoke test (ubuntu 24.04, ${{ matrix.arch }})
     # Tag or manual run: this installs the package into the runner and finishes
     # with `dpkg-deb` on it — a slow, single-purpose check that a prose commit
     # cannot affect (see `paths-ignore` above).
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            artifact: kodimans-panel-deb
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            artifact: kodimans-panel-deb-arm64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -208,11 +218,15 @@ jobs:
         # and stays out of shellcheck.
         run: shellcheck packaging/*.sh packaging/proxmox/*.sh packaging/debian/postinst packaging/debian/prerm packaging/debian/postrm packaging/bin/panel-backup packaging/bin/panel-cert-check
       - name: build .deb
-        run: ./packaging/build-deb.sh
+        run: |
+          test "$(dpkg --print-architecture)" = "${{ matrix.arch }}"
+          ./packaging/install.sh --dry-run --yes --mode http --no-ufw
+          ./packaging/build-deb.sh
       - name: inspect .deb
         run: |
           set -euo pipefail
           deb=$(ls dist/kodimans-panel_*.deb)
+          test "$(dpkg-deb -f "$deb" Architecture)" = "${{ matrix.arch }}"
           dpkg-deb --info "$deb"
           # Manifest and fields go to files first: piping dpkg-deb into
           # `grep -q` kills its tar with SIGPIPE as soon as grep matches, and
@@ -247,12 +261,18 @@ jobs:
       # artifact itself.
       - name: checksum the package
         run: (cd dist && sha256sum kodimans-panel_*.deb | tee SHA256SUMS)
+      - name: generate package metadata for the release host
+        run: |
+          mkdir -p pool/main/k/kodimans-panel
+          cp dist/kodimans-panel_*.deb pool/main/k/kodimans-panel/
+          dpkg-scanpackages --multiversion --arch "${{ matrix.arch }}" pool > dist/Packages
       - uses: actions/upload-artifact@v4
         with:
-          name: kodimans-panel-deb
+          name: ${{ matrix.artifact }}
           path: |
             dist/kodimans-panel_*.deb
             dist/SHA256SUMS
+            dist/Packages
           if-no-files-found: error
           retention-days: 14
       - name: journal on failure

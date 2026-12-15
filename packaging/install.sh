@@ -5,7 +5,7 @@
 #   curl -fsSL https://kodiman1402.github.io/kodimans-panel-apt/install.sh | sudo bash
 #
 # Der Lauf macht der Reihe nach:
-#   1. prüft das System (root, systemd, Ubuntu >= 24.04, amd64, Terminal)
+#   1. prüft das System (root, systemd, Ubuntu >= 24.04, amd64 oder arm64, Terminal)
 #   2. erfragt, was gebraucht wird: Erreichbarkeit (HTTP / Let's Encrypt /
 #      eigenes Zertifikat), Domain, Zusatzpakete, Firewall, Timer, Zeitzone
 #   3. trägt das signierte APT-Repository ein — der Fingerprint des geladenen
@@ -416,12 +416,8 @@ preflight() {
   arch=$(dpkg --print-architecture 2>/dev/null || say unbekannt)
   note "Architektur $arch"
   case $arch in
-    amd64) ;;
-    arm64)
-      refuse "das veröffentlichte Repository führt nur amd64 — für arm64 auf dem Ziel
-   selbst bauen (packaging/build-deb.sh, docs/INSTALL-UBUNTU.md §2)."
-      ;;
-    *) refuse "Architektur '$arch' wird nicht unterstützt (nur amd64)" ;;
+    amd64 | arm64) ;;
+    *) refuse "Architektur '$arch' wird nicht unterstützt (nur amd64 oder arm64)" ;;
   esac
 
   local -a missing=()

@@ -48,7 +48,8 @@ sudo ./packaging/install.sh --dry-run       # zeigt alles, schreibt nichts
 Der Lauf ist in sieben Schritte geteilt und bricht beim ersten Fehler mit
 Exit-Code 3 ab; die Ausgabe nennt den Schritt:
 
-1. **System prüfen** — root, systemd, Ubuntu ≥ 24.04, `amd64`, Terminal.
+1. **System prüfen** — root, systemd, Ubuntu ≥ 24.04, `amd64` oder `arm64`
+   (z. B. Raspberry Pi 4 mit 64-Bit-Ubuntu), Terminal.
 2. **Fragen** — Erreichbarkeit, Domain, Zusatzpakete, Firewall, Timer,
    Zeitzone; am Ende eine Zusammenfassung, die vor dem ersten Schreibzugriff
    bestätigt wird.
