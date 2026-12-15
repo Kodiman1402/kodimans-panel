@@ -1026,7 +1026,7 @@ verify() {
     note "/healthz auf 127.0.0.1:8443 und über nginx würden jetzt geprüft"
     return 0
   fi
-  local failed=0 unit health probe
+  local failed=0 unit health probe url attempt
   for unit in nginx paneld panel-web; do
     if systemctl is-active --quiet "$unit"; then
       note "$unit läuft"
@@ -1036,20 +1036,26 @@ verify() {
     fi
   done
 
-  if health=$(curl -fsS --max-time 5 http://127.0.0.1:8443/healthz 2>/dev/null); then
+  if health=$(curl -fsS --retry 5 --retry-connrefused --retry-delay 1 --max-time 5 http://127.0.0.1:8443/healthz 2>/dev/null); then
     note "panel-web antwortet: $health"
   else
     warn "panel-web antwortet nicht auf http://127.0.0.1:8443/healthz"
     failed=1
   fi
 
-  if [ "$mode" = http ]; then
-    probe=$(curl -fsS --max-time 5 -o /dev/null -w '%{http_code}' \
-      http://127.0.0.1/healthz 2>/dev/null || true)
-  else
-    probe=$(curl -fsSk --max-time 5 -o /dev/null -w '%{http_code}' \
-      https://127.0.0.1/healthz 2>/dev/null || true)
+  # Alte nginx-Worker können unmittelbar nach reload noch die Standardseite
+  # ausliefern. Auch ein vorübergehendes 404 erneut prüfen.
+  url=http://127.0.0.1/healthz
+  if [ "$mode" != http ]; then
+    url=https://127.0.0.1/healthz
   fi
+  for attempt in {1..10}; do
+    probe=$(curl -sSk --max-time 2 -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)
+    if [ "$probe" = 200 ] || [ "$attempt" -eq 10 ]; then
+      break
+    fi
+    sleep 1
+  done
   if [ "$probe" = 200 ]; then
     note "nginx reicht /healthz durch (HTTP 200)"
   else
