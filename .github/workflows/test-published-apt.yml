@@ -1,0 +1,29 @@
+name: Test published APT installer
+on: workflow_dispatch
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify published installer and install from signed APT repository
+        run: |
+          set -euo pipefail
+          arch=$(dpkg --print-architecture)
+          url=https://kodiman1402.github.io/kodimans-panel-apt
+          curl -fsSL "$url/install.sh" -o /tmp/panel-install.sh
+          cmp packaging/install.sh /tmp/panel-install.sh
+          cat /tmp/panel-install.sh | sudo bash -s -- --mode http --yes --no-ufw --no-acme --timers ""
+          test "$(dpkg-query -W -f='${Architecture}' kodimans-panel)" = "$arch"
+          version=$(dpkg-query -W -f='${Version}' kodimans-panel)
+          ./packaging/apt/verify-published.sh --url "$url" --arch "$arch" --version "$version"
+          curl -fsS http://127.0.0.1/healthz
