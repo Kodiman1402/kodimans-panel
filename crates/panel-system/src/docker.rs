@@ -352,12 +352,30 @@ pub struct DockerReport {
     pub inventory_note: Option<String>,
 }
 
+/// Logs of panel-managed apps can contain keys or sign-in links.
+/// The administrator chooses the prefix, so match the fixed suffix only.
+pub fn admin_only_logs(name: &str) -> bool {
+    [
+        "ksp-dockhand",
+        "ksp-dockhand-init",
+        "ksp-hermes-gateway",
+        "ksp-hermes-dashboard",
+        "ksp-hermes-sandbox",
+        "ksp-openclaw",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix))
+}
+
 impl DockerReport {
     /// Whether `name` may be started, stopped or restarted.
     pub fn may_act(&self, name: &str) -> bool {
-        self.allowed_prefixes
-            .iter()
-            .any(|prefix| name.starts_with(prefix.as_str()))
+        // The one-shot bootstrap must never run alongside Dockhand.
+        !name.ends_with("ksp-dockhand-init")
+            && self
+                .allowed_prefixes
+                .iter()
+                .any(|prefix| name.starts_with(prefix.as_str()))
     }
 }
 
@@ -2271,6 +2289,26 @@ mod tests {
         assert!(valid_id("a1b2c3d4e5f6"));
         assert!(!valid_id("a1b2c3d4e5fg"));
         assert!(!valid_id(""));
+    }
+
+    #[test]
+    fn managed_app_logs_are_private_but_only_bootstrap_is_inert() {
+        let report = Docker::new(&config(&["shop-"]))
+            .with_runner(Box::new(Stub::new(PS)))
+            .report();
+        for suffix in [
+            "dockhand",
+            "dockhand-init",
+            "hermes-gateway",
+            "hermes-dashboard",
+            "hermes-sandbox",
+            "openclaw",
+        ] {
+            let name = format!("shop-ksp-{suffix}");
+            assert!(admin_only_logs(&name));
+            assert_eq!(report.may_act(&name), suffix != "dockhand-init");
+        }
+        assert!(!admin_only_logs("shop-ksp-openclaw-demo"));
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 pub mod account;
 pub mod api;
+pub mod apps;
 pub mod audit;
 pub mod backups;
 pub mod certificates;
@@ -535,6 +536,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(docker::page),
         )
         .route("/docker/action", post(docker::act))
+        .route("/docker/apps", get(apps::page).post(apps::install))
+        .route("/docker/apps/approve", post(apps::approve))
         .route("/docker/create", post(docker::create))
         .route("/docker/remove", post(docker::remove))
         // Images are host-wide: pull and `rmi` are admin-only and audited.

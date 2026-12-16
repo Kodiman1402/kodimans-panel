@@ -68,6 +68,46 @@ impl LogKind {
     }
 }
 
+/// Only configuration values, never a command, mount path or image reference.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppSettings {
+    pub app: String,
+    pub port: u16,
+    pub bind: String,
+    pub provider: String,
+    pub model: String,
+    pub api_key: String,
+    pub password: String,
+    pub socket: bool,
+    pub origin: String,
+    pub telegram_token: String,
+    pub telegram_user: String,
+}
+
+impl std::fmt::Debug for AppSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AppSettings [redacted]")
+    }
+}
+
+/// Separate read model. Secrets never travel back to the browser.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppReport {
+    pub pairing: Vec<String>,
+    pub configured: bool,
+    pub busy: bool,
+    pub message: String,
+    pub port: u16,
+    pub bind: String,
+    pub provider: String,
+    pub model: String,
+    pub socket: bool,
+    pub origin: String,
+    pub telegram_user: String,
+}
+
 /// Requests the daemon accepts. Anything else is rejected before touching the
 /// system.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1140,6 +1180,13 @@ pub enum Request {
     /// error — most panel hosts run no daemon. `templates` carries what the
     /// create form may offer; an empty list keeps the form off.
     DockerStatus,
+    AppStatus {
+        app: String,
+    },
+    AppApprove {
+        request_id: String,
+    },
+    AppInstall(Box<AppSettings>),
     /// Private registries docker holds credentials for
     /// (`<docker config dir>/config.json`).
     ///
@@ -1591,6 +1638,7 @@ pub enum Response {
     RemoteBackup(RemoteBackupReport),
     /// Containers of the host (see [`Request::DockerStatus`]).
     Docker(DockerReport),
+    AppStatus(AppReport),
     /// Registries docker is logged in to (see [`Request::DockerRegistries`]).
     DockerRegistries(DockerRegistryReport),
     /// `/etc/docker/daemon.json` (see [`Request::DockerDaemonSettings`]).

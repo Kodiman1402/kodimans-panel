@@ -282,6 +282,7 @@ enum FakeMode {
     RemoteLocked,
     /// Three containers, one of them inside the allowlist.
     Docker,
+    DockerApps,
     /// No docker daemon: the page says so.
     NoDocker,
     /// `ProtectStatus` works, `ProtectEnable` refuses the request.
@@ -2848,6 +2849,17 @@ fn fake_handler(recorded: Recorded, mode: FakeMode) -> Handler {
             | Request::RemoteBackupDownload { .. }
             | Request::RemoteBackupDelete { .. } => {
                 IpcResponse::RemoteBackup(remote_backup_report(mode))
+            }
+            Request::AppStatus { .. } | Request::AppInstall(_) | Request::AppApprove { .. } =>
+                IpcResponse::AppStatus(panel_ipc::protocol::AppReport {
+                    message: "Test <script>status</script>".into(),
+                    ..Default::default()
+                }),
+            Request::DockerStatus if mode == FakeMode::DockerApps => {
+                let mut report = docker_report(mode);
+                report.containers[1].name = "shop-ksp-dockhand-init".into();
+                report.containers.push(report.containers[2].clone());
+                IpcResponse::Docker(report)
             }
             Request::DockerStatus
             | Request::DockerAction { .. }
@@ -17388,6 +17400,47 @@ async fn the_docker_page_shows_containers_and_the_allowlist() {
     daemon.abort();
 }
 
+#[tokio::test]
+async fn app_logs_are_admin_only_and_other_logs_require_a_unique_report_id() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::DockerApps).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let private = "/docker?id=99aabbccddee";
+    let public = "/docker?id=a1b2c3d4e5f6";
+    for role in ["viewer", "operator"] {
+        let account = session_for(&state, role, role).await;
+        let html = body_text(send(&app, get_with(public, &account)).await).await;
+        assert!(html.contains("listening on :80"));
+        assert!(html.contains(public));
+        assert!(!html.contains(private));
+        for uri in [
+            private,
+            "/docker?id=deadbeef",
+            "/docker?id=0f1e2d3c4b5a",
+            "/docker?id=a1b2c3d4e5f6aa",
+            "/docker?id=a1b2c3",
+        ] {
+            assert_eq!(send(&app, get_with(uri, &account)).await.status(), 403);
+        }
+    }
+    let requests = recorded.requests();
+    let ids: Vec<_> = requests
+        .iter()
+        .filter_map(|r| match r {
+            Request::DockerLogs { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, ["a1b2c3d4e5f6", "a1b2c3d4e5f6"]);
+    let html = body_text(send(&app, get_with(private, &cookie)).await).await;
+    assert!(html.contains(private));
+    assert!(html.contains("listening on :80"));
+    daemon.abort();
+}
+
 /// An action is audited and redirects; a viewer sees no buttons and cannot act.
 #[tokio::test]
 async fn starting_a_container_is_audited() {
@@ -17419,6 +17472,87 @@ async fn starting_a_container_is_audited() {
     assert!(!html.contains("action=\"/docker/action\""), "{html}");
     assert!(html.contains("nur Admin und Operator"), "{html}");
 
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn catalog_setup_requires_admin_and_csrf_and_never_renders_secrets() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Docker).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let csrf = session_csrf(&app, &cookie).await;
+    let save = "/docker/apps";
+    let approve = "/docker/apps/approve";
+    let body = "app=hermes&port=9119&bind=127.0.0.1&password=never-show-password&api_key=never-show-key&model=model&provider=openai";
+    let device = "request_id=12345678-1234-1234-1234-123456789012";
+    for role in ["operator", "viewer"] {
+        let account = session_for(&state, role, role).await;
+        let token = session_csrf(&app, &account).await;
+        let html = body_text(send(&app, get_with("/docker", &account)).await).await;
+        assert!(!html.contains("/docker/apps?app="));
+        assert_eq!(
+            send(&app, get_with("/docker/apps?app=hermes", &account))
+                .await
+                .status(),
+            403
+        );
+        for (uri, params) in [(save, body), (approve, device)] {
+            assert_eq!(
+                send(
+                    &app,
+                    post_form(uri, &format!("csrf={token}&{params}"), Some(&account))
+                )
+                .await
+                .status(),
+                403
+            );
+        }
+    }
+    for (uri, params) in [(save, body), (approve, device)] {
+        assert_eq!(
+            send(
+                &app,
+                post_form(uri, &format!("csrf=bad&{params}"), Some(&cookie))
+            )
+            .await
+            .status(),
+            400
+        );
+    }
+    assert!(!recorded.requests().iter().any(|r| matches!(
+        r,
+        Request::AppInstall(_) | Request::AppApprove { .. } | Request::AppStatus { .. }
+    )));
+    let cards = body_text(send(&app, get_with("/docker", &cookie)).await).await;
+    for slug in ["openclaw", "hermes", "dockhand"] {
+        let url = format!("/docker/apps?app={slug}");
+        assert!(cards.contains(&url));
+        let response = send(&app, get_with(&url, &cookie)).await;
+        assert_eq!(response.status(), 200);
+        let html = body_text(response).await;
+        assert!(html.contains("&lt;script&gt;status&lt;/script&gt;"));
+        assert!(html.contains("name=\"password\""));
+        assert_eq!(html.contains("name=\"api_key\""), slug != "dockhand");
+        assert_eq!(html.contains("name=\"socket\""), slug == "dockhand");
+        assert_eq!(html.contains("name=\"telegram_token\""), slug == "hermes");
+        assert_eq!(html.contains("name=\"origin\""), slug == "openclaw");
+    }
+    for (uri, params) in [(save, body), (approve, device)] {
+        let response = send(
+            &app,
+            post_form(uri, &format!("csrf={csrf}&{params}"), Some(&cookie)),
+        )
+        .await;
+        assert_eq!(response.status(), 303);
+        assert!(!location(&response).contains("never-show"));
+    }
+    assert!(recorded.requests().iter().any(|r| matches!(r, Request::AppInstall(settings) if settings.app=="hermes" && settings.api_key=="never-show-key")));
+    let audits = state.db.audit_actions().await.unwrap();
+    assert!(audits.iter().any(|event| event == "docker_app_install"));
+    assert!(audits.iter().any(|event| event == "docker_app_approve"));
     daemon.abort();
 }
 

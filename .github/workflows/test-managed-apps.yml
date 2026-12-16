@@ -2,7 +2,7 @@ name: Managed apps
 on:
   workflow_dispatch:
   push:
-    branches: [main, apps-0.4.7]
+    branches: [main]
     paths: ['packaging/apps/**', '.github/workflows/test-managed-apps.yml']
 permissions:
   contents: read

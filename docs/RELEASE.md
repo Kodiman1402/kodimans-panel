@@ -1,5 +1,9 @@
 # Release-Checkliste
 
+## 0.4.7 · 16.12.2026
+
+Der Workflow „Managed apps“ prüft die Einrichtung der drei Apps und den Portwechsel auf AMD64 und ARM64. Die Testläufe verwenden Platzhalter für API-Schlüssel. Der APT-Test prüft die Neuinstallation und das Upgrade von 0.4.6 auf beiden Architekturen.
+
 ## 0.4.6 · 16.12.2026
 
 Der Linux-Test prüft beide Logkanäle eines kurzlebigen Docker-Containers.

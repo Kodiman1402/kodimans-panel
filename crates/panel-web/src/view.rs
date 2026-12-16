@@ -3,6 +3,8 @@
 //! Every value that comes from the filesystem, the daemon or user input goes
 //! through [`esc`] — the panel must never emit unescaped foreign strings.
 
+pub mod apps;
+
 use panel_ipc::{
     BackupEntry, BackupKind, BackupListReport, BackupProbeReport, BackupProbeStatus, CertState,
     CertificateListReport, CertificateReport, CronListReport, CronRunReport, CtReport, CtState,
@@ -441,7 +443,7 @@ const CSS: &str = r#"
   ul.warnings li { color: var(--warn); }
   form.stacked { display: grid; gap: .85rem; max-width: 26rem; margin-top: 1rem; }
   label { display: grid; gap: .3rem; font-size: .8rem; color: #b6bec8; }
-  input[type=text], input[type=password], select, textarea {
+  input[type=text], input[type=password], .app-settings input[type=number], select, textarea {
     padding: .5rem .6rem; border-radius: 6px; border: 1px solid var(--line);
     background: #0f141c; color: inherit; font-size: .875rem; font-family: inherit; }
   input[type=file] { padding: .45rem .6rem; border-radius: 6px; border: 1px dashed var(--line);
@@ -449,10 +451,15 @@ const CSS: &str = r#"
   textarea { min-height: 4.5rem; resize: vertical; }
   input:focus, select:focus, textarea:focus { outline: 0; border-color: var(--accent);
     box-shadow: 0 0 0 3px rgba(32,165,58,.16); }
-  button[type=submit] { padding: .5rem .95rem; border-radius: 6px; border: 1px solid var(--accent-dark);
+  .app-setup { display: inline-block; text-decoration: none; }
+  .app-settings input { min-width: 0; }
+  .app-settings label { min-width: 0; }
+  .app-settings label.check { display: flex; align-items: flex-start; }
+  .app-settings code { overflow-wrap: anywhere; }
+  .app-setup, button[type=submit] { padding: .5rem .95rem; border-radius: 6px; border: 1px solid var(--accent-dark);
     background: var(--accent); color: #fff; font-size: .85rem; font-weight: 600;
     cursor: pointer; justify-self: start; }
-  button[type=submit]:hover { background: var(--accent-dark); }
+  .app-setup:hover, button[type=submit]:hover { background: var(--accent-dark); }
   button.link { background: transparent; border: 0; color: var(--muted); padding: 0;
     font-size: .8rem; cursor: pointer; text-decoration: underline; }
   button.link:hover { color: var(--text); }
@@ -12054,7 +12061,7 @@ pub fn docker_page(
     } else {
         let mut rows = String::new();
         for container in &report.containers {
-            rows.push_str(&docker_row(&csrf, container, can_write));
+            rows.push_str(&docker_row(&csrf, container, can_write, is_admin));
         }
         format!(
             "<p class=\"muted\">{} Container{}</p><table><thead><tr><th>Name</th><th>Image</th>\
@@ -12110,7 +12117,7 @@ pub fn docker_page(
     let create = if !can_write || !report.available {
         String::new()
     } else if report.templates.is_empty() && report.catalog.is_empty() {
-        docker_missing_form()
+        docker_missing_form() + &docker_guides(&csrf, is_admin)
     } else {
         docker_create(report, &csrf, draft, is_admin)
     };
@@ -12467,7 +12474,7 @@ fn docker_create(
     };
 
     let shipped = if report.catalog.is_empty() {
-        String::new()
+        docker_guides(csrf, is_admin)
     } else {
         format!(
             "<section class=\"card\"><h2>Katalog des Panels</h2>\
@@ -12517,23 +12524,35 @@ fn docker_guides(csrf: &str, is_admin: bool) -> String {
             r#"<a class="plain" href="{url}" target="_blank" rel="noopener noreferrer">{text}</a>"#
         )
     };
+    let setup = |app: &str| {
+        if is_admin {
+            format!(
+                r#"<a class="app-setup" href="/docker/apps?app={app}">Installieren &amp; einrichten</a>"#
+            )
+        } else {
+            String::new()
+        }
+    };
     let pull_hint = if is_admin {
-        "„Image laden“ lädt die Dateien auf den Server. Starte die Einrichtung anschließend über die verlinkte Anleitung."
+        "Die Einrichtung lädt die Images automatisch. Mit „Image laden“ kannst du sie auch einzeln vorbereiten."
     } else {
-        "Nur Administratoren können Images laden."
+        "Nur Administratoren können Apps einrichten und Images laden."
     };
     format!(
         r##"<section class="card"><h2>Weitere Anwendungen im Katalog</h2>
 <p class="muted">Linux auf AMD64 und ARM64 (Raspberry Pi mit 64-Bit-System). Docker wählt beim Laden die passende Architektur. {pull_hint}</p></section>
 <div class="grid docker-guides">
 <article class="card"><h2>Dockhand</h2>
-<p>Docker-Verwaltung mit Weboberfläche auf Port 3000. Richte den Datenordner und die Verbindung zum Docker-Host nach Anleitung ein. Das Panel gibt den Docker-Socket nicht automatisch frei.</p>
+<p>Verwalte Docker über eine eigene Weboberfläche. Du entscheidest, ob Dockhand Zugriff auf den lokalen Docker-Socket erhält.</p>
+{dock_setup}
 <p>{dockhub} · {dockdocs}</p>{dock}</article>
 <article class="card"><h2>OpenClaw</h2>
-<p>Richte das Gateway und die Anmeldung mit dem Docker-Setup von OpenClaw ein. Wähle dafür das Docker-Hub-Image über <code>OPENCLAW_IMAGE</code>.</p>
+<p>Lege Modell, Anbieter und Passwort für das Gateway fest.</p>
+{claw_setup}
 <p>{clawhub} · {clawdocs}</p>{claw}</article>
 <article class="card"><h2>Hermes</h2>
-<p>Gateway, Dashboard und Sandbox gehören zusammen. Verwende die Compose-Datei von mwaeckerlin und richte die Zugangsdaten separat ein. Die Sandbox benötigt erweiterte Rechte.</p>
+<p>Richte Gateway, Dashboard und Sandbox zusammen ein. Optional kannst du Telegram verbinden.</p>
+{hermes_setup}
 <p>{hermeshub} · {hermesdocs} · {yaml}</p>{gateway}{dashboard}{sandbox}</article>
 <article class="card"><h2>Docker Agent</h2>
 <p>Sandbox-Kit für Docker Sandboxes. Prüfe zuerst, ob die Sandbox-Laufzeit auf deinem Host unterstützt wird. Die Image-Architektur allein genügt dafür nicht.</p>
@@ -12543,6 +12562,9 @@ fn docker_guides(csrf: &str, is_admin: bool) -> String {
 <p>Das Compose-Plugin verwaltet mehrere Dienste. Prüfe die Installation mit <code>docker compose version</code>. Das Panel erzeugt eigene Stapel aus <code>panel.toml</code>.</p>
 <p><a class="plain" href="#stacks">Zu den Compose-Stapeln</a></p>
 <p>{compose} · {plugin}</p></article></div>"##,
+        dock_setup = setup("dockhand"),
+        claw_setup = setup("openclaw"),
+        hermes_setup = setup("hermes"),
         dockhub = link("https://hub.docker.com/r/fnsys/dockhand/tags", "Docker Hub"),
         dockdocs = link("https://dockhand.pro/manual/", "Einrichtung"),
         dock = image("fnsys/dockhand:latest"),
@@ -13218,8 +13240,21 @@ stehen. Ohne Änderung passiert nichts — ein Neustart ohne Grund stoppt nur Co
 }
 
 /// One container row with its buttons.
-fn docker_row(csrf: &str, container: &DockerContainerReport, can_write: bool) -> String {
+fn docker_row(
+    csrf: &str,
+    container: &DockerContainerReport,
+    can_write: bool,
+    is_admin: bool,
+) -> String {
     let name = esc(&container.name);
+    let log_button = if is_admin || !panel_system::docker::admin_only_logs(&container.name) {
+        format!(
+            r#"<a class="log-button" href="/docker?id={}#container-log">Log</a>"#,
+            esc(&container.id)
+        )
+    } else {
+        String::new()
+    };
     let state_class = if container.running() { "ok" } else { "warn" };
 
     let buttons = if !can_write || !container.actionable {
@@ -13273,7 +13308,7 @@ fn docker_row(csrf: &str, container: &DockerContainerReport, can_write: bool) ->
         "<tr><td><code>{name}</code><br><span class=\"muted\"><code>{id}</code></span></td>\
          <td><code>{image}</code></td><td class=\"{state_class}\">{status}</td>\
          <td>{usage}</td><td><code>{ports}</code></td>\
-         <td><div class=\"container-actions\"><a class=\"log-button\" href=\"/docker?id={id}#container-log\">Log</a>{buttons}{remove}</div></td></tr>",
+         <td><div class=\"container-actions\">{log_button}{buttons}{remove}</div></td></tr>",
         id = esc(&container.id),
         image = esc(&container.image),
         status = esc(&container.status),
