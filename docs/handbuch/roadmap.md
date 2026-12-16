@@ -8,8 +8,10 @@ bewusst nicht gebaut wird**, steht mit Begründung in
 fehlen nur noch die bewusst zurückgestellten Punkte 44 und 45; 52 ist in Welle 12
 nachgeholt (Code fertig, VM-Abnahme offen). Der Nachzügler 38 aus Welle 8 ist mit
 Welle 10 fertig geworden. Was heute offen ist, steht als Abhakliste mit Aufwand,
-Einstieg und Reihenfolge in [`docs/OFFEN.md`](../OFFEN.md). Der aktuelle Stand
-ist **0.4.4**: ein reiner Doku-Schnitt ohne Codeänderung — er zieht die
+Einstieg und Reihenfolge in [`docs/OFFEN.md`](../OFFEN.md). Mit **0.4.5** kommen die Buttons für Webseite und Telegram sowie der Hinweis
+zum optionalen nginx-Container. Pakete gibt es für AMD64 und ARM64.
+
+Davor **0.4.4**: ein reiner Doku-Schnitt ohne Codeänderung — er zieht die
 mitgelieferte README auf den veröffentlichten Stand nach (die 0.4.3 nannte im
 Paket noch 0.4.2 als aktuell) und schließt Checkliste und Betriebstagebuch ab.
 Davor die 0.4.3, deren Maskottchen im Kopf der Seitenleiste steht — als

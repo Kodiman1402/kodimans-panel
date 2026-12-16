@@ -4,6 +4,24 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionierung nach
 [SemVer](https://semver.org/lang/de/).
 
+## [0.4.5] - 16.12.2026
+
+### Neu
+
+* Unter Ko-fi führen zwei Buttons zur Webseite und zu Telegram. Alle drei
+  Links öffnen sich in einem eigenen Tab oder Fenster. Die Buttons stehen
+  auch bei Anmeldung und Ersteinrichtung zur Verfügung.
+* Das Release enthält native Pakete für AMD64 und ARM64, darunter den
+  Raspberry Pi 4 mit Ubuntu Server 24.04 in 64 Bit.
+
+### Geändert
+
+* Im Container-Katalog erklärt die nginx-Vorlage, dass der Container optional
+  ist. Das Panel verwendet den bereits auf dem Server installierten nginx.
+* Die README führt direkt zur Installation. Weitere Themen stehen im
+  [Handbuch](https://github.com/Kodiman1402/kodimans-panel/tree/main/docs/handbuch).
+* Beide Pakete verwenden `serde_json` 1.0.157.
+
 ## [0.4.4] - 6.12.2026
 
 ### Behoben
@@ -3211,6 +3229,7 @@ Erster Stand, der als Paket auf Ubuntu 24.04 installierbar ist.
 <!-- Vergleichslinks: nur für Versionen, die im öffentlichen Repository einen
      Tag haben. 0.1.0/0.1.1 liegen als .deb im APT-Repository, aber ohne Tag;
      0.1.3 bis 0.1.7 und 0.1.10 bis 0.1.12 waren interne Stände. -->
+[0.4.5]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.1...v0.4.2

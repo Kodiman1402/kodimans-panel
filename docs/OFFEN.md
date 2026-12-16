@@ -1,6 +1,9 @@
 # Offene Punkte
 
-Stand **6.12.2026**: **0.4.4 ist veröffentlicht** — ein reiner Doku-Schnitt ohne
+Stand **16.12.2026** · **0.4.5** enthält die Links zur Webseite und zu Telegram
+sowie den Hinweis zum optionalen nginx-Container.
+
+Rückblick vom **6.12.2026**: **0.4.4 ist veröffentlicht** — ein reiner Doku-Schnitt ohne
 Codeänderung. Er holt nach, was bei 0.4.3 liegen blieb: die im Paket
 mitgelieferte `README.md` nannte im ausgelieferten `.deb` weiter `0.4.2` als
 aktuellen Stand, weil die Doku erst nach dem Paketbau nachgezogen wurde. Genau

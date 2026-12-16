@@ -1,5 +1,16 @@
 # Release-Checkliste
 
+## 0.4.5 · 16.12.2026
+
+Die Paketjobs liefern `kodimans-panel-deb` (AMD64) und
+`kodimans-panel-deb-arm64` (ARM64). Beide getesteten Pakete mit derselben
+Version im APT-Repository und im GitHub-Release veröffentlichen. Die
+gemeinsame Datei `SHA256SUMS` muss beide Paketnamen enthalten.
+Anschließend den Workflow `test-published-apt.yml` auf beiden Architekturen
+ausführen und die Aktualisierung von 0.4.4 prüfen.
+
+## Frühere Versionen
+
 > **0.4.4 ist veröffentlicht** (6.12.2026): ein reiner Doku-Schnitt ohne
 > Codeänderung. Die `README.md` im ausgelieferten 0.4.3-`.deb` nannte im
 > Roadmap-Abschnitt noch `0.4.2` als aktuellen Stand, weil der Nachzug damals
@@ -61,7 +72,7 @@
 > Knopf, `/audit`) sind am 6.12.2026 auf der VM gefahren. Die Abschnitte unten
 > beschreiben den Weg dorthin und 0.3.8 als den Stand davor.
 
-Stand: **0.4.4 veröffentlicht** (6.12.2026: reine Doku — die mitgelieferte
+Rückblick auf **0.4.4** (6.12.2026: reine Doku — die mitgelieferte
 `README.md` nennt wieder den veröffentlichten Stand, nachdem die 0.4.3 im Paket
 noch `0.4.2` als aktuell auswies). Der Tag-Lauf `47637755833` ist mit **11 von
 11 Jobs grün** (`rustfmt`, `clippy`, `msrv`, `secret scan (gitleaks)`,
