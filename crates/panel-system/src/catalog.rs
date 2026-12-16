@@ -77,8 +77,10 @@ pub const APPS: &[App] = &[
     App {
         slug: "nginx",
         title: "nginx",
-        summary: "Webserver mit eigener Startseite; die Dateien liegen im \
-                  Datenverzeichnis des Panels unter `docker/<name>/1`.",
+        summary: "Optionaler nginx-Webserver im Docker-Container. Das Panel nutzt \
+                  bereits den auf dem Server installierten nginx und benötigt \
+                  diesen Container nicht. Die Dateien der Startseite liegen im \
+                  Datenverzeichnis des Panels unter docker/<name>/1.",
         image: "nginx",
         tag: Some("alpine"),
         ports: &["127.0.0.1:8080:80"],
