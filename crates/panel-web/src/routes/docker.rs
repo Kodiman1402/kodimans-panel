@@ -144,7 +144,7 @@ async fn render(
     let log = if id.is_empty() {
         None
     } else {
-        match state::call(
+        let lines = match state::call(
             state,
             &Request::DockerLogs {
                 id: id.to_string(),
@@ -153,7 +153,7 @@ async fn render(
         )
         .await
         {
-            Ok(IpcResponse::DockerLogs { lines }) => Some((id.to_string(), lines)),
+            Ok(IpcResponse::DockerLogs { lines }) => Some(lines),
             // The log is a convenience: a failure must not hide the list.
             Ok(other) => {
                 tracing::warn!(?other, "unexpected DockerLogs response");
@@ -163,7 +163,8 @@ async fn render(
                 tracing::warn!(error = %error.message(), "cannot read the container log");
                 None
             }
-        }
+        };
+        Some(view::DockerLog { id, lines })
     };
 
     html(
@@ -171,8 +172,7 @@ async fn render(
         view::docker_page(
             &page,
             &report,
-            log.as_ref()
-                .map(|(id, lines)| (id.as_str(), lines.as_slice())),
+            log,
             session.can_write(),
             session.is_admin(),
             flash.as_ref(),

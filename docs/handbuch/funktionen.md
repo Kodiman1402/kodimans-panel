@@ -23,7 +23,7 @@ Debian-Paket mit zwei gehärteten systemd-Units und getrennten Benutzern.
 
 Die Kurzfassung — **jede Route, jedes Limit und jeder Sonderfall steht in
 [`docs/FUNKTIONEN.md`](../FUNKTIONEN.md)**, der ausführlichen Liste mit
-Befehl und Grenzwert je Punkt. Stand 0.4.5:
+Befehl und Grenzwert je Punkt. Stand 0.4.6:
 
 * **Fundament:** `paneld` (privilegiert, nur Unix-Socket `0600` + Token, kein
   Netzwerk-Listener, typisierte Allowlist-Operationen, ausgehend nur HTTPS zur
@@ -75,7 +75,7 @@ Befehl und Grenzwert je Punkt. Stand 0.4.5:
   Scope `read`, `401`/`403` als `{"error": …}` statt als Loginseite. Für ein
   Dashboard oder einen Cron-Job, ohne HTML zu parsen; einen Schreibweg gibt es
   bewusst nicht.
-* **Docker:** Container (Start/Stopp/Löschen, Anlegen nur aus Vorlagen), Images,
+* **Docker:** [Container-Logs und Katalog](container.md), Container (Start/Stopp/Löschen, Anlegen nur aus Vorlagen), Images,
   Volumes und Netzwerke, Registry-Zugänge, Daemon-Einstellungen, Compose-Stapel
   aus `panel.toml`.
 * **`panelctl`:** `doctor`, `ping`, `uptime`, `config`, `render`, `nginx-test`,

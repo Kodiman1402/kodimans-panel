@@ -1,5 +1,10 @@
 # Release-Checkliste
 
+## 0.4.6 · 16.12.2026
+
+Der Linux-Test prüft beide Logkanäle eines kurzlebigen Docker-Containers.
+Der APT-Test aktualisiert auf beiden Architekturen von 0.4.5 auf 0.4.6.
+
 ## 0.4.5 · 16.12.2026
 
 Die Paketjobs liefern `kodimans-panel-deb` (AMD64) und

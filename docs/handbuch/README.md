@@ -10,6 +10,7 @@
 | Funktionen | [Überblick](funktionen.md) · [Vollständige Funktionsliste](../FUNKTIONEN.md) |
 | Einstellungen | [Konfiguration](konfiguration.md) · [Beispieldatei](../../panel.toml.example) |
 | Websites | [Sites, Kommandozeile und Zertifikate](bedienung.md) · [ZIP-Upload und Git-Webhooks](deploy.md) |
+| Container | [Logs, Images und Docker Compose](container.md) |
 | Sicherheit | [Sicherheitsmodell](sicherheit.md) · [Sicherheitsleitfaden](../SECURITY.md) |
 
 ## Entwicklung und Planung

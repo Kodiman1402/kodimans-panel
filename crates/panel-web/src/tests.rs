@@ -2867,6 +2867,12 @@ fn fake_handler(recorded: Recorded, mode: FakeMode) -> Handler {
             Request::UpdateStatus | Request::UpdateStart { .. } | Request::UpdateRefresh => {
                 IpcResponse::Update(update_report(mode))
             }
+            Request::DockerLogs { id, .. } if id == "deadbeef" => {
+                IpcResponse::Error(RpcError::new("io", "Docker log error"))
+            }
+            Request::DockerLogs { id, .. } if id == "abc123" => {
+                IpcResponse::DockerLogs { lines: vec![] }
+            }
             Request::DockerLogs { .. } => IpcResponse::DockerLogs {
                 lines: vec![
                     "2026-12-01T03:00:00Z listening on :80".into(),
@@ -17357,13 +17363,27 @@ async fn the_docker_page_shows_containers_and_the_allowlist() {
     assert!(!html.contains("<script>alert(5)</script>"), "{html}");
     assert!(html.contains("&lt;script&gt;alert(5)"), "{html}");
 
-    // The log view escapes what the container printed.
+    // The fragment jumps to the log, before the (potentially long) catalog.
+    assert!(html.contains(r#"href="/docker?id=a1b2c3d4e5f6#container-log""#));
     let response = send(&app, get_with("/docker?id=a1b2c3d4e5f6", &cookie)).await;
     assert_eq!(response.status(), 200);
     let html = body_text(response).await;
+    assert!(html.find(r#"id="container-log""#).unwrap() < html.find("/docker/create").unwrap());
+    assert!(html.contains(r#"method="get" action="/docker#container-log""#));
     assert!(html.contains("listening on :80"), "{html}");
     assert!(!html.contains("<script>alert(6)</script>"), "{html}");
     assert!(html.contains("&lt;script&gt;alert(6)"), "{html}");
+
+    for (id, message) in [
+        ("abc123", "Keine Logeinträge"),
+        ("deadbeef", "Das Container-Log konnte nicht gelesen werden"),
+    ] {
+        let response = send(&app, get_with(&format!("/docker?id={id}"), &cookie)).await;
+        assert_eq!(response.status(), 200);
+        let html = body_text(response).await;
+        assert!(html.contains(message), "{html}");
+        assert!(html.contains("a1b2c3d4e5f6"), "{html}");
+    }
 
     daemon.abort();
 }

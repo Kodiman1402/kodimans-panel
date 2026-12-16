@@ -453,6 +453,58 @@ impl CommandRunner {
     }
 }
 
+// Docker forwards the container's stderr separately. Both descriptors must
+// share a pipe so mixed output stays in order, even when stdout is empty.
+fn log_output(mut command: Command) -> Result<String> {
+    use std::collections::VecDeque;
+    use std::io::{self, Read};
+
+    // Leave room for JSON escaping in the 1 MiB IPC frame, even when one
+    // log line is huge. Drain both streams before waiting for the CLI.
+    const LIMIT: usize = 128 * 1024;
+    let bin = PathBuf::from(command.get_program());
+    let io_err = |err| SystemError::io(&bin, err);
+    let (mut reader, writer) = io::pipe().map_err(io_err)?;
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(writer.try_clone().map_err(io_err)?)
+        .stderr(writer)
+        .spawn()
+        .map_err(io_err)?;
+    drop(command); // close the parent's writers before reading to EOF
+    let mut tail = VecDeque::new();
+    let mut chunk = [0; 8192];
+    let mut truncated = false;
+    let result = loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                let excess = (tail.len() + n).saturating_sub(LIMIT);
+                truncated |= excess > 0;
+                tail.drain(..excess);
+                tail.extend(&chunk[..n]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => break Err(err),
+        }
+    };
+    drop(reader);
+    let status = child.wait().map_err(io_err)?;
+    result.map_err(io_err)?;
+    let text = String::from_utf8_lossy(tail.make_contiguous());
+    if !status.success() {
+        return Err(SystemError::Command {
+            cmd: format!("{} logs", bin.display()),
+            stderr: text.trim().to_owned(),
+        });
+    }
+    Ok(if truncated {
+        format!("… [Ausgabe gekürzt] {text}")
+    } else {
+        text.into_owned()
+    })
+}
+
 impl Runner for CommandRunner {
     fn version(&self) -> Result<String> {
         self.run(&["version", "--format", "{{.Server.Version}}"])
@@ -471,8 +523,11 @@ impl Runner for CommandRunner {
     }
 
     fn logs(&self, id: &str, lines: u32) -> Result<String> {
-        let count = format!("{lines}");
-        self.run(&["logs", "--tail", &count, id])
+        let mut command = Command::new(&self.bin);
+        command
+            .args(["logs", "--tail", &lines.to_string(), id])
+            .env("LANG", "C");
+        log_output(command)
     }
 
     fn act(&self, id: &str, action: Action) -> Result<()> {
@@ -2516,6 +2571,31 @@ mod tests {
     fn without_an_allowlist_acting_is_impossible() {
         let docker = Docker::new(&config(&[])).with_runner(Box::new(Stub::new(PS)));
         assert!(docker.act("a1b2c3d4e5f6", Action::Start).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a disposable Docker container from the Linux CI job"]
+    fn docker_cli_reads_real_container_logs() {
+        let id = std::env::var("PANEL_TEST_LOG_CONTAINER").unwrap();
+        assert!(valid_id(&id));
+        let text = CommandRunner::new("docker").logs(&id, 100).unwrap();
+        assert!(text.lines().any(|line| line == "panel-stdout"));
+        assert!(text.lines().any(|line| line == "panel-stderr"));
+    }
+
+    #[test]
+    fn container_logs_merge_streams_and_keep_the_tail() {
+        let run = |script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            log_output(command)
+        };
+        assert_eq!(run("echo only >&2").unwrap(), "only\n");
+        assert_eq!(run("echo a; echo b >&2; echo c").unwrap(), "a\nb\nc\n");
+        assert!(run("echo failure >&2; exit 1").is_err());
+        let long = run("printf '%150000s' x; echo end >&2").unwrap();
+        assert!(long.starts_with("… [Ausgabe gekürzt]"));
+        assert!(long.ends_with("xend\n"));
     }
 
     #[test]

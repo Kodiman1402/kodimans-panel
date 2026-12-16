@@ -396,6 +396,11 @@ const CSS: &str = r#"
   .auth-main footer { border: 0; padding-top: 1.4rem; }
   .grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
           margin: 1.25rem 0; }
+  .docker-guides { grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+                   align-items: start; overflow-wrap: anywhere; }
+  .docker-guides form { display: flex; flex-wrap: wrap; align-items: center;
+                        justify-content: space-between; gap: .4rem; margin-top: .6rem; }
+  .docker-guides form p { margin: 0; }
   /* Card like aaPanel: header strip with a hairline, body inside. The negative
      margins make the heading span the full card width. */
   .card { background: var(--surface); border: 1px solid var(--line); border-radius: 8px;
@@ -470,6 +475,12 @@ const CSS: &str = r#"
   a.danger:hover { text-decoration: underline; }
   a.plain { color: var(--link); text-decoration: none; }
   a.plain:hover { text-decoration: underline; }
+  .container-actions { display: flex; flex-wrap: wrap; gap: .35rem; }
+  .log-button { display: inline-flex; align-items: center; padding: .4rem .85rem;
+                font-weight: 600; border: 1px solid var(--link); color: var(--link);
+                border-radius: 6px; text-decoration: none; }
+  .log-button:hover, .log-button:focus-visible { background: var(--link); color: var(--bg); }
+  #container-log { scroll-margin-top: 1rem; min-width: 0; overflow-wrap: anywhere; }
   .pager { display: flex; gap: 1rem; font-size: .8rem; margin: .75rem 0; }
   .pager:empty { display: none; }
   .tabs { display: flex; gap: 1rem; font-size: .85rem; margin: .75rem 0 0; }
@@ -11993,6 +12004,12 @@ pub fn remote_backups_failed(page: &Page<'_>, message: &str) -> String {
 /// `DOCKER_LOG_LINES` is the tail the page asks for; the daemon clamps it.
 pub const DOCKER_LOG_LINES: u32 = 100;
 
+pub struct DockerLog<'a> {
+    pub id: &'a str,
+    /// None means the request failed. An empty vector is a successful read.
+    pub lines: Option<Vec<String>>,
+}
+
 /// What the create form shows after a failed submit.
 ///
 /// Only the three values the browser may send; a rejected submit must not lose
@@ -12008,7 +12025,7 @@ pub struct DockerDraft {
 pub fn docker_page(
     page: &Page<'_>,
     report: &DockerReport,
-    log: Option<(&str, &[String])>,
+    log: Option<DockerLog<'_>>,
     can_write: bool,
     is_admin: bool,
     flash: Option<&Flash<'_>>,
@@ -12052,23 +12069,26 @@ pub fn docker_page(
     };
 
     let log_block = match log {
-        Some((id, lines)) => {
-            if lines.is_empty() {
-                format!(
-                    "<section class=\"card\"><h2>Log</h2><p class=\"muted\">Keine Ausgabe für \
-                     <code>{}</code>.</p><p><a class=\"plain\" href=\"/docker\">Schließen</a></p>\
-                     </section>",
-                    esc(id)
-                )
-            } else {
-                format!(
-                    "<section class=\"card\"><h2>Log <code>{}</code></h2>\
-                     <pre class=\"logs\">{}</pre>\
-                     <p><a class=\"plain\" href=\"/docker\">Schließen</a></p></section>",
-                    esc(id),
-                    esc(&lines.join("\n"))
-                )
-            }
+        Some(DockerLog { id, lines }) => {
+            let name = report
+                .containers
+                .iter()
+                .find(|c| c.id == id)
+                .map_or(id, |c| c.name.as_str());
+            let content = match lines.as_deref() {
+                None => r#"<div class="alert" role="alert">Das Container-Log konnte nicht gelesen werden. Prüfe, ob der Container noch existiert und der Docker-Logging-Treiber das Lesen unterstützt.</div>"#.to_string(),
+                Some([]) => r#"<p class="muted">Keine Logeinträge. Docker liefert für diesen Container aktuell keine Ausgabe auf stdout oder stderr.</p>"#.to_string(),
+                Some(lines) => format!(r#"<pre class="logs">{}</pre>"#, esc(&lines.join("\n"))),
+            };
+            format!(
+                r#"<section class="card" id="container-log" tabindex="-1"><h2>Log · <code>{}</code></h2>
+<div class="row-actions"><form class="inline" method="get" action="/docker#container-log">
+<input type="hidden" name="id" value="{}"><button type="submit">Aktualisieren</button></form>
+<a class="plain" href="/docker">Schließen</a></div>
+{content}</section>"#,
+                esc(name),
+                esc(id),
+            )
         }
         None => String::new(),
     };
@@ -12092,7 +12112,7 @@ pub fn docker_page(
     } else if report.templates.is_empty() && report.catalog.is_empty() {
         docker_missing_form()
     } else {
-        docker_create(report, &csrf, draft, !report.allowed_prefixes.is_empty())
+        docker_create(report, &csrf, draft, is_admin)
     };
 
     let prefixes = if report.allowed_prefixes.is_empty() {
@@ -12121,8 +12141,8 @@ pub fn docker_page(
 {flash}
 {alert}
 <section class="card"><h2>Container</h2>{state}</section>
-{create}
 {log_block}
+{create}
 {images}
 {inventory}
 {disk}
@@ -12417,8 +12437,9 @@ fn docker_create(
     report: &DockerReport,
     csrf: &str,
     draft: Option<&DockerDraft>,
-    may_create: bool,
+    is_admin: bool,
 ) -> String {
+    let may_create = !report.allowed_prefixes.is_empty();
     let draft = draft.cloned().unwrap_or_default();
     let prefix = report.allowed_prefixes.first().cloned().unwrap_or_default();
 
@@ -12450,10 +12471,11 @@ fn docker_create(
     } else {
         format!(
             "<section class=\"card\"><h2>Katalog des Panels</h2>\
-             <p class=\"muted\">Diese Apps bringt das Panel mit: kein Eintrag in \
-             <code>panel.toml</code>, keine Zugangsdaten, nur zustandslose Images. Ein Klick \
-             legt den Container an und startet ihn.</p></section><div class=\"grid\">{}</div>",
-            cards(&report.catalog)
+             <p class=\"muted\">„Installieren“ legt den Container an und startet ihn. \
+             Weitere Anwendungen mit eigener Einrichtung findest du darunter.</p></section>\
+             <div class=\"grid\">{}</div>{}",
+            cards(&report.catalog),
+            docker_guides(csrf, is_admin)
         )
     };
 
@@ -12472,6 +12494,86 @@ fn docker_create(
          <p class=\"muted\">Das Formular wählt nur Vorlage, Name und Tag. \
          <code>exec</code> und eigene Images bleiben der Shell.</p>{hint}</section>\
          {configured}{shipped}"
+    )
+}
+
+/// These applications need onboarding, multiple services or a separate runtime.
+/// Only ordinary images go through the existing admin-only pull endpoint.
+fn docker_guides(csrf: &str, is_admin: bool) -> String {
+    let image = |reference: &str| {
+        let label = format!(r#"<code>{reference}</code>"#);
+        if !is_admin {
+            return format!("<p>{label}</p>");
+        }
+        format!(
+            r#"<form method="post" action="/docker/image/pull">
+<input type="hidden" name="csrf" value="{csrf}">
+<input type="hidden" name="reference" value="{reference}">
+<p>{label}</p><button type="submit" aria-label="{reference} laden">Image laden</button></form>"#
+        )
+    };
+    let link = |url: &str, text: &str| {
+        format!(
+            r#"<a class="plain" href="{url}" target="_blank" rel="noopener noreferrer">{text}</a>"#
+        )
+    };
+    let pull_hint = if is_admin {
+        "„Image laden“ lädt die Dateien auf den Server. Starte die Einrichtung anschließend über die verlinkte Anleitung."
+    } else {
+        "Nur Administratoren können Images laden."
+    };
+    format!(
+        r##"<section class="card"><h2>Weitere Anwendungen im Katalog</h2>
+<p class="muted">Linux auf AMD64 und ARM64 (Raspberry Pi mit 64-Bit-System). Docker wählt beim Laden die passende Architektur. {pull_hint}</p></section>
+<div class="grid docker-guides">
+<article class="card"><h2>Dockhand</h2>
+<p>Docker-Verwaltung mit Weboberfläche auf Port 3000. Richte den Datenordner und die Verbindung zum Docker-Host nach Anleitung ein. Das Panel gibt den Docker-Socket nicht automatisch frei.</p>
+<p>{dockhub} · {dockdocs}</p>{dock}</article>
+<article class="card"><h2>OpenClaw</h2>
+<p>Richte das Gateway und die Anmeldung mit dem Docker-Setup von OpenClaw ein. Wähle dafür das Docker-Hub-Image über <code>OPENCLAW_IMAGE</code>.</p>
+<p>{clawhub} · {clawdocs}</p>{claw}</article>
+<article class="card"><h2>Hermes</h2>
+<p>Gateway, Dashboard und Sandbox gehören zusammen. Verwende die Compose-Datei von mwaeckerlin und richte die Zugangsdaten separat ein. Die Sandbox benötigt erweiterte Rechte.</p>
+<p>{hermeshub} · {hermesdocs} · {yaml}</p>{gateway}{dashboard}{sandbox}</article>
+<article class="card"><h2>Docker Agent</h2>
+<p>Sandbox-Kit für Docker Sandboxes. Prüfe zuerst, ob die Sandbox-Laufzeit auf deinem Host unterstützt wird. Die Image-Architektur allein genügt dafür nicht.</p>
+<p><code>sbx/docker-agent:latest</code></p>
+<p>{agent} · {sbx}</p></article>
+<article class="card"><h2>Docker Compose</h2>
+<p>Das Compose-Plugin verwaltet mehrere Dienste. Prüfe die Installation mit <code>docker compose version</code>. Das Panel erzeugt eigene Stapel aus <code>panel.toml</code>.</p>
+<p><a class="plain" href="#stacks">Zu den Compose-Stapeln</a></p>
+<p>{compose} · {plugin}</p></article></div>"##,
+        dockhub = link("https://hub.docker.com/r/fnsys/dockhand/tags", "Docker Hub"),
+        dockdocs = link("https://dockhand.pro/manual/", "Einrichtung"),
+        dock = image("fnsys/dockhand:latest"),
+        clawhub = link(
+            "https://hub.docker.com/r/openclaw/openclaw/tags",
+            "Docker Hub"
+        ),
+        clawdocs = link("https://docs.openclaw.ai/install/docker", "Einrichtung"),
+        claw = image("openclaw/openclaw:latest"),
+        hermeshub = link(
+            "https://hub.docker.com/r/mwaeckerlin/hermes/tags",
+            "Docker Hub"
+        ),
+        hermesdocs = link(
+            "https://github.com/mwaeckerlin/hermes#readme",
+            "Einrichtung"
+        ),
+        yaml = link(
+            "https://github.com/mwaeckerlin/hermes/blob/master/docker-compose.yml",
+            "Compose-Datei"
+        ),
+        gateway = image("mwaeckerlin/hermes:gateway"),
+        dashboard = image("mwaeckerlin/hermes:dashboard"),
+        sandbox = image("mwaeckerlin/hermes:sandbox"),
+        agent = link("https://hub.docker.com/r/sbx/docker-agent", "Sandbox-Kit"),
+        sbx = link("https://docs.docker.com/ai/sandboxes/", "Docker Sandboxes"),
+        compose = link("https://docs.docker.com/compose/", "Dokumentation"),
+        plugin = link(
+            "https://docs.docker.com/compose/install/linux/",
+            "Linux-Installation"
+        ),
     )
 }
 
@@ -13171,7 +13273,7 @@ fn docker_row(csrf: &str, container: &DockerContainerReport, can_write: bool) ->
         "<tr><td><code>{name}</code><br><span class=\"muted\"><code>{id}</code></span></td>\
          <td><code>{image}</code></td><td class=\"{state_class}\">{status}</td>\
          <td>{usage}</td><td><code>{ports}</code></td>\
-         <td><a class=\"plain\" href=\"/docker?id={id}\">Log</a>{buttons}{remove}</td></tr>",
+         <td><div class=\"container-actions\"><a class=\"log-button\" href=\"/docker?id={id}#container-log\">Log</a>{buttons}{remove}</div></td></tr>",
         id = esc(&container.id),
         image = esc(&container.image),
         status = esc(&container.status),
@@ -15844,7 +15946,10 @@ mod tests {
         let html = docker_page(
             &page(),
             &report,
-            Some(("a1b2c3d4e5f6", &lines)),
+            Some(DockerLog {
+                id: "a1b2c3d4e5f6",
+                lines: Some(lines),
+            }),
             true,
             true,
             None,
@@ -16054,6 +16159,23 @@ mod tests {
 
         let html = docker_page(&page(), &report, None, true, true, None, None, None);
         assert!(html.contains("Katalog des Panels"), "{html}");
+        for reference in [
+            "fnsys/dockhand:latest",
+            "openclaw/openclaw:latest",
+            "mwaeckerlin/hermes:gateway",
+            "mwaeckerlin/hermes:dashboard",
+            "mwaeckerlin/hermes:sandbox",
+        ] {
+            assert!(panel_system::docker::valid_reference(reference));
+            assert!(html.contains(&format!(r#"name="reference" value="{reference}""#)));
+        }
+        assert!(html.contains("https://hub.docker.com/r/sbx/docker-agent"));
+        assert!(html.contains("https://docs.docker.com/compose/"));
+        assert!(!html.contains(r#"name="reference" value="sbx/"#));
+        assert!(!html.contains("mwaeckerlin/hermes:latest"));
+        let operator = docker_page(&page(), &report, None, true, false, None, None, None);
+        assert!(operator.contains("fnsys/dockhand:latest"));
+        assert!(!operator.contains(r#"action="/docker/image/pull""#));
         // The origin is visible: a shipped app is not a template the operator
         // wrote, and the card says which one it is.
         assert!(

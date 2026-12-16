@@ -114,6 +114,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-targets
+      - name: Read both streams of a real Docker container
+        run: |
+          set -euo pipefail
+          id=$(docker run -d --network none alpine:3.22 sh -c 'echo panel-stdout; echo panel-stderr >&2')
+          trap 'docker rm -f "$id"' EXIT
+          test "$(docker wait "$id")" = 0
+          PANEL_TEST_LOG_CONTAINER="$id" cargo test --locked -p panel-system --lib docker_cli_reads_real_container_logs -- --ignored
 
   # The declared `rust-version` (workspace Cargo.toml) is a promise to everyone
   # building from source, so it is checked with exactly that toolchain. Warnings
