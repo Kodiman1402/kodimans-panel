@@ -345,12 +345,14 @@ const CSS: &str = r#"
      192 im Original, damit bleibt nichts verzerrt. */
   .brand-logo { display: block; height: 4.5rem; width: auto;
                 filter: drop-shadow(0 .3rem .55rem rgba(0, 0, 0, .5)); }
-  /* Der Spendenlink: eine ruhige Kapsel, die erst beim Zeigen grün wird. */
-  .brand-kofi { font-size: .7rem; font-weight: 600; letter-spacing: .04em;
+  .brand-links { display: grid; grid-template-columns: repeat(2, 1fr); gap: .35rem;
+                 text-align: center; }
+  .brand-kofi { grid-column: 1 / -1; }
+  .brand-links a { font-size: .7rem; font-weight: 600; letter-spacing: .04em;
                 color: var(--muted); text-decoration: none; padding: .15rem .65rem;
                 border: 1px solid var(--line); border-radius: 999px;
                 background: rgba(255, 255, 255, .02); }
-  .brand-kofi:hover { color: #fff; border-color: var(--accent); }
+  .brand-links a:hover, .brand-links a:focus-visible { color: #fff; border-color: var(--accent); }
   .sidenav { flex: 1; overflow-y: auto; padding: .4rem .55rem .8rem; }
   .nav-group { font-size: .65rem; text-transform: uppercase; letter-spacing: .09em;
                color: #6f7987; padding: .85rem .55rem .3rem; }
@@ -520,10 +522,8 @@ const CSS: &str = r#"
                border-bottom: 1px solid var(--line); }
     .sidenav { display: flex; flex-wrap: wrap; gap: .15rem; }
     .nav-group { display: none; }
-    /* Der Kopf wird zur Kopfzeile: Name, Bild und Spendenlink stehen nebenein-
-       ander, statt die halbe Fensterhöhe zu belegen. */
-    .brand { grid-auto-flow: column; justify-content: start; justify-items: start;
-             align-items: center; column-gap: .6rem; row-gap: 0; text-align: left;
+    .brand { display: flex; flex-wrap: wrap; justify-content: center;
+             align-items: center; gap: .6rem; text-align: left;
              padding: .55rem .9rem; }
     .brand-logo { height: 2.4rem; }
     .content { padding: 0 .9rem .9rem; }
@@ -533,14 +533,15 @@ const CSS: &str = r#"
 fn shell(page: &Page<'_>, body: &str) -> String {
     let title = esc(page.title);
     let profile = esc(page.profile);
-    // Kopf der Seitenleiste (und der zentrierten Karte auf `/login`): Name und
-    // Profil oben, darunter das Maskottchen, darunter der Weg zur Spendendose —
-    // in dieser Reihenfolge bestellt. Das Bild ist eine Konstante aus dem
-    // Binary (`brand`), `noreferrer` verrät Ko-fi nicht, woher der Besuch kam.
+    // Gemeinsamer Kopf für Seitenleiste, Login und Ersteinrichtung.
     let brand = format!(
         r#"<span class="brand-text">Kodimans Server Panel<small>Profil {profile}</small></span>
 <img class="brand-logo" src="/brand/icon.png" alt="Kodiman, das Maskottchen des Panels" width="147" height="192">
-<a class="brand-kofi" href="https://ko-fi.com/kodimanhimself" rel="noopener noreferrer">Auf Ko-fi unterstützen</a>"#
+<div class="brand-links">
+<a class="brand-kofi" href="https://ko-fi.com/kodimanhimself" target="_blank" rel="noopener noreferrer">Auf Ko-fi unterstützen</a>
+<a href="https://website.kodiman.uk/" target="_blank" rel="noopener noreferrer">Webseite</a>
+<a href="https://t.me/Kodiman" target="_blank" rel="noopener noreferrer">Telegram</a>
+</div>"#
     );
     let footer = format!(
         r#"<footer>Kodimans Server Panel {version} · Profil {profile}<br>
@@ -13580,6 +13581,25 @@ mod tests {
         assert_eq!(esc("demo"), "demo");
     }
 
+    fn assert_brand_links(html: &str) {
+        let links = html
+            .split_once(r#"<div class="brand-links">"#)
+            .unwrap()
+            .1
+            .split_once("</div>")
+            .unwrap()
+            .0;
+        for (url, label) in [
+            ("https://ko-fi.com/kodimanhimself", "Auf Ko-fi unterstützen"),
+            ("https://website.kodiman.uk/", "Webseite"),
+            ("https://t.me/Kodiman", "Telegram"),
+        ] {
+            assert!(links.contains(&format!(
+                r#"href="{url}" target="_blank" rel="noopener noreferrer">{label}</a>"#
+            )));
+        }
+    }
+
     #[test]
     fn the_brand_shows_the_mascot_and_the_donation_link() {
         let html = dashboard(
@@ -13594,9 +13614,7 @@ mod tests {
         assert!(html.contains(
             r#"<img class="brand-logo" src="/brand/icon.png" alt="Kodiman, das Maskottchen des Panels""#
         ));
-        assert!(html.contains(
-            r#"<a class="brand-kofi" href="https://ko-fi.com/kodimanhimself" rel="noopener noreferrer">"#
-        ));
+        assert_brand_links(&html);
         // The tab carries the same picture; the old letter box is gone.
         assert!(html.contains(r#"<link rel="icon" type="image/png" href="/brand/icon.png">"#));
         assert!(!html.contains(r#"class="logo""#));
@@ -13618,7 +13636,7 @@ mod tests {
 
         assert!(html.contains(r#"src="/brand/icon.png""#));
         assert!(html.contains("Kodimans Server Panel<small>Profil panel</small>"));
-        assert!(html.contains(r#"href="https://ko-fi.com/kodimanhimself""#));
+        assert_brand_links(&html);
     }
 
     #[test]
