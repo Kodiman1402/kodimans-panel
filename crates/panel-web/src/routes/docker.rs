@@ -13,7 +13,7 @@ use axum::Form;
 use panel_ipc::{Request, Response as IpcResponse, ServiceAction, StackVerb};
 use serde::Deserialize;
 
-use crate::http::{html, internal_error, redirect};
+use crate::http::{forbidden, html, internal_error, redirect};
 use crate::routes::{audit, guard_write, page_for};
 use crate::state::{self, AppState, DaemonError, SharedState};
 use crate::view::{self, Flash, Nav};
@@ -115,6 +115,19 @@ fn flash(query: &PageQuery) -> Option<Flash<'static>> {
     }
 }
 
+/// Never pass an arbitrary Docker selector from a non-admin to the daemon.
+fn public_log_id<'a>(report: &'a panel_ipc::DockerReport, id: &str) -> Option<&'a str> {
+    let mut matches = report.containers.iter().filter(|c| c.id == id);
+    let container = matches.next()?;
+    if !report.available
+        || matches.next().is_some()
+        || panel_system::docker::admin_only_logs(&container.name)
+    {
+        return None;
+    }
+    Some(&container.id)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn render(
     state: &AppState,
@@ -144,6 +157,13 @@ async fn render(
     let log = if id.is_empty() {
         None
     } else {
+        let id = if session.is_admin() {
+            id
+        } else if let Some(id) = public_log_id(&report, id) {
+            id
+        } else {
+            return forbidden();
+        };
         let lines = match state::call(
             state,
             &Request::DockerLogs {

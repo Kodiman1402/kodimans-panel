@@ -12061,7 +12061,7 @@ pub fn docker_page(
     } else {
         let mut rows = String::new();
         for container in &report.containers {
-            rows.push_str(&docker_row(&csrf, container, can_write));
+            rows.push_str(&docker_row(&csrf, container, can_write, is_admin));
         }
         format!(
             "<p class=\"muted\">{} Container{}</p><table><thead><tr><th>Name</th><th>Image</th>\
@@ -13240,8 +13240,21 @@ stehen. Ohne Änderung passiert nichts — ein Neustart ohne Grund stoppt nur Co
 }
 
 /// One container row with its buttons.
-fn docker_row(csrf: &str, container: &DockerContainerReport, can_write: bool) -> String {
+fn docker_row(
+    csrf: &str,
+    container: &DockerContainerReport,
+    can_write: bool,
+    is_admin: bool,
+) -> String {
     let name = esc(&container.name);
+    let log_button = if is_admin || !panel_system::docker::admin_only_logs(&container.name) {
+        format!(
+            r#"<a class="log-button" href="/docker?id={}#container-log">Log</a>"#,
+            esc(&container.id)
+        )
+    } else {
+        String::new()
+    };
     let state_class = if container.running() { "ok" } else { "warn" };
 
     let buttons = if !can_write || !container.actionable {
@@ -13295,7 +13308,7 @@ fn docker_row(csrf: &str, container: &DockerContainerReport, can_write: bool) ->
         "<tr><td><code>{name}</code><br><span class=\"muted\"><code>{id}</code></span></td>\
          <td><code>{image}</code></td><td class=\"{state_class}\">{status}</td>\
          <td>{usage}</td><td><code>{ports}</code></td>\
-         <td><div class=\"container-actions\"><a class=\"log-button\" href=\"/docker?id={id}#container-log\">Log</a>{buttons}{remove}</div></td></tr>",
+         <td><div class=\"container-actions\">{log_button}{buttons}{remove}</div></td></tr>",
         id = esc(&container.id),
         image = esc(&container.image),
         status = esc(&container.status),

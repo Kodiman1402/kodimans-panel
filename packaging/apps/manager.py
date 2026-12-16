@@ -151,7 +151,7 @@ def devices(state, request=None):
         return []
     result = command(cli + ["list", "--json"], 20, True)
     if result.returncode:
-        return []
+        raise ValueError("device list unavailable")
     data = json.loads(result.stdout)
     return [row["requestId"] for row in data.get("pending", [])
             if UUID.fullmatch(str(row.get("requestId", "")))][:12]
@@ -175,7 +175,7 @@ def report(state):
     result = {k: cfg[k] for k in PUBLIC if k in cfg}
     if cfg and not busy:
         if not probe(state.name, cfg["port"]):
-            message += " Die Weboberfläche antwortet momentan nicht."
+            message = message.replace(" Die Weboberfläche antwortet.", "") + " Die Weboberfläche antwortet momentan nicht."
         elif state.name == "openclaw":
             try:
                 result["pairing"] = devices(state)

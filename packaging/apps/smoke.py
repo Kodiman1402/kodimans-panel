@@ -16,7 +16,15 @@ cfg = dict(app=app, port=17895, bind="127.0.0.1", provider="openai", model="gpt-
 
 
 def invoke(verb):
-    proc = subprocess.run(["python3", "-I", "-B", "/usr/lib/kodimans-panel/apps/manager.py",
+    wrapper = []
+    if verb == "install":
+        wrapper = ["systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+                   "-p", "ProtectSystem=strict", "-p", "ProtectHome=yes",
+                   "-p", "NoNewPrivileges=yes", "-p", "PrivateDevices=yes",
+                   "-p", "ReadWritePaths=/var/lib/paneld", "-p", "RestrictNamespaces=yes",
+                   "-p", "SystemCallFilter=@system-service",
+                   "-p", "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK"]
+    proc = subprocess.run(wrapper + ["python3", "-I", "-B", "/usr/lib/kodimans-panel/apps/manager.py",
                            verb, app, "web-"], input=json.dumps(cfg), text=True, stdout=subprocess.PIPE)
     assert cfg["password"] not in proc.stdout
     assert not cfg["api_key"] or cfg["api_key"] not in proc.stdout
@@ -44,6 +52,6 @@ try:
             ["ps", "--services", "--status", "running"], text=True).split()
         assert len(services) == (3 if app == "hermes" else 1), services
         if app == "openclaw":
-            assert "pairing" in result
+            assert "pairing" in result, result["message"]
 finally:
     subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}} {{.Status}}"])

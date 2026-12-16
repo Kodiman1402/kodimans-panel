@@ -282,6 +282,7 @@ enum FakeMode {
     RemoteLocked,
     /// Three containers, one of them inside the allowlist.
     Docker,
+    DockerApps,
     /// No docker daemon: the page says so.
     NoDocker,
     /// `ProtectStatus` works, `ProtectEnable` refuses the request.
@@ -2854,6 +2855,12 @@ fn fake_handler(recorded: Recorded, mode: FakeMode) -> Handler {
                     message: "Test <script>status</script>".into(),
                     ..Default::default()
                 }),
+            Request::DockerStatus if mode == FakeMode::DockerApps => {
+                let mut report = docker_report(mode);
+                report.containers[1].name = "shop-ksp-dockhand-init".into();
+                report.containers.push(report.containers[2].clone());
+                IpcResponse::Docker(report)
+            }
             Request::DockerStatus
             | Request::DockerAction { .. }
             | Request::DockerCreate { .. }
@@ -17390,6 +17397,47 @@ async fn the_docker_page_shows_containers_and_the_allowlist() {
         assert!(html.contains("a1b2c3d4e5f6"), "{html}");
     }
 
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn app_logs_are_admin_only_and_other_logs_require_a_unique_report_id() {
+    let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::DockerApps).await;
+    let app = routes::router(Arc::clone(&state));
+    let session = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    let private = "/docker?id=99aabbccddee";
+    let public = "/docker?id=a1b2c3d4e5f6";
+    for role in ["viewer", "operator"] {
+        let account = session_for(&state, role, role).await;
+        let html = body_text(send(&app, get_with(public, &account)).await).await;
+        assert!(html.contains("listening on :80"));
+        assert!(html.contains(public));
+        assert!(!html.contains(private));
+        for uri in [
+            private,
+            "/docker?id=deadbeef",
+            "/docker?id=0f1e2d3c4b5a",
+            "/docker?id=a1b2c3d4e5f6aa",
+            "/docker?id=a1b2c3",
+        ] {
+            assert_eq!(send(&app, get_with(uri, &account)).await.status(), 403);
+        }
+    }
+    let requests = recorded.requests();
+    let ids: Vec<_> = requests
+        .iter()
+        .filter_map(|r| match r {
+            Request::DockerLogs { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, ["a1b2c3d4e5f6", "a1b2c3d4e5f6"]);
+    let html = body_text(send(&app, get_with(private, &cookie)).await).await;
+    assert!(html.contains(private));
+    assert!(html.contains("listening on :80"));
     daemon.abort();
 }
 

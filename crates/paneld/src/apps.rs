@@ -16,6 +16,10 @@ fn refuse(message: &str) -> Response {
 }
 
 pub fn run(config: &Config, app: &str, action: Action<'_>) -> Response {
+    tokio::task::block_in_place(|| invoke(config, app, action))
+}
+
+fn invoke(config: &Config, app: &str, action: Action<'_>) -> Response {
     if !matches!(app, "dockhand" | "hermes" | "openclaw") {
         return refuse("Unbekannte Anwendung.");
     }
