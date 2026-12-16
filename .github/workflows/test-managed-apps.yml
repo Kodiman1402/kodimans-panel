@@ -1,0 +1,26 @@
+name: Managed apps
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, apps-0.4.7]
+    paths: ['packaging/apps/**', '.github/workflows/test-managed-apps.yml']
+permissions:
+  contents: read
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        app: [dockhand, hermes, openclaw]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s packaging/apps
+      - run: |
+          sudo install -d /usr/lib/kodimans-panel/apps /var/lib/paneld
+          sudo install -m 0644 packaging/apps/{manager,dockhand,hermes,openclaw}.py /usr/lib/kodimans-panel/apps/
+          sudo python3 -Bu packaging/apps/smoke.py ${{ matrix.app }}
