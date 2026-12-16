@@ -181,6 +181,14 @@ docdir="$stage/usr/share/doc/$pkg"
 readme="$docdir/README.md"
 readme_links=$(grep -c '](docs/' "$readme" || true)
 readme_tmp="$readme.tmp"
+# Keep the small button graphics available offline. Link the full-size gallery
+# to the release sources so it does not add several MB to every package.
+install -d -m 0755 "$docdir/buttons"
+install -m 0644 docs/handbuch/*.svg "$docdir/buttons/"
+sed -E -e 's@][(]docs/handbuch/([a-z0-9-]+\.svg)[)]@](buttons/\1)@g' \
+  -e "s@][(]docs/handbuch/screenshots/([a-z0-9-]+\.png)[)]@](https://raw.githubusercontent.com/Kodiman1402/kodimans-panel/v$from_cargo/docs/handbuch/screenshots/\1)@g" \
+  "$readme" >"$readme_tmp"
+mv "$readme_tmp" "$readme"
 for name in $docs_shipped; do
   sed -E "s|\[[^]]*docs/${name}[^]]*\][(]docs/${name}(#[A-Za-z0-9._-]+)?[)]|\`$name\`|g" \
     "$readme" >"$readme_tmp"
