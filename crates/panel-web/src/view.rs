@@ -347,14 +347,21 @@ const CSS: &str = r#"
      192 im Original, damit bleibt nichts verzerrt. */
   .brand-logo { display: block; height: 4.5rem; width: auto;
                 filter: drop-shadow(0 .3rem .55rem rgba(0, 0, 0, .5)); }
-  .brand-links { display: grid; grid-template-columns: repeat(2, 1fr); gap: .35rem;
-                 text-align: center; }
-  .brand-kofi { grid-column: 1 / -1; }
-  .brand-links a { font-size: .7rem; font-weight: 600; letter-spacing: .04em;
-                color: var(--muted); text-decoration: none; padding: .15rem .65rem;
-                border: 1px solid var(--line); border-radius: 999px;
-                background: rgba(255, 255, 255, .02); }
-  .brand-links a:hover, .brand-links a:focus-visible { color: #fff; border-color: var(--accent); }
+  .brand-links { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+                 width: min(100%, 13rem); gap: .375rem; }
+  .brand-kofi, .brand-handbuch { grid-column: 1 / -1; }
+  .brand-kofi { background: #bd3548; }
+  .brand-webseite { background: #087560; }
+  .brand-telegram { background: #096fae; }
+  .brand-handbuch { background: #7042b4; }
+  .brand-links a { display: flex; align-items: center; justify-content: center; gap: .35rem;
+                   min-height: 2rem; padding: .35rem .25rem; border-radius: .5rem;
+                   font-size: .75rem; line-height: 1.25; font-weight: 700;
+                   color: #fff; text-decoration: none; }
+  .brand-links svg { width: 1.125rem; height: 1.125rem; flex: none; fill: none;
+                     stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .brand-links a:hover { filter: brightness(1.1); }
+  .brand-links a:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
   .sidenav { flex: 1; overflow-y: auto; padding: .4rem .55rem .8rem; }
   .nav-group { font-size: .65rem; text-transform: uppercase; letter-spacing: .09em;
                color: #6f7987; padding: .85rem .55rem .3rem; }
@@ -553,13 +560,18 @@ fn shell(page: &Page<'_>, body: &str) -> String {
     let profile = esc(page.profile);
     // Gemeinsamer Kopf für Seitenleiste, Login und Ersteinrichtung.
     let brand = format!(
-        r#"<span class="brand-text">Kodimans Server Panel<small>Profil {profile}</small></span>
+        r##"<span class="brand-text">Kodimans Server Panel<small>Profil {profile}</small></span>
 <img class="brand-logo" src="/brand/icon.png" alt="Kodiman, das Maskottchen des Panels" width="147" height="192">
 <div class="brand-links">
-<a class="brand-kofi" href="https://ko-fi.com/kodimanhimself" target="_blank" rel="noopener noreferrer">Auf Ko-fi unterstützen</a>
-<a href="https://website.kodiman.uk/" target="_blank" rel="noopener noreferrer">Webseite</a>
-<a href="https://t.me/Kodiman" target="_blank" rel="noopener noreferrer">Telegram</a>
-</div>"#
+<a class="brand-kofi" href="https://ko-fi.com/kodimanhimself" target="_blank" rel="noopener noreferrer">
+<svg aria-hidden="true" viewBox="8 8 32 32"><path d="M12 16h19v10a8 8 0 0 1-8 8h-3a8 8 0 0 1-8-8zM31 18h2a5 5 0 0 1 0 10h-2"/> <path fill="#fff" stroke="none" d="M21.5 30 16.8 25.3C13.3 21.6 18.4 17.6 21.5 21.2 24.6 17.6 29.7 21.6 26.2 25.3Z"/></svg>Auf Ko-fi unterstützen</a>
+<a class="brand-webseite" href="https://website.kodiman.uk/" target="_blank" rel="noopener noreferrer">
+<svg aria-hidden="true" viewBox="8 8 32 32"><circle cx="23" cy="24" r="11"/> <ellipse cx="23" cy="24" rx="5" ry="11"/> <path d="M12 24h22"/></svg>Webseite</a>
+<a class="brand-telegram" href="https://t.me/Kodiman" target="_blank" rel="noopener noreferrer">
+<svg aria-hidden="true" viewBox="8 8 32 32"><path fill="#fff" stroke="none" d="M11 23.6 33.4 14c1.6-.7 2.4.3 2.1 2L32 33.2c-.3 1.6-1.3 2-2.6 1.1l-9-6.6 10-9c.6-.6.1-.9-.6-.5L17 26.3l-5.8-1.7c-.8-.2-.9-.7-.2-1Z"/></svg>Telegram</a>
+<a class="brand-handbuch" href="https://github.com/Kodiman1402/kodimans-panel/tree/main/docs/handbuch" target="_blank" rel="noopener noreferrer">
+<svg aria-hidden="true" viewBox="8 8 32 32"><path d="M23 17Q18 14 12 15v17q6-1 11 2 5-3 11-2V15q-6-1-11 2v17"/></svg>Handbuch</a>
+</div>"##
     );
     let footer = format!(
         r#"<footer>Kodimans Server Panel {version} · Profil {profile}<br>
@@ -13726,14 +13738,28 @@ mod tests {
             .split_once("</div>")
             .unwrap()
             .0;
-        for (url, label) in [
-            ("https://ko-fi.com/kodimanhimself", "Auf Ko-fi unterstützen"),
-            ("https://website.kodiman.uk/", "Webseite"),
-            ("https://t.me/Kodiman", "Telegram"),
+        assert_eq!(links.matches("<a ").count(), 4);
+        for (name, url, label) in [
+            (
+                "kofi",
+                "https://ko-fi.com/kodimanhimself",
+                "Auf Ko-fi unterstützen",
+            ),
+            ("webseite", "https://website.kodiman.uk/", "Webseite"),
+            ("telegram", "https://t.me/Kodiman", "Telegram"),
+            (
+                "handbuch",
+                "https://github.com/Kodiman1402/kodimans-panel/tree/main/docs/handbuch",
+                "Handbuch",
+            ),
         ] {
-            assert!(links.contains(&format!(
-                r#"href="{url}" target="_blank" rel="noopener noreferrer">{label}</a>"#
-            )));
+            let start = format!(
+                r#"<a class="brand-{name}" href="{url}" target="_blank" rel="noopener noreferrer">"#
+            );
+            let (_, rest) = links.split_once(&start).unwrap();
+            let (button, _) = rest.split_once("</a>").unwrap();
+            assert!(button.contains(r#"<svg aria-hidden="true""#));
+            assert!(button.ends_with(&format!("</svg>{label}")));
         }
     }
 
