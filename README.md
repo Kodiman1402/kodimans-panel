@@ -2,9 +2,7 @@
 
 Verwalte Websites, nginx, TLS-Zertifikate und Deployments über eine Weboberfläche auf deinem eigenen Server.
 
-[![Auf Ko-fi unterstützen](docs/handbuch/kofi.svg)](https://ko-fi.com/kodimanhimself) [![Webseite](docs/handbuch/webseite.svg)](https://website.kodiman.uk/) [![Telegram](docs/handbuch/telegram.svg)](https://t.me/Kodiman)
-
-[Handbuch](https://github.com/Kodiman1402/kodimans-panel/tree/main/docs/handbuch)
+[![Auf Ko-fi unterstützen](docs/handbuch/kofi.svg)](https://ko-fi.com/kodimanhimself) [![Webseite](docs/handbuch/webseite.svg)](https://website.kodiman.uk/) [![Telegram](docs/handbuch/telegram.svg)](https://t.me/Kodiman) [![Handbuch](docs/handbuch/handbuch.svg)](https://github.com/Kodiman1402/kodimans-panel/tree/main/docs/handbuch)
 
 ## Direktdownload der neuesten stabilen Version
 

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="132" height="48" viewBox="0 0 132 48" role="img" aria-label="Handbuch">
+  <rect width="132" height="48" rx="8" fill="#7042b4"/>
+  <g fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M23 17Q18 14 12 15v17q6-1 11 2 5-3 11-2V15q-6-1-11 2v17"/>
+  </g>
+  <text x="82" y="29" text-anchor="middle" fill="#fff" font-family="DejaVu Sans,Arial,sans-serif" font-size="14" font-weight="bold">Handbuch</text>
+</svg>
