@@ -27,11 +27,11 @@ jobs:
           cmp packaging/install.sh /tmp/panel-install.sh
           pin=/etc/apt/preferences.d/panel-ci
           if [ "$SCENARIO" = upgrade ]; then
-            printf '%s\n' 'Package: kodimans-panel' 'Pin: version 0.4.7' 'Pin-Priority: 999' | sudo tee "$pin"
+            printf '%s\n' 'Package: kodimans-panel' 'Pin: version 0.4.8' 'Pin-Priority: 999' | sudo tee "$pin"
           fi
           cat /tmp/panel-install.sh | sudo bash -s -- --mode http --yes --no-ufw --no-acme --timers ""
           if [ "$SCENARIO" = upgrade ]; then
-            test "$(dpkg-query -W -f='${Version}' kodimans-panel)" = 0.4.7
+            test "$(dpkg-query -W -f='${Version}' kodimans-panel)" = 0.4.8
             sudo sha256sum /etc/kodimans/panel.toml > /tmp/panel-config.sha256
             sudo rm "$pin"
             sudo apt-get update
@@ -46,4 +46,6 @@ jobs:
           curl -fsSL http://127.0.0.1/setup -o /tmp/panel-setup
           grep -F 'href="https://website.kodiman.uk/" target="_blank"' /tmp/panel-setup
           grep -F 'href="https://t.me/Kodiman" target="_blank"' /tmp/panel-setup
+          grep -F 'href="https://ko-fi.com/kodimanhimself" target="_blank"' /tmp/panel-setup
+          grep -F 'href="https://github.com/Kodiman1402/kodimans-panel/tree/main/docs/handbuch" target="_blank"' /tmp/panel-setup
           sudo python3 -I -B /usr/lib/kodimans-panel/apps/manager.py status dockhand web- | jq -e '.configured == false'

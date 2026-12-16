@@ -1,5 +1,9 @@
 # Release-Checkliste
 
+## 0.4.9 · 16.12.2026
+
+Auf AMD64 und ARM64 die vier Projektlinks und ihre Farben im installierten Panel prüfen. Der öffentliche APT-Test prüft die Neuinstallation und das Upgrade von 0.4.8 einschließlich der bestehenden Konfiguration.
+
 ## 0.4.7 · 16.12.2026
 
 Der Workflow „Managed apps“ prüft die Einrichtung der drei Apps und den Portwechsel auf AMD64 und ARM64. Die Testläufe verwenden Platzhalter für API-Schlüssel. Der APT-Test prüft die Neuinstallation und das Upgrade von 0.4.6 auf beiden Architekturen.

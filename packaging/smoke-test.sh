@@ -359,6 +359,16 @@ case "$code" in
   200|303) printf '  setup reachable (%s)\n' "$code" ;;
   *) fail "GET $ui/setup returned $code" ;;
 esac
+if [ "$code" = 200 ]; then
+  setup_html=$(curl -fsS "$ui/setup")
+  for button in kofi:bd3548 webseite:087560 telegram:096fae handbuch:7042b4; do
+    name=${button%:*}
+    color=${button#*:}
+    grep -Fq "class=\"brand-$name\"" <<< "$setup_html" || fail "missing button $name"
+    grep -Fq ".brand-$name { background: #$color;" <<< "$setup_html" || fail "missing color for $name"
+  done
+  printf '  all four project buttons and colors verified\n'
+fi
 # The backup page reads a root-only directory through the daemon. Without a
 # session it has to redirect: that proves the route is in the installed build
 # and that the guard is in front of it.
