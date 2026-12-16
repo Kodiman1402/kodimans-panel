@@ -17486,7 +17486,7 @@ async fn catalog_setup_requires_admin_and_csrf_and_never_renders_secrets() {
     let csrf = session_csrf(&app, &cookie).await;
     let save = "/docker/apps";
     let approve = "/docker/apps/approve";
-    let body = "app=hermes&port=9119&bind=127.0.0.1&password=never-show-password&api_key=never-show-key&model=model&provider=openai";
+    let body = "app=hermes&port=9119&lan_ip=192.168.1.7&password=never-show-password&api_key=never-show-key&model=model&provider=openai";
     let device = "request_id=12345678-1234-1234-1234-123456789012";
     for role in ["operator", "viewer"] {
         let account = session_for(&state, role, role).await;
@@ -17534,6 +17534,7 @@ async fn catalog_setup_requires_admin_and_csrf_and_never_renders_secrets() {
         assert_eq!(response.status(), 200);
         let html = body_text(response).await;
         assert!(html.contains("&lt;script&gt;status&lt;/script&gt;"));
+        assert!(html.contains(r#"<select name="lan_ip""#));
         assert!(html.contains("name=\"password\""));
         assert_eq!(html.contains("name=\"api_key\""), slug != "dockhand");
         assert_eq!(html.contains("name=\"socket\""), slug == "dockhand");
@@ -17549,7 +17550,7 @@ async fn catalog_setup_requires_admin_and_csrf_and_never_renders_secrets() {
         assert_eq!(response.status(), 303);
         assert!(!location(&response).contains("never-show"));
     }
-    assert!(recorded.requests().iter().any(|r| matches!(r, Request::AppInstall(settings) if settings.app=="hermes" && settings.api_key=="never-show-key")));
+    assert!(recorded.requests().iter().any(|r| matches!(r, Request::AppInstall(settings) if settings.app=="hermes" && settings.api_key=="never-show-key" && settings.lan_ip=="192.168.1.7" && settings.bind=="127.0.0.1")));
     let audits = state.db.audit_actions().await.unwrap();
     assert!(audits.iter().any(|event| event == "docker_app_install"));
     assert!(audits.iter().any(|event| event == "docker_app_approve"));

@@ -12,7 +12,7 @@ class ManagerTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.state = Path(directory.name) / "openclaw"
         self.state.mkdir()
-        self.cfg = dict(app="openclaw", password="random-test-pass$word", api_key="fixture-key",
+        self.cfg = dict(app="openclaw", lan_ip="", password="random-test-pass$word", api_key="fixture-key",
                         bind="127.0.0.1", port=18789, model="test", provider="openai", origin="",
                         telegram_user="", telegram_token="", socket=False)
 
@@ -25,6 +25,16 @@ class ManagerTests(unittest.TestCase):
                 manager.validate("openclaw", dict(self.cfg, **invalid), self.cfg)
         self.assertEqual(self.cfg, manager.validate("openclaw",
                          dict(self.cfg, api_key="", password=""), self.cfg))
+
+    @patch.object(manager.lan, "addresses", return_value={"192.168.1.8": "192.168.1.0/24"})
+    def test_lan(self, _):
+        cfg = manager.validate("openclaw", dict(self.cfg, lan_ip="192.168.1.8"), {})
+        service = manager.generate(self.state, cfg, "web-")["services"]["openclaw"]
+        self.assertIn("https://192.168.1.8:18789", service["environment"]["PANEL_ORIGINS"])
+        self.assertEqual(service["ports"], ["127.0.0.1:18789:18789"])
+        for ip in ("192.168.1.9", "8.8.8.8", "192.168.1.8;"):
+            with self.assertRaises(manager.Refused):
+                manager.validate("openclaw", dict(cfg, lan_ip=ip), {})
 
     def test_secrets(self):
         path = self.state / "settings.json"

@@ -49,6 +49,8 @@ def build(cfg: dict, state: Path) -> dict:
         raise ValueError("Unbekannter OpenClaw-Anbieter")
     port = cfg["port"]
     origins = [f"http://localhost:{port}", f"http://127.0.0.1:{port}"]
+    if cfg.get("lan_ip"):
+        origins.append(f"https://{cfg['lan_ip']}:{port}")
     origin = cfg.get("origin", "")
     if origin:
         url = urlsplit(origin)

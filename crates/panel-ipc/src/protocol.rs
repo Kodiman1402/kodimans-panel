@@ -75,6 +75,8 @@ pub struct AppSettings {
     pub app: String,
     pub port: u16,
     pub bind: String,
+    #[serde(default)]
+    pub lan_ip: String,
     pub provider: String,
     pub model: String,
     pub api_key: String,
@@ -96,6 +98,9 @@ impl std::fmt::Debug for AppSettings {
 #[serde(default, deny_unknown_fields)]
 pub struct AppReport {
     pub pairing: Vec<String>,
+    pub lan_ip: String,
+    pub lan_ips: Vec<String>,
+    pub fingerprint: String,
     pub configured: bool,
     pub busy: bool,
     pub message: String,

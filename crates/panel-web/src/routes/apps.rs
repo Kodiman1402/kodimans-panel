@@ -25,7 +25,10 @@ pub struct SetupForm {
     csrf: String,
     app: String,
     port: u16,
+    #[serde(default)]
     bind: String,
+    #[serde(default)]
+    lan_ip: String,
     #[serde(default)]
     provider: String,
     #[serde(default)]
@@ -176,10 +179,17 @@ pub async fn install(
     if !known(&app) {
         return plain(StatusCode::NOT_FOUND, "Unbekannte App.");
     }
+    // The daemon accepts the legacy wildcard only for an existing wildcard binding.
+    let legacy = form.lan_ip == "0.0.0.0" || (form.lan_ip.is_empty() && form.bind == "0.0.0.0");
     let settings = AppSettings {
         app: app.clone(),
         port: form.port,
-        bind: form.bind,
+        bind: if legacy { "0.0.0.0" } else { "127.0.0.1" }.into(),
+        lan_ip: if legacy || form.lan_ip == "local" {
+            String::new()
+        } else {
+            form.lan_ip
+        },
         provider: form.provider,
         model: form.model.trim().into(),
         api_key: form.api_key.trim().into(),

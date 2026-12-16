@@ -15,10 +15,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import lan
+
 ROOT = Path("/var/lib/paneld/managed-apps")
 DOCKER = "/usr/bin/docker"
 APPS = ("dockhand", "hermes", "openclaw")
-PUBLIC = ("port", "bind", "provider", "model", "origin", "socket", "telegram_user")
+PUBLIC = ("lan_ip", "port", "bind", "provider", "model", "origin", "socket", "telegram_user")
 UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.I)
 
 
@@ -62,6 +64,7 @@ def prepare(app):
 def validate(app, cfg, old):
     check(isinstance(cfg, dict) and cfg.get("app") == app and app in APPS,
           "Unbekannte Anwendung.")
+    cfg.setdefault("lan_ip", "")
     check(set(cfg) == set(PUBLIC) | {"app", "api_key", "password", "telegram_token"},
           "Unerwartete Eingaben.")
     for key, value in cfg.items():
@@ -71,7 +74,11 @@ def validate(app, cfg, old):
     check(type(cfg["port"]) is int and 1024 <= cfg["port"] <= 65535,
           "Der Port muss zwischen 1024 und 65535 liegen.")
     check(cfg["bind"] == "127.0.0.1" or
-          (app != "openclaw" and cfg["bind"] == "0.0.0.0"), "Unzulässige Portfreigabe.")
+          (app != "openclaw" and cfg["bind"] == old.get("bind") == "0.0.0.0"),
+          "Unzulässige Portfreigabe.")
+    if cfg["lan_ip"]:
+        check(cfg["bind"] == "127.0.0.1" and cfg["lan_ip"] in lan.addresses(),
+              "Bitte eine lokale Heimnetz-IP auswählen.")
     check(type(cfg["socket"]) is bool and (not cfg["socket"] or app == "dockhand"),
           "Der Docker-Socket ist nur für Dockhand verfügbar.")
     if not cfg["password"]:
@@ -173,6 +180,15 @@ def report(state):
     if job.get("busy") and not busy:
         message = "Der Auftrag wurde unterbrochen. Bitte Einstellungen prüfen und erneut starten."
     result = {k: cfg[k] for k in PUBLIC if k in cfg}
+    result["lan_ips"] = sorted(lan.addresses())
+    if cfg.get("lan_ip") and not busy:
+        try:
+            result["fingerprint"] = lan.fingerprint(state)
+            if command(["systemctl", "is-active", "--quiet", "kodimans-lan@" + state.name + ".service"]).returncode:
+                message += " HTTPS ist inaktiv. Bitte Einstellungen erneut übernehmen."
+                result["fingerprint"] = ""
+        except (OSError, ValueError):
+            message += " HTTPS-Zertifikat fehlt."
     if cfg and not busy:
         if not probe(state.name, cfg["port"]):
             message = message.replace(" Die Weboberfläche antwortet.", "") + " Die Weboberfläche antwortet momentan nicht."
@@ -230,6 +246,10 @@ def deploy(state, cfg, prefix):
             time.sleep(2)
         else:
             raise Refused("Die Weboberfläche wurde nicht rechtzeitig bereit.")
+        try:
+            lan.apply(state, cfg)
+        except Exception as error:
+            raise Refused("Heimnetz-HTTPS fehlgeschlagen. IP, Port und nginx prüfen.") from error
     except (Refused, subprocess.TimeoutExpired):
         if old:
             if app == "dockhand":

@@ -33,7 +33,10 @@ def invoke(verb):
 
 
 try:
+    ips = invoke("status")["lan_ips"]
+    assert "192.168.241.1" in ips
     for port in (17895, 17896):
+        cfg["lan_ip"] = "192.168.241.1" if port == 17895 else ""
         cfg["port"] = port
         assert invoke("install")["busy"]
         last = ""
@@ -47,6 +50,18 @@ try:
             time.sleep(3)
         assert result["configured"] and result["port"] == port
         assert manager.probe(app, port)
+        assert result["lan_ip"] == cfg["lan_ip"]
+        assert bool(result.get("fingerprint")) == bool(cfg["lan_ip"])
+        client = ["ip", "netns", "exec", "client", "curl", "--noproxy", "*", "--silent",
+                  "--show-error", "--max-time", "8", "--cacert", str(state / "lan.crt"),
+                  "-o", "/dev/null", "-w", "%{http_code}", "https://192.168.241.1:17895/"]
+        if cfg["lan_ip"]:
+            assert subprocess.check_output(client) in (b"200", b"301", b"302", b"303", b"307", b"308", b"401")
+            assert subprocess.check_output(client + ["-H", "Host: wrong.invalid"]) == b"403"
+            print("LAN HTTPS, host validation and SSH loopback target OK")
+        else:
+            assert subprocess.run(client, capture_output=True).returncode == 7
+            print("LAN listener removed, loopback still available")
         assert manager.load(state / "settings.json")["password"] == cfg["password"]
         services = subprocess.check_output(manager.compose(state) +
             ["ps", "--services", "--status", "running"], text=True).split()

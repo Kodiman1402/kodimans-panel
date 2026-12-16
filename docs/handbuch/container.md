@@ -13,7 +13,7 @@ Auf Ubuntu mit AMD64 oder ARM64 (z. B. Raspberry Pi mit 64-Bit-Ubuntu) brauchst 
 1. Melde dich über HTTPS oder einen SSH-Tunnel als Administrator an.
 2. Öffne **Container → Weitere Anwendungen im Katalog → Installieren & einrichten**. Wähle einen freien Port und ein eigenes Passwort mit 16 bis 128 Zeichen. Für Hermes und OpenClaw brauchst du außerdem den Anbieter, die Modell-ID und den dazugehörigen API-Schlüssel. Bei OpenRouter gehört der Anbieter zur Modell-ID.
 3. Klicke **Installieren und starten**. Das Panel lädt die für deine CPU passenden, per SHA-256 festgelegten Images und startet die Dienste. Plane bei der ersten Einrichtung einige Minuten ein. **Status aktualisieren** zeigt den Fortschritt.
-4. Übernimm den angezeigten SSH-Befehl auf deinem Rechner, ersetze Benutzer und Server und öffne den lokalen Link. Für Dockhand etwa `ssh -N -L 3000:127.0.0.1:3000 Kodiman@kodiman-pi4` und dann [localhost:3000](http://localhost:3000). Lass das Terminal offen.
+4. Für den direkten Zugriff wähle unter **Erreichbarkeit** die Heimnetz-IP des Pi und speichere die Einstellungen. Klicke nach Abschluss auf **Öffnen**. Für den parallelen SSH-Zugang übernimm den angezeigten SSH-Befehl auf deinem Rechner, ersetze Benutzer und Server und öffne den lokalen Link. Für Dockhand etwa `ssh -N -L 3000:127.0.0.1:3000 Kodiman@kodiman-pi4` und dann [localhost:3000](http://localhost:3000). Lass das Terminal offen.
 5. Über dasselbe Formular kannst du die **Einstellungen übernehmen**. Leere Passwort- und API-Schlüsselfelder behalten die bisherigen Werte bei. Ein Anbieterwechsel erfordert einen neuen API-Schlüssel. Docker-Volumes bleiben bei einer Änderung erhalten.
 
 | Anwendung | Standardport | Zugang und Besonderheiten |
@@ -22,7 +22,9 @@ Auf Ubuntu mit AMD64 oder ARM64 (z. B. Raspberry Pi mit 64-Bit-Ubuntu) brauchst 
 | [Hermes](https://github.com/mwaeckerlin/hermes#readme) | 9119 | Dashboard mit Benutzer `admin`, Gateway und SSH-Sandbox ohne privilegiertes Docker-in-Docker. Für Telegram Bot-Token und eigene numerische Benutzer-ID eingeben. Leere beide Felder zum Deaktivieren. |
 | [OpenClaw](https://docs.openclaw.ai/web/control-ui) | 18789 | Gateway-Passwort eingeben. Bei einer Kopplungsanfrage im Panel den Status aktualisieren, die eigene Anfrage-ID vergleichen und unter **Gerät koppeln** bestätigen. Eine optionale HTTPS-Adresse erlaubt den Ursprung eines bereits eingerichteten Reverse Proxys. |
 
-Standardmäßig bindet das Panel die Ports an `127.0.0.1`. Wer Dockhand oder Hermes auf allen Schnittstellen freigibt, kann HTTP ins Internet öffnen. Verwende für externen Zugriff einen HTTPS-Proxy. OpenClaw bleibt lokal gebunden.
+Standardmäßig bindet das Panel die Ports an `127.0.0.1`. Für den Heimnetzzugriff stellt ein separater nginx-Dienst HTTPS auf der gewählten privaten IPv4-Adresse und demselben Port bereit. Beispiel für Dockhand ist `https://192.168.1.8:3000/`. Nur Geräte aus dem direkt angeschlossenen Subnetz erhalten Zugriff. Die Firewall bleibt unverändert. Richte keine Portweiterleitung im Router ein.
+
+Das selbstsignierte Zertifikat gilt für die gewählte IP. Vergleiche den SHA-256-Fingerabdruck mit der Anzeige im sicher verbundenen Panel, bevor du dem Zertifikat auf deinem Gerät vertraust. OpenClaw benötigt einen sicheren Browserkontext. Die Gerätekopplung bleibt aktiv. Bei einer geänderten IP oder kurz vor Ablauf des Zertifikats nach einem Jahr übernimm die Einstellungen erneut und prüfe den neuen Fingerabdruck. Mit **Nur lokal** beendest du die Heimnetzfreigabe.
 
 Das Panel speichert Zugangsdaten im Klartext unter `/var/lib/paneld/managed-apps` mit Verzeichnisrechten 0700 und Dateirechten 0600. Root und Personen mit Docker-Zugriff können Geheimnisse einsehen. Schütze auch Sicherungen dieser Dateien. Die App-Logs im Panel sind Administratoren vorbehalten.
 

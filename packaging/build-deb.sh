@@ -119,8 +119,9 @@ install -m 0755 packaging/bin/panel-backup "$stage/usr/lib/$pkg/panel-backup"
 install -m 0755 packaging/bin/panel-cert-check "$stage/usr/lib/$pkg/panel-cert-check"
 install -m 0755 packaging/bin/kodimans-ddns "$stage/usr/lib/$pkg/kodimans-ddns"
 install -d -m 0755 "$stage/usr/lib/$pkg/apps"
-install -m 0644 packaging/apps/{manager,dockhand,hermes,openclaw}.py "$stage/usr/lib/$pkg/apps/"
+install -m 0644 packaging/apps/{manager,lan,dockhand,hermes,openclaw}.py "$stage/usr/lib/$pkg/apps/"
 
+install -m 0644 packaging/systemd/kodimans-lan@.service "$stage/usr/lib/systemd/system/"
 install -m 0644 packaging/systemd/paneld.service \
   packaging/systemd/panel-web.service \
   packaging/systemd/panel-backup.service \

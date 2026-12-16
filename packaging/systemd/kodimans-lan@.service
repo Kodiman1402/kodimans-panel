@@ -1,0 +1,20 @@
+[Unit]
+Description=Kodimans Panel LAN HTTPS (%i)
+After=network-online.target docker.service
+Wants=network-online.target
+ConditionPathExists=/var/lib/paneld/managed-apps/%i/lan.conf
+
+[Service]
+DynamicUser=yes
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+LoadCredential=lan.conf:/var/lib/paneld/managed-apps/%i/lan.conf
+LoadCredential=lan.crt:/var/lib/paneld/managed-apps/%i/lan.crt
+LoadCredential=lan.key:/var/lib/paneld/managed-apps/%i/lan.key
+ExecStart=/usr/sbin/nginx -e stderr -p %d/ -c lan.conf
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target
