@@ -4,6 +4,18 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionierung nach
 [SemVer](https://semver.org/lang/de/).
 
+## [0.4.7] - 16.12.2026
+
+### Apps direkt im Panel installieren
+
+Unter **Container → Weitere Anwendungen im Katalog → Installieren & einrichten** kannst du Dockhand, Hermes und OpenClaw auf AMD64 und ARM64 einrichten und starten. Das Panel verwaltet die Compose-Projekte und zeigt den Installationsstatus an.
+
+* **Dockhand** richtet den Benutzer `admin` ein. Du entscheidest, ob du den Docker-Socket freigibst.
+* **Hermes** startet Dashboard, Gateway und SSH-Sandbox gemeinsam. Telegram ist optional.
+* **OpenClaw** unterstützt das Gateway-Passwort und die manuelle Gerätefreigabe.
+
+Für die Einrichtung brauchst du Adminrechte, Docker mit Compose v2 und ein freigegebenes Docker-Präfix. Die Ports sind standardmäßig nur lokal erreichbar. Das Panel zeigt dir den passenden SSH-Befehl an.
+
 ## [0.4.6] - 16.12.2026
 
 ### Container-Logs und Katalog
@@ -3237,6 +3249,7 @@ Erster Stand, der als Paket auf Ubuntu 24.04 installierbar ist.
 <!-- Vergleichslinks: nur für Versionen, die im öffentlichen Repository einen
      Tag haben. 0.1.0/0.1.1 liegen als .deb im APT-Repository, aber ohne Tag;
      0.1.3 bis 0.1.7 und 0.1.10 bis 0.1.12 waren interne Stände. -->
+[0.4.7]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.3...v0.4.4
