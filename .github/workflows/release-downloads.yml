@@ -1,0 +1,48 @@
+name: Direct README downloads
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  downloads:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - name: Verify published Debian packages and add stable filenames
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=${TAG:-$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)}
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version=${tag#v}
+          gh release download "$tag" -p SHA256SUMS -p "kodimans-panel_${version}_*.deb"
+          assets=$(gh release view "$tag" --json assets --jq '.assets[].name')
+          upload=()
+          for arch in arm64 amd64; do
+            file="kodimans-panel_${version}_${arch}.deb"
+            stable="kodimans-panel_${arch}.deb"
+            grep -Fx "$(sha256sum "$file")" SHA256SUMS
+            [[ $(dpkg-deb -f "$file" Package) == kodimans-panel ]]
+            [[ $(dpkg-deb -f "$file" Architecture) == "$arch" ]]
+            [[ $(dpkg-deb -f "$file" Version) == "$version" ]]
+            if grep -Fxq "$stable" <<< "$assets"; then
+              gh release download "$tag" -p "$stable"
+              cmp "$file" "$stable"
+            else
+              cp "$file" "$stable"
+              upload+=("$stable")
+            fi
+          done
+          if (( ${#upload[@]} )); then
+            gh release upload "$tag" "${upload[@]}"
+          fi
