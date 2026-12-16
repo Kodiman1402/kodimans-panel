@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="228" height="48" viewBox="0 0 228 48" role="img" aria-label="Intel / AMD · AMD64 herunterladen">
+  <rect width="228" height="48" rx="8" fill="#165ba4"/>
+  <g fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M24 13v15m-6-6 6 6 6-6M14 30v5h20v-5"/>
+  </g>
+  <g fill="#fff" font-family="DejaVu Sans,Arial,sans-serif">
+    <text x="48" y="21" font-size="14" font-weight="bold">Intel / AMD · AMD64</text>
+    <text x="48" y="37" font-size="12">.deb herunterladen</text>
+  </g>
+</svg>

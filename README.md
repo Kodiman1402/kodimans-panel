@@ -4,6 +4,12 @@ Verwalte Websites, nginx, TLS-Zertifikate und Deployments über eine Weboberflä
 
 **[☕ Auf Ko-fi unterstützen](https://ko-fi.com/kodimanhimself)** · [Webseite](https://website.kodiman.uk/) · [Telegram](https://t.me/Kodiman) · [Handbuch](https://github.com/Kodiman1402/kodimans-panel/tree/main/docs/handbuch)
 
+## Direktdownload der neuesten stabilen Version
+
+[![ARM64-Paket für Raspberry Pi und ARM-Server herunterladen](docs/handbuch/download-arm64.svg)](https://github.com/Kodiman1402/kodimans-panel/releases/latest/download/kodimans-panel_arm64.deb) [![AMD64-Paket für Intel- und AMD-Server herunterladen](docs/handbuch/download-amd64.svg)](https://github.com/Kodiman1402/kodimans-panel/releases/latest/download/kodimans-panel_amd64.deb)
+
+Die Buttons laden das passende Debian-Paket für die manuelle Installation. Für automatische Einrichtung und spätere Updates über APT nutze den Installer unten.
+
 ## Installation auf Ubuntu Server und Raspberry Pi
 
 Auf **Ubuntu Server 24.04 LTS** kannst du für beide Architekturen denselben Befehl im Terminal ausführen. Du brauchst `sudo`, `curl` und ein laufendes `systemd`.
