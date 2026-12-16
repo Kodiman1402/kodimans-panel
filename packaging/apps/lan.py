@@ -46,6 +46,14 @@ def config(ip, subnet, port, app):
                  f'"~^(?<a_{name}>.*; *)?{name}=[^;]*;? *(?<b_{name}>.*)$" '
                  f'"$a_{name}$b_{name}"; }}\n')
         source = target
+    # OpenClaw treats forwarded headers from an unregistered proxy as an
+    # authentication failure. Keep the Docker peer untrusted for both paths.
+    empty = '""'
+    forwarding = '\n'.join(
+        f'proxy_set_header {header} {value if app != "openclaw" else empty};'
+        for header, value in (("X-Forwarded-Proto", "https"), ("X-Forwarded-Host", "$http_host"),
+                              ("X-Forwarded-For", "$remote_addr"), ("X-Real-IP", "$remote_addr"))
+    )
     return f"""daemon off;
 pid /tmp/lan.pid;
 error_log stderr warn;
@@ -72,10 +80,8 @@ http {{
    proxy_http_version 1.1;
    proxy_set_header Host $http_host;
    proxy_set_header Cookie {source};
-   proxy_set_header X-Forwarded-Proto https;
-   proxy_set_header X-Forwarded-Host $http_host;
-   proxy_set_header X-Forwarded-For $remote_addr;
-   proxy_set_header X-Real-IP $remote_addr;
+   proxy_set_header Forwarded "";
+   {forwarding}
    proxy_set_header Upgrade $http_upgrade;
    proxy_set_header Connection $connection_upgrade;
    proxy_read_timeout 3600s;
@@ -136,7 +142,7 @@ def apply(state, cfg):
                 try:
                     conn.request("GET", "/")
                     status = conn.getresponse().status
-                    if status in (200, 301, 302, 303, 307, 308, 401):
+                    if status == 200 or (state.name != "openclaw" and status in (301, 302, 303, 307, 308, 401)):
                         ctl("enable")
                         return
                 except (OSError, http.client.HTTPException):

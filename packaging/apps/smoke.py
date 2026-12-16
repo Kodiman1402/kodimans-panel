@@ -56,7 +56,12 @@ try:
                   "--show-error", "--max-time", "8", "--cacert", str(state / "lan.crt"),
                   "-o", "/dev/null", "-w", "%{http_code}", "https://192.168.241.1:17895/"]
         if cfg["lan_ip"]:
-            assert subprocess.check_output(client) in (b"200", b"301", b"302", b"303", b"307", b"308", b"401")
+            status = subprocess.check_output(client)
+            if app == "openclaw":
+                assert status == b"200", status
+                assert subprocess.check_output(client + ["-H", "X-Forwarded-For: 192.168.241.2"]) == b"200"
+            else:
+                assert status in (b"200", b"301", b"302", b"303", b"307", b"308", b"401")
             assert subprocess.check_output(client + ["-H", "Host: wrong.invalid"]) == b"403"
             print("LAN HTTPS, host validation and SSH loopback target OK")
         else:
