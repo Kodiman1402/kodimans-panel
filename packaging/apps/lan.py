@@ -129,19 +129,22 @@ def apply(state, cfg):
                     os.replace(candidate, path)
             ctl("restart")
             ctx = ssl.create_default_context(cafile=str(cert))
-            for _ in range(25):
+            status = 0
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
                 conn = http.client.HTTPSConnection(ip, port, context=ctx, timeout=2)
                 try:
                     conn.request("GET", "/")
-                    if conn.getresponse().status in (200, 301, 302, 303, 307, 308, 401):
+                    status = conn.getresponse().status
+                    if status in (200, 301, 302, 303, 307, 308, 401):
                         ctl("enable")
                         return
                 except (OSError, http.client.HTTPException):
                     pass
                 finally:
                     conn.close()
-                time.sleep(.2)
-            raise RuntimeError("HTTPS failed")
+                time.sleep(1)
+            raise TimeoutError(status, "HTTPS failed")
         except Exception:
             for path in files:
                 if path in previous:

@@ -34,6 +34,16 @@ jobs:
           sudo ip link set paneltest up
           sudo ip -n client addr add 192.168.241.2/30 dev client0
           sudo ip -n client link set client0 up
-          sudo python3 -Bu packaging/apps/smoke.py ${{ matrix.app }}
+          sudo python3 -Bu packaging/apps/smoke.py ${{ matrix.app }} &
+          job=$!
+          while kill -0 "$job" 2>/dev/null; do
+            if sudo test -e /var/lib/paneld/managed-apps/${{ matrix.app }}/lan.conf; then
+              for url in http://127.0.0.1:17895/ https://192.168.241.1:17895/; do
+                sudo curl --silent --max-time 2 --cacert /var/lib/paneld/managed-apps/${{ matrix.app }}/lan.crt -o /dev/null -w "%{http_code} $url\n" "$url" || true
+              done
+            fi
+            sleep 5
+          done
+          wait "$job"
       - if: failure()
         run: sudo journalctl -u kodimans-lan@${{ matrix.app }}.service --no-pager -n 25

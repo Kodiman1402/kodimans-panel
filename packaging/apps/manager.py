@@ -248,6 +248,8 @@ def deploy(state, cfg, prefix):
             raise Refused("Die Weboberfläche wurde nicht rechtzeitig bereit.")
         try:
             lan.apply(state, cfg)
+        except TimeoutError as error:
+            raise Refused(f"Heimnetz-HTTPS nicht bereit (HTTP {error.errno or 0}). Bitte App-Log prüfen.") from error
         except Exception as error:
             raise Refused("Heimnetz-HTTPS fehlgeschlagen. IP, Port und nginx prüfen.") from error
     except (Refused, subprocess.TimeoutExpired):
