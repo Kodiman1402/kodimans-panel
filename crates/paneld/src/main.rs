@@ -22,6 +22,7 @@ use panel_system::{
 };
 
 mod alerts;
+mod apps;
 mod backoff;
 mod backups;
 mod certificates;
@@ -867,6 +868,17 @@ fn handle(state: &DaemonState, request: Request) -> Response {
         Request::RemoteBackupDownload { file } => remote::download(&state.remote, &file),
         Request::RemoteBackupDelete { file } => remote::delete(&state.remote, &file),
         Request::DockerStatus => docker::status(&state.docker),
+        Request::AppStatus { app } => apps::run(&state.config, &app, apps::Action::Status),
+        Request::AppInstall(settings) => apps::run(
+            &state.config,
+            &settings.app,
+            apps::Action::Install(&settings),
+        ),
+        Request::AppApprove { request_id } => apps::run(
+            &state.config,
+            "openclaw",
+            apps::Action::Approve(&request_id),
+        ),
         Request::DockerLogs { id, lines } => docker::logs(&state.docker, &id, lines),
         Request::DockerAction { id, action } => docker::act(&state.docker, &id, action),
         Request::DockerCreate {
