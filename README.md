@@ -39,6 +39,20 @@ Mit `dpkg --print-architecture` prüfst du die Architektur. Auf dem Raspberry Pi
 
 **Weitere Installationshilfen** · [Signiertes APT-Repository](https://kodiman1402.github.io/kodimans-panel-apt/) · [Schritt-für-Schritt-Anleitung und Fehlerhilfe](https://github.com/Kodiman1402/kodimans-panel/blob/main/docs/INSTALL-UBUNTU.md)
 
+## Einblicke ins Panel
+
+Die Aufnahmen zeigen Version 0.4.7. Klicke auf ein Bild, um es in voller Größe anzusehen.
+
+[![Statusübersicht mit CPU-Auslastung, Arbeitsspeicher, freiem Speicherplatz und Laufzeit](docs/handbuch/screenshots/status.png)](docs/handbuch/screenshots/status.png)
+
+| Sicherheit | Firewall |
+| :---: | :---: |
+| [![Sicherheitsprüfung mit Befunden und empfohlenen Maßnahmen](docs/handbuch/screenshots/sicherheit.png)](docs/handbuch/screenshots/sicherheit.png) | [![Firewall-Status, Regeln und Portweiterleitungen](docs/handbuch/screenshots/firewall.png)](docs/handbuch/screenshots/firewall.png) |
+| **Dienste** | **System** |
+| [![Dienste wie nginx und Docker prüfen, neu starten oder stoppen](docs/handbuch/screenshots/dienste.png)](docs/handbuch/screenshots/dienste.png) | [![Laufende Prozesse mit CPU-Zeit, Speicherverbrauch und Befehlen](docs/handbuch/screenshots/system.png)](docs/handbuch/screenshots/system.png) |
+| **Netzwerkdiagnose** | **Container-Katalog** |
+| [![Netzwerkverbindungen mit Ping und Traceroute prüfen](docs/handbuch/screenshots/netz.png)](docs/handbuch/screenshots/netz.png) | [![Container-Katalog mit nginx, Redis, Adminer, Dockhand, OpenClaw und Hermes](docs/handbuch/screenshots/container.png)](docs/handbuch/screenshots/container.png) |
+
 ## Kontakt und Projekt
 
 Entwickelt von **[Kodiman_Himself](https://github.com/Kodiman1402)** · [Fehler melden oder Wünsche einreichen](https://github.com/Kodiman1402/kodimans-panel/issues) · [Änderungsprotokoll](https://github.com/Kodiman1402/kodimans-panel/blob/main/CHANGELOG.md)
