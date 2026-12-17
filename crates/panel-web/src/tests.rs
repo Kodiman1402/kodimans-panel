@@ -7092,6 +7092,74 @@ async fn a_dns_01_certificate_says_it_is_not_renewed_automatically() {
 }
 
 #[tokio::test]
+async fn certificate_contacts_are_admin_only_and_persist_without_changing_other_keys() {
+    let (dir, state) = state_with_token(Some(TOKEN.to_string())).await;
+    let recorded = Recorded::default();
+    let daemon = start_daemon(&state, recorded.clone(), FakeMode::Apply).await;
+    let app = routes::router(Arc::clone(&state));
+    let token = bootstrap(&app).await;
+    let cookie = format!("{SESSION_COOKIE}={token}");
+    let csrf = csrf_for_session(&state, &token);
+    let path = dir.path().join("panel.toml");
+    use_config_file(&state, &path);
+    let before = std::fs::read_to_string(&path).unwrap();
+    let url = "/certificates/contact";
+    let viewer = session_for(&state, "leser", "viewer").await;
+    let viewer_csrf = csrf_for_session(&state, viewer.split_once('=').unwrap().1);
+    let viewer_body = format!("csrf={viewer_csrf}&acme_email=a%40b");
+    let invalid = format!("csrf={csrf}&acme_email=a%40b%2Cbroken");
+    assert_eq!(
+        send(&app, post_form(url, &viewer_body, Some(&viewer)))
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        send(
+            &app,
+            post_form(url, "csrf=no&acme_email=a%40b", Some(&cookie))
+        )
+        .await
+        .status(),
+        400
+    );
+    assert_eq!(
+        send(&app, post_form(url, &invalid, Some(&cookie)))
+            .await
+            .status(),
+        422
+    );
+    assert!(!recorded
+        .requests()
+        .iter()
+        .any(|r| matches!(r, Request::ConfigWrite { .. })));
+
+    let body = format!("csrf={csrf}&acme_email=admin%40example.org%2Cops%40example.org");
+    let response = send(&app, post_form(url, &body, Some(&cookie))).await;
+    assert_eq!(response.status(), 303);
+    assert_eq!(location(&response), "/certificates?ok=contact");
+    let raw = recorded
+        .requests()
+        .into_iter()
+        .find_map(|r| match r {
+            Request::ConfigWrite { body } => Some(body),
+            _ => None,
+        })
+        .unwrap();
+    assert!(raw.contains(before.lines().next().unwrap()));
+    assert!(raw.contains("# keep me"));
+    assert!(raw.contains("acme_email = \"admin@example.org,ops@example.org\""));
+    panel_system::settings::write_config(&path, &raw).unwrap();
+    let admin = body_text(send(&app, get_with("/certificates", &cookie)).await).await;
+    assert!(admin.contains("value=\"admin@example.org,ops@example.org\""));
+    assert!(admin.contains("/settings/acme-account"));
+    let html = body_text(send(&app, get_with("/certificates", &viewer)).await).await;
+    assert!(!html.contains("ops@example.org"));
+    assert!(!html.contains(url));
+    daemon.abort();
+}
+
+#[tokio::test]
 async fn the_overview_lists_certificates_with_the_site_name() {
     let (_dir, state) = state_with_token(Some(TOKEN.to_string())).await;
     let recorded = Recorded::default();

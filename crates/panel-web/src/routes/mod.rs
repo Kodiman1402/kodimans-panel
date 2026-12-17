@@ -470,6 +470,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/certificates",
             get(certificates::page),
         )
+        .route("/certificates/contact", post(certificates::save_contact))
         .route("/backups", get(backups::page))
         .route(
             // A second host for the copies: `rclone` target, retention and a

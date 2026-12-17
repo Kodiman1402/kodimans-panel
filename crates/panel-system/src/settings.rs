@@ -196,7 +196,7 @@ impl Settings {
         // address is allowed but pointless — the page says so instead of
         // refusing a half-configured file the operator may still be editing.
         let email = self.acme_email.trim();
-        if !email.is_empty() && (email.len() > 254 || !crate::config::valid_mail_address(email)) {
+        if !email.is_empty() && !crate::config::valid_acme_contacts(email) {
             return Err(SystemError::Invalid(format!(
                 "`{email}` ist keine gültige E-Mail-Adresse. Erwartet wird etwas wie admin@example.com."
             )));
@@ -457,6 +457,23 @@ fn open_document(path: &Path, profile: Option<&str>) -> Result<toml_edit::Docume
         }
     }
     Ok(doc)
+}
+
+/// Render only the ACME contacts. Never replace an unreadable configuration.
+pub fn render_acme_contacts(path: &Path, contacts: &str) -> Result<String> {
+    if !crate::config::valid_acme_contacts(contacts) {
+        return Err(SystemError::Invalid(
+            "Bitte gültige E-Mail-Adressen durch Kommas trennen.".into(),
+        ));
+    }
+    let raw = std::fs::read_to_string(path).map_err(|_| {
+        SystemError::Config("Die Konfigurationsdatei konnte nicht gelesen werden.".into())
+    })?;
+    let mut doc: toml_edit::DocumentMut = raw.parse().map_err(|_| {
+        SystemError::Config("Die Konfigurationsdatei enthält ungültiges TOML.".into())
+    })?;
+    doc["acme_email"] = toml_edit::value(contacts.trim());
+    Ok(doc.to_string())
 }
 
 /// Write a body that was rendered elsewhere — the daemon's half of `/settings`.

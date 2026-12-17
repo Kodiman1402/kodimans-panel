@@ -162,7 +162,14 @@ acme_email = "admin@example.com"                 # schaltet ACME ein (Pflicht)
 # acme_eab_hmac = "base64url-schluessel-von-der-ca"
 ```
 
-Kontaktadresse und Directory-URL lassen sich auch im Panel unter **Einstellungen**
+Unter **Zertifikate** können Administratoren eine oder mehrere E-Mail-Adressen
+mit Kommas trennen und über **Adressen speichern** hinterlegen. Die Adressen
+gelten für alle Zertifikate des gemeinsamen ACME-Kontos. Bei der ersten
+Registrierung übermittelt das Panel sie automatisch. Für ein bestehendes Konto
+nach dem Speichern **Konto aktualisieren** wählen. Falls die Zertifizierungsstelle
+die Änderung ablehnt, bleiben die Adressen lokal gespeichert.
+
+Kontaktadressen und Directory-URL lassen sich auch im Panel unter **Einstellungen**
 eintragen (nur Administratoren); `paneld` übernimmt sie nach dem Speichern ohne
 Neustart. External Account Binding bleibt der Datei vorbehalten — der HMAC ist ein
 Geheimnis und gehört nicht in ein Formular.

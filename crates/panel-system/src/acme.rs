@@ -155,13 +155,7 @@ impl AcmeConfig {
         }
 
         if let Some(email) = &self.email {
-            let valid = email.len() >= 3
-                && email.len() <= 254
-                && email.contains('@')
-                && !email.starts_with('@')
-                && !email.ends_with('@')
-                && !email.chars().any(|c| c.is_whitespace() || c.is_control());
-            if !valid {
+            if !crate::config::valid_acme_contacts(email) {
                 return Err(CertError::Other(format!(
                     "acme contact `{email}` is not a valid mail address"
                 )));
@@ -207,7 +201,8 @@ impl AcmeConfig {
     fn contacts(&self) -> Vec<String> {
         self.email
             .iter()
-            .map(|email| format!("mailto:{email}"))
+            .flat_map(|list| list.split(',').map(str::trim))
+            .map(|email| format!("mailto:{}", email.replace('%', "%25").replace('^', "%5E")))
             .collect()
     }
 }
@@ -1235,6 +1230,22 @@ mod tests {
         let staging = AcmeConfig::staging("admin@example.com");
         assert_eq!(staging.directory, LETS_ENCRYPT_STAGING);
         staging.validate().unwrap();
+    }
+
+    #[test]
+    fn multiple_acme_contacts_are_individual_uris() {
+        let legacy = AcmeConfig::production("mail%box@example.org");
+        legacy.validate().unwrap();
+        assert_eq!(legacy.contacts(), ["mailto:mail%25box@example.org"]);
+        let config = AcmeConfig::production("admin@example.com, ops+tls@example.org");
+        config.validate().unwrap();
+        assert_eq!(
+            config.contacts(),
+            ["mailto:admin@example.com", "mailto:ops+tls@example.org"]
+        );
+        for bad in ["a@b,", "a@b, broken", "a@b@c", "a@b?cc=x", "a@b,,c@d"] {
+            assert!(AcmeConfig::production(bad).validate().is_err());
+        }
     }
 
     #[test]

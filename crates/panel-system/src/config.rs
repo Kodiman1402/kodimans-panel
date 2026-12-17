@@ -1087,7 +1087,8 @@ impl Config {
             ));
         }
         if let Some(email) = &self.acme_email {
-            if !valid_mail_address(email) {
+            // Keep existing single-address configurations loadable on upgrade.
+            if !valid_acme_contacts(email) && (email.contains(',') || !valid_mail_address(email)) {
                 return Err(SystemError::Config(format!(
                     "acme_email `{email}` is not a valid mail address"
                 )));
@@ -1484,6 +1485,33 @@ pub(crate) fn valid_mail_address(value: &str) -> bool {
         && !value.starts_with('@')
         && !value.ends_with('@')
         && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Each ACME contact becomes a separate mailto URI without URI parameters.
+pub(crate) fn valid_acme_contacts(value: &str) -> bool {
+    value.split(',').all(|part| {
+        let address = part.trim();
+        let Some((local, domain)) = address.split_once('@') else {
+            return false;
+        };
+        address.len() <= 254
+            && !local.is_empty()
+            && local
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".!$%&'*+-=^_~".contains(&c))
+            && !local.starts_with('.')
+            && !local.ends_with('.')
+            && !local.contains("..")
+            && domain.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+    })
 }
 
 /// `http://` or `https://` with a host; the webhook is called by `curl`, so a

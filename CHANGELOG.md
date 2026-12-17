@@ -4,6 +4,10 @@ Alle nennenswerten Änderungen an Kodimans Server Panel. Format nach
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionierung nach
 [SemVer](https://semver.org/lang/de/).
 
+## [0.4.10] - 17.12.2026
+
+- Unter **Zertifikate** können Administratoren mehrere E-Mail-Adressen für das gemeinsame ACME-Konto speichern und an die Zertifizierungsstelle übermitteln.
+
 ## [0.4.9] - 16.12.2026
 
 * Ko-fi, Webseite, Telegram und das Handbuch sind in der Seitenleiste, bei der Anmeldung und bei der Ersteinrichtung als farbige Buttons mit Symbolen erreichbar. Jeder Link öffnet sich in einem neuen Tab.
@@ -3257,6 +3261,7 @@ Erster Stand, der als Paket auf Ubuntu 24.04 installierbar ist.
 <!-- Vergleichslinks: nur für Versionen, die im öffentlichen Repository einen
      Tag haben. 0.1.0/0.1.1 liegen als .deb im APT-Repository, aber ohne Tag;
      0.1.3 bis 0.1.7 und 0.1.10 bis 0.1.12 waren interne Stände. -->
+[0.4.10]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.9...v0.4.10
 [0.4.9]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.8...v0.4.9
 [0.4.8]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/Kodiman1402/kodimans-panel/compare/v0.4.6...v0.4.7

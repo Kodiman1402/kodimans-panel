@@ -475,7 +475,7 @@ fn render_note(state: &SharedState, session: &state::Session, message: &str) -> 
 /// and is shown as it is. A filesystem error is English and needs the path; if
 /// it says "Read-only file system", the running unit is older than this code
 /// and the answer is not "fix your input" but "install the package".
-fn write_failed(path: &Path, err: &state::DaemonError) -> String {
+pub(super) fn write_failed(path: &Path, err: &state::DaemonError) -> String {
     if err.is_unavailable() {
         return format!(
             "Der Daemon ist nicht erreichbar, {} ist unverändert: {}",

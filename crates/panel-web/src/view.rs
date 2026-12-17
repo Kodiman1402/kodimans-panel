@@ -5933,12 +5933,55 @@ fn stamp_of_optional(value: &Option<String>) -> String {
     }
 }
 
+pub fn certificate_contact(
+    csrf: &str,
+    saved: &str,
+    draft: Option<&str>,
+    flash: Option<&Flash<'_>>,
+) -> String {
+    let csrf = esc(csrf);
+    let account = if saved.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<form method="post" action="/settings/acme-account">
+<input type="hidden" name="csrf" value="{csrf}">
+<p class="hint">Bestehendes ACME-Konto bei der Zertifizierungsstelle mit den gespeicherten Adressen aktualisieren (<strong>{}</strong>).</p>
+<button type="submit">Konto aktualisieren</button>
+</form>"#,
+            esc(saved)
+        )
+    };
+    format!(
+        r#"<fieldset>
+<legend>Kontakt für Let’s Encrypt (ACME)</legend>
+{feedback}
+<form method="post" action="/certificates/contact">
+<input type="hidden" name="csrf" value="{csrf}">
+<label>E-Mail-Adressen
+<input type="email" multiple required name="acme_email" value="{value}" placeholder="admin@example.com, ops@example.org" spellcheck="false">
+<span class="hint">Mehrere Adressen mit Kommas trennen. Sie gelten für alle Zertifikate dieses ACME-Kontos. Beim ersten Antrag registriert das Panel die gespeicherten Adressen automatisch.</span>
+</label>
+<button type="submit">Adressen speichern</button>
+</form>
+{account}
+</fieldset>"#,
+        feedback = flash_block(flash),
+        value = esc(draft.unwrap_or(saved))
+    )
+}
+
 /// Overview of every certificate below the daemon's certificate root.
 ///
 /// `sites` comes from the panel database: the daemon knows slugs only, and an
 /// operator looks for names. A certificate without a database row is shown as
 /// well — it exists on disk and may belong to a site that was removed.
-pub fn certificates(page: &Page<'_>, report: &CertificateListReport, sites: &[Site]) -> String {
+pub fn certificates(
+    page: &Page<'_>,
+    report: &CertificateListReport,
+    sites: &[Site],
+    contact: &str,
+) -> String {
     let urgent = report
         .certs
         .iter()
@@ -5975,8 +6018,7 @@ pub fn certificates(page: &Page<'_>, report: &CertificateListReport, sites: &[Si
     }
 
     let body = if report.certs.is_empty() {
-        r#"<h2>Zertifikate</h2>
-<p class="muted">Es liegt noch kein Zertifikat. Es entsteht, sobald eine Site mit TLS angelegt
+        r#"<p class="muted">Es liegt noch kein Zertifikat. Es entsteht, sobald eine Site mit TLS angelegt
 oder gespeichert wird.</p>
 <p class="hint">Selbstsignierte Zertifikate erzeugt paneld beim Speichern der Site; Let's Encrypt
 benötigt eine öffentlich erreichbare Domain auf Port 80 und ein <code>acme_email</code> in
@@ -5993,8 +6035,7 @@ benötigt eine öffentlich erreichbare Domain auf Port 80 und ein <code>acme_ema
             )
         };
         format!(
-            r#"<h2>Zertifikate</h2>
-<p class="muted">Vom Daemon aus dem Zertifikatsverzeichnis gelesen, sortiert nach Dringlichkeit.</p>
+            r#"<p class="muted">Vom Daemon aus dem Zertifikatsverzeichnis gelesen, sortiert nach Dringlichkeit.</p>
 {summary}
 <table>
 <thead><tr><th>Site</th><th>Status</th><th>Gültig bis</th><th>Restlaufzeit</th><th>Namen</th><th>Erneuerung</th><th></th></tr></thead>
@@ -6008,7 +6049,10 @@ Speichern der Site.</p>"#,
         )
     };
 
-    let body = format!("{body}\n{ct}", ct = ct_card(report.ct.as_ref()));
+    let body = format!(
+        "<h2>Zertifikate</h2>{contact}{body}\n{ct}",
+        ct = ct_card(report.ct.as_ref())
+    );
 
     shell(page, &body)
 }
@@ -10074,9 +10118,9 @@ Kommentare und alle Schlüssel, die diese Seite nicht kennt, bleiben beim Speich
   </label>
   <fieldset>
     <legend>Let's Encrypt (ACME)</legend>
-    <label>Kontaktadresse
-      <input type="text" name="acme_email" value="{acme_email}" placeholder="admin@example.com"
-             maxlength="254" spellcheck="false">
+    <label>Kontaktadressen (mit Kommas trennen)
+      <input type="email" multiple name="acme_email" value="{acme_email}" placeholder="admin@example.com"
+             spellcheck="false">
       <span class="hint">Leer schaltet ACME ab: eine Site mit <code>tls = "acme"</code> wird dann mit
         <code>acme_not_configured</code> abgelehnt. Gilt für die nächste Ausstellung sofort —
         ein bereits bei der CA registriertes Konto behält jedoch die Adresse, mit der es angelegt
